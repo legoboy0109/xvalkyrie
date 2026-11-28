@@ -95,6 +95,7 @@ ID3D11Buffer *buffer_at(const std::uint32_t *descriptor, UINT &offset) {
 struct Register {
     std::array<std::uint32_t, 8> words{};
     bool set = false;
+    bool dirty = false;
 };
 struct Stream {
     std::map<std::uint32_t, Register> registers;
@@ -102,6 +103,15 @@ struct Stream {
 };
 std::mutex streams_mutex;
 std::map<ID3D11DeviceContext *, Stream> streams;
+
+bool is_srv_register(std::uint32_t reg) {
+    for (const std::uint32_t stage_base : {0x0u, 0x1c40u, 0x2fb0u, 0x4320u, 0x5690u, 0x6a00u}) {
+        const std::uint32_t srv_start = stage_base + 0x140u;
+        if (reg >= srv_start && reg < srv_start + 128u * 0x20u)
+            return true;
+    }
+    return false;
+}
 
 void read(Stream &stream, const std::byte *start, const std::byte *end) {
     if (stream.start != start || stream.parsed < start || stream.parsed > end) {
@@ -120,12 +130,15 @@ void read(Stream &stream, const std::byte *start, const std::byte *end) {
         if (at + 4 + 4 * count > end)
             break;
         const std::uint32_t base_reg = header & 0xffff;
-        const bool tex_range = (base_reg >= textures && base_reg < textures + 32 * 0x20) ||
-                               (base_reg >= vs_textures && base_reg < vs_textures + 32 * 0x20);
-        const std::uint32_t step_dwords = (tex_range && count % 8 == 0) ? 8u
-                                          : (count <= 8)                ? count
-                                          : (count % 4 == 0)            ? 4u
-                                                                        : 0u;
+        const bool tex_range = is_srv_register(base_reg);
+        const bool vb_or_sampler = (base_reg >= vertices && base_reg < vertices + 32 * 0x10) ||
+                                   (base_reg >= samplers && base_reg < samplers + 16 * 0x10) ||
+                                   (base_reg >= vs_samplers && base_reg < vs_samplers + 16 * 0x10);
+        const std::uint32_t step_dwords = (tex_range && count % 8 == 0)       ? 8u
+                                          : (vb_or_sampler && count % 4 == 0) ? 4u
+                                          : (count <= 8)                      ? count
+                                          : (count % 4 == 0)                  ? 4u
+                                                                              : 0u;
         if (step_dwords == 0) {
             at += 4 + 4 * count;
             continue;
@@ -136,6 +149,7 @@ void read(Stream &stream, const std::byte *start, const std::byte *end) {
             target.words = {};
             std::memcpy(target.words.data(), at + 4 + 4 * off, 4 * std::min(step_dwords, 8u));
             target.set = true;
+            target.dirty = true;
         }
         at += 4 + 4 * count;
     }
@@ -163,11 +177,12 @@ void constants(ID3D11DeviceContext *context, const Stream &stream, std::uint32_t
         &ID3D11DeviceContext1::DSSetConstantBuffers1, &ID3D11DeviceContext1::GSSetConstantBuffers1,
         &ID3D11DeviceContext1::PSSetConstantBuffers1};
     ID3D11DeviceContext1 *latest = nullptr;
-    context->QueryInterface(&latest);
     for (UINT slot = 0; slot < slots; ++slot) {
         const auto *descriptor = find(stream, base + slot * 0x10);
         if (!descriptor)
             continue;
+        if (!latest)
+            context->QueryInterface(&latest);
         const auto address = (std::uintptr_t{descriptor[1] & 0xffff} << 32) | descriptor[0];
         UINT offset = 0;
         auto *const buffer = buffer_at(descriptor, offset);
@@ -337,16 +352,18 @@ void apply_descriptors(ID3D11DeviceContext *context, const std::byte *start, con
     read(stream, start, end);
     if (stream.registers.empty())
         return;
-    for (UINT slot = 0; slot < slots; ++slot) {
+    for (UINT slot = 0; slot < 32; ++slot) {
         if (const auto *descriptor = find(stream, textures + slot * 0x20))
             if (auto *view = object_of<ID3D11ShaderResourceView>(descriptor))
                 context->PSSetShaderResources(slot, 1, &view);
-        if (const auto *descriptor = find(stream, samplers + slot * 0x10))
-            if (auto *sampler = object_of<ID3D11SamplerState>(descriptor))
-                context->PSSetSamplers(slot, 1, &sampler);
         if (const auto *descriptor = find(stream, vs_textures + slot * 0x20))
             if (auto *view = object_of<ID3D11ShaderResourceView>(descriptor))
                 context->VSSetShaderResources(slot, 1, &view);
+    }
+    for (UINT slot = 0; slot < slots; ++slot) {
+        if (const auto *descriptor = find(stream, samplers + slot * 0x10))
+            if (auto *sampler = object_of<ID3D11SamplerState>(descriptor))
+                context->PSSetSamplers(slot, 1, &sampler);
         if (const auto *descriptor = find(stream, vs_samplers + slot * 0x10))
             if (auto *sampler = object_of<ID3D11SamplerState>(descriptor))
                 context->VSSetSamplers(slot, 1, &sampler);

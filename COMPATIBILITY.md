@@ -33,7 +33,7 @@ further than its state says. Logs of a run are in `%APPDATA%\xvalkyrie\logs`.
 | LEGO CITY UNDERCOVER                     | `27D78EC2` | **Menu**     | Main menu, reads the gamepad; textures flicker during loading and on the menu, and the 3D scene behind it is black            |
 | Minecraft (Bedrock)                      | `6CFA0C1E` | **Menu**     | Direct3D 12. Starts on a black menu with visible buttons while the panorama background and remaining assets load slowly (~8 FPS) |
 | Puyo Puyo Tetris 2                       | `6AA460A3` | **Menu**     | Direct3D 12. Main menu with the right picture; reads the gamepad                                                             |
-| Rocket League                            | `214E91AC` | **Intro**    | Unreal Engine 3. Initial 3D scene renders broken at very low FPS without UI; pressing A crashes before reaching the main menu |
+| Rocket League                            | `214E91AC` | **Intro**    | Unreal Engine 3. 3D beach intro renders intact (`r18_rocketleague_52s.png`) and pressing A signs in without crashing (`GetSocialRelationshipsAsync` fixed); UI still missing |
 | 1001 Spikes                              | `6B2E4F1B` | **Playable** | Plays, with the right picture; reads the gamepad                                                                             |
 | 7 Days to Die                            | `039D30F6` | **Menu**     | Unity. Clean intro and interactive main menu ("Join Game / New Game / Options") at 1080p                                      |
 | A KING'S TALE: FINAL FANTASY XV          | `05401907` | **Playable** | Direct3D 11.X. Plays with the right picture, audio, and gamepad input                                                        |

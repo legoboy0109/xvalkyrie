@@ -43,6 +43,7 @@ enum class Inert : std::uint8_t {
                     // argument `argument` when that is set
     object_at,      // HRESULT make(..., T **) returning an inert `result` in argument `argument`
     vector,         // HRESULT get(IVector<T> **): a vector of the object's own, empty at first
+    string_vector,  // HRESULT get(IVector<HSTRING> **): a string vector of the object's own
     zero_operation_at,  // HRESULT start(..., IAsyncOperation<enum> **), finished at once with 0;
                         // result in `argument`
     null_at,            // HRESULT get(..., T **): nothing, in argument `argument`

@@ -531,6 +531,141 @@ class StringVectorView final : public IInspectable {
     std::vector<std::wstring> items_;
     std::atomic<ULONG> references_{1};
 };
+
+class StringVector final : public IInspectable {
+  public:
+    STDMETHODIMP QueryInterface(REFIID iid, void **object) override {
+        constexpr GUID marshal{0x00000003, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}};
+        if (!object)
+            return E_POINTER;
+        *object = nullptr;
+        if (iid == marshal)
+            return E_NOINTERFACE;
+        *object = this;
+        AddRef();
+        return S_OK;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return ++references_; }
+    STDMETHODIMP_(ULONG) Release() override {
+        const auto left = --references_;
+        if (!left)
+            delete this;
+        return left;
+    }
+    STDMETHODIMP GetIids(ULONG *count, IID **iids) override {
+        *count = 0;
+        *iids = nullptr;
+        return S_OK;
+    }
+    STDMETHODIMP GetRuntimeClassName(HSTRING *name) override {
+        *name = nullptr;
+        return S_OK;
+    }
+    STDMETHODIMP GetTrustLevel(TrustLevel *level) override {
+        *level = BaseTrust;
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE GetAt(std::uint64_t index, HSTRING *item) {
+        const std::lock_guard lock(mutex_);
+        if (index >> 32) {
+            *reinterpret_cast<IInspectable **>(index) = new StringIterator(items_);
+            return S_OK;
+        }
+        if (index >= items_.size())
+            return E_BOUNDS;
+        return WindowsCreateString(items_[index].c_str(), static_cast<UINT32>(items_[index].size()),
+                                   item);
+    }
+    virtual HRESULT STDMETHODCALLTYPE get_Size(unsigned *size) {
+        const std::lock_guard lock(mutex_);
+        *size = static_cast<unsigned>(items_.size());
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE GetView(void **view) {
+        const std::lock_guard lock(mutex_);
+        *view = new StringVectorView(items_);
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE IndexOf(HSTRING item, unsigned *index, boolean *found) {
+        const std::lock_guard lock(mutex_);
+        UINT32 len = 0;
+        const wchar_t *raw = WindowsGetStringRawBuffer(item, &len);
+        const std::wstring_view needle(raw, len);
+        const auto pos = std::find(items_.begin(), items_.end(), needle);
+        *found = pos != items_.end();
+        *index = *found ? static_cast<unsigned>(pos - items_.begin()) : 0;
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE SetAt(unsigned index, HSTRING item) {
+        const std::lock_guard lock(mutex_);
+        if (index >= items_.size())
+            return E_BOUNDS;
+        UINT32 len = 0;
+        const wchar_t *raw = WindowsGetStringRawBuffer(item, &len);
+        items_[index].assign(raw, len);
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE InsertAt(unsigned index, HSTRING item) {
+        const std::lock_guard lock(mutex_);
+        if (index > items_.size())
+            return E_BOUNDS;
+        UINT32 len = 0;
+        const wchar_t *raw = WindowsGetStringRawBuffer(item, &len);
+        items_.emplace(items_.begin() + index, raw, len);
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE RemoveAt(unsigned index) {
+        const std::lock_guard lock(mutex_);
+        if (index >= items_.size())
+            return E_BOUNDS;
+        items_.erase(items_.begin() + index);
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE Append(HSTRING item) {
+        const std::lock_guard lock(mutex_);
+        UINT32 len = 0;
+        const wchar_t *raw = WindowsGetStringRawBuffer(item, &len);
+        items_.emplace_back(raw, len);
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE RemoveAtEnd() {
+        const std::lock_guard lock(mutex_);
+        if (items_.empty())
+            return E_BOUNDS;
+        items_.pop_back();
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE Clear() {
+        const std::lock_guard lock(mutex_);
+        items_.clear();
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE GetMany(unsigned start, unsigned capacity, HSTRING *items,
+                                              unsigned *actual) {
+        const std::lock_guard lock(mutex_);
+        unsigned count = 0;
+        for (; count < capacity && start + count < items_.size(); ++count)
+            WindowsCreateString(items_[start + count].c_str(),
+                                static_cast<UINT32>(items_[start + count].size()), &items[count]);
+        *actual = count;
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE ReplaceAll(unsigned count, HSTRING *items) {
+        const std::lock_guard lock(mutex_);
+        items_.clear();
+        for (unsigned i = 0; i < count; ++i) {
+            UINT32 len = 0;
+            const wchar_t *raw = WindowsGetStringRawBuffer(items[i], &len);
+            items_.emplace_back(raw, len);
+        }
+        return S_OK;
+    }
+
+  private:
+    std::mutex mutex_;
+    std::vector<std::wstring> items_;
+    std::atomic<ULONG> references_{1};
+};
 } // namespace
 
 void *make_vector_view(std::vector<IInspectable *> items) {
@@ -542,5 +677,6 @@ void *make_u32_vector_view(std::vector<std::uint32_t> items) {
 void *make_string_vector_view(std::vector<std::wstring> items) {
     return static_cast<IInspectable *>(new StringVectorView(std::move(items)));
 }
+void *make_string_vector() { return static_cast<IInspectable *>(new StringVector); }
 void *make_vector() { return static_cast<IObjectVector *>(new Vector); }
 } // namespace xv::runtime::durango::winrt

@@ -350,9 +350,56 @@ void upload(ID3D11DeviceContext *context, const Placement &placement) {
 }
 } // namespace
 
+std::size_t tiled_texture_bytes(ID3D11Texture2D *texture, UINT tile_mode, UINT pitch) {
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    const XgTexture2D xg{desc.Width,
+                         desc.Height,
+                         desc.MipLevels,
+                         desc.ArraySize,
+                         static_cast<UINT>(desc.Format),
+                         desc.SampleDesc.Count,
+                         desc.SampleDesc.Quality,
+                         static_cast<UINT>(desc.Usage),
+                         desc.BindFlags,
+                         desc.CPUAccessFlags,
+                         desc.MiscFlags,
+                         0,
+                         0,
+                         tile_mode,
+                         pitch};
+    void *computer = nullptr;
+    if (FAILED(make_computer(xg, &computer)) || !computer)
+        return 0;
+    std::size_t size = 0;
+    auto *const vtable = *static_cast<void ***>(computer);
+    __try {
+        if (is_code(vtable[6])) {
+            const auto first =
+                reinterpret_cast<std::uint64_t(WINAPI *)(void *, UINT, UINT)>(vtable[3]);
+            const auto got = first(computer, 0, 0);
+            if (got)
+                size = static_cast<std::size_t>(got);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    reinterpret_cast<ULONG(WINAPI *)(void *)>(vtable[1])(computer);
+    return size;
+}
+
 void track_placement(ID3D11Resource *resource, const void *address, UINT tile_mode, UINT pitch) {
     const auto start = reinterpret_cast<std::uintptr_t>(address);
-    const auto bytes = resource ? resource_bytes(resource) : 0;
+    auto bytes = resource ? resource_bytes(resource) : 0;
+    if (resource && tile_mode > 1) {
+        D3D11_RESOURCE_DIMENSION dim{};
+        resource->GetType(&dim);
+        if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+            const auto tiled =
+                tiled_texture_bytes(static_cast<ID3D11Texture2D *>(resource), tile_mode, pitch);
+            if (tiled && readable(start, tiled))
+                bytes = tiled;
+        }
+    }
     if (!address || !bytes || !readable(start, bytes))
         return;
     const std::lock_guard lock(mutex);
@@ -444,6 +491,22 @@ bool readable_memory(std::uint64_t address, std::size_t bytes) {
 }
 
 void upload_placements(ID3D11DeviceContext *context) {
+    if (!context)
+        return;
+    ID3D11DeviceContext *immediate = nullptr;
+    const auto ensure_immediate = [&]() -> ID3D11DeviceContext * {
+        if (context->GetType() != D3D11_DEVICE_CONTEXT_DEFERRED)
+            return context;
+        if (!immediate) {
+            ID3D11Device *dev = nullptr;
+            context->GetDevice(&dev);
+            if (dev) {
+                dev->GetImmediateContext(&immediate);
+                dev->Release();
+            }
+        }
+        return immediate ? immediate : context;
+    };
     const std::lock_guard lock(mutex);
     std::vector<std::uintptr_t> kept;
     for (const auto start : dirty) {
@@ -465,9 +528,15 @@ void upload_placements(ID3D11DeviceContext *context) {
         // the placement dirty for the next upload
         found->second.dirty = false;
         guard(found->second);
-        upload(context, found->second);
+        D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+        if (found->second.resource)
+            found->second.resource->GetType(&dim);
+        upload(dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D ? ensure_immediate() : context,
+               found->second);
     }
     dirty = std::move(kept);
+    if (immediate)
+        immediate->Release();
 }
 } // namespace xv::runtime::modules
 

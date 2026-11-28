@@ -391,6 +391,15 @@ HRESULT STDMETHODCALLTYPE method(Placeholder *self, void *first, void *second, v
             *static_cast<void **>(first) = member;
             break;
         }
+        case Inert::string_vector: {
+            const std::lock_guard lock(self->mutex);
+            auto &member = self->members[Index];
+            if (!member)
+                member = make_string_vector();
+            static_cast<IUnknown *>(member)->AddRef();
+            *static_cast<void **>(first) = member;
+            break;
+        }
         case Inert::empty_list2:
             *static_cast<void **>(second) = make_vector_view({});
             break;

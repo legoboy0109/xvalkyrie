@@ -516,10 +516,14 @@ void WINAPI output_debug_string_a(const char *text) {
     std::fflush(stderr);
 }
 BOOL WINAPI set_threadpool_affinity_mask(PTP_POOL, DWORD_PTR) { return TRUE; }
+BOOL WINAPI set_thread_priority(HANDLE thread, int priority) {
+    if (priority > THREAD_PRIORITY_ABOVE_NORMAL)
+        priority = THREAD_PRIORITY_ABOVE_NORMAL;
+    return SetThreadPriority(thread, priority);
+}
 // XV_THREAD_TRACE: where the title puts its threads
 DWORD_PTR WINAPI set_thread_affinity_mask(HANDLE thread, DWORD_PTR mask) {
     auto previous = SetThreadAffinityMask(thread, mask);
-    // processors the console has and the host has not: the thread stays where it is
     if (DWORD_PTR process = 0, system = 0;
         !previous && GetProcessAffinityMask(GetCurrentProcess(), &process, &system))
         previous = process;
@@ -745,6 +749,7 @@ const ApiFunction functions[] = {{"OutputDebugStringW", erase(output_debug_strin
                                  {"FindFirstFileExW", erase(find_first_file_ex_w)},
                                  {"FindFirstFileW", erase(find_first_file_w)},
                                  {"SetThreadAffinityMask", erase(set_thread_affinity_mask)},
+                                 {"SetThreadPriority", erase(set_thread_priority)},
                                  {"GetCurrentProcessorNumber", erase(get_current_processor_number)},
                                  {"GetSystemInfo", erase(get_system_info)},
                                  {"CreateFileA", erase(create_file_a)},

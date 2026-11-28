@@ -102,6 +102,9 @@ Layout view() {
     return result;
 }
 
+void seed_tex_shadow(ID3D11Texture2D *created, const D3D11_TEXTURE2D_DESC &host,
+                     const D3D11_SUBRESOURCE_DATA *initial);
+
 // CreateTexture2D: the console description has flags and values the host rejects
 HRESULT STDMETHODCALLTYPE create_texture2d(void *self, const D3D11_TEXTURE2D_DESC *description,
                                            const D3D11_SUBRESOURCE_DATA *initial,
@@ -201,6 +204,8 @@ HRESULT STDMETHODCALLTYPE create_texture2d(void *self, const D3D11_TEXTURE2D_DES
                      static_cast<unsigned long>(result));
         std::fflush(stderr);
     } else if (texture) {
+        if (initial && host.Usage == D3D11_USAGE_DYNAMIC && host.SampleDesc.Count <= 1)
+            seed_tex_shadow(created, host, initial);
         *texture = static_cast<ID3D11Texture2D *>(wrap(created, Kind::texture2d));
     }
     // every format once: what the title draws with
@@ -993,7 +998,7 @@ HRESULT STDMETHODCALLTYPE create_placement_texture2d(void *self, const D3D11_TEX
         result = create_texture2d(self, &host, nullptr, &created);
     if (FAILED(result))
         return result;
-    if (initial || (address && !desc->MipLevels))
+    if (initial || (address && (!desc->MipLevels || tile_mode > 1)))
         track_placement(static_cast<ID3D11Texture2D *>(unwrap(created)), address, tile_mode, pitch);
     if (texture)
         *texture = created;
@@ -1981,6 +1986,14 @@ void inherit_immediate_targets(ID3D11DeviceContext *host) {
         dsv->Release();
 }
 
+std::mutex inherit_rt_mutex;
+std::map<void *, bool> inherit_rt_contexts;
+
+void STDMETHODCALLTYPE remap_rt_inheritance(void *self) {
+    const std::lock_guard lock(inherit_rt_mutex);
+    inherit_rt_contexts[self] = true;
+}
+
 void apply_context_state(void *self) {
     auto *const ctx_host = static_cast<ID3D11DeviceContext *>(unwrap(self));
     upload_placements(ctx_host);
@@ -2097,11 +2110,17 @@ void STDMETHODCALLTYPE draw_instanced(void *self, UINT vertex_count, UINT start_
         ->DrawInstanced(vertex_count, instance_count, start_vertex, 0);
 }
 void STDMETHODCALLTYPE execute_command_list(void *self, void *list, BOOL) {
+    auto *const ctx = static_cast<ID3D11DeviceContext *>(unwrap(self));
+    upload_placements(ctx);
     auto *const host_list = static_cast<ID3D11CommandList *>(unwrap(list));
     if (host_list)
-        static_cast<ID3D11DeviceContext *>(unwrap(self))->ExecuteCommandList(host_list, TRUE);
+        ctx->ExecuteCommandList(host_list, TRUE);
 }
 HRESULT STDMETHODCALLTYPE finish_command_list(void *self, BOOL restore, void **list) {
+    {
+        const std::lock_guard lock(inherit_rt_mutex);
+        inherit_rt_contexts[self] = false;
+    }
     auto *const host = static_cast<ID3D11DeviceContext *>(unwrap(self));
     ID3D11CommandList *created = nullptr;
     const auto result = host->FinishCommandList(restore, list ? &created : nullptr);
@@ -2480,12 +2499,59 @@ void STDMETHODCALLTYPE set_fast_resources_from_batch(void *self, const UINT *bat
         at += count;
         if (place >= vertex_buffers) {
             for (UINT i = 0; i + 4 <= count; i += 4) {
+                const UINT slot = (place - vertex_buffers + i * 4) / 16;
                 UINT offset = 0;
                 auto *const buffer = described_buffer(words + i, offset);
                 const UINT stride = (words[i + 1] >> 16) & 0x3fff;
-                if (buffer)
-                    context->IASetVertexBuffers((place - vertex_buffers + i * 4) / 16, 1, &buffer,
-                                                &stride, &offset);
+                if (buffer) {
+                    context->IASetVertexBuffers(slot, 1, &buffer, &stride, &offset);
+                } else {
+                    const auto address = (std::uintptr_t{words[i + 1] & 0xffff} << 32) | words[i];
+                    UINT raw_bytes = words[i + 2];
+                    if (raw_bytes == 0 || raw_bytes > 65536u)
+                        raw_bytes = 65536u;
+                    if (address && readable_memory(address, 4)) {
+                        UINT copy_len = raw_bytes;
+                        while (copy_len > 4 && !readable_memory(address, copy_len))
+                            copy_len /= 2;
+                        if (readable_memory(address, copy_len)) {
+                            const UINT cap = std::max(copy_len, 4096u);
+                            ID3D11Buffer *slice = nullptr;
+                            {
+                                const std::lock_guard lock(cb_mutex);
+                                auto &entry = slice_cbs[{context, 7u, slot}];
+                                if (!entry.first || entry.second < cap) {
+                                    if (entry.first)
+                                        entry.first->Release();
+                                    entry = {nullptr, 0};
+                                    ID3D11Device *dev = nullptr;
+                                    context->GetDevice(&dev);
+                                    const D3D11_BUFFER_DESC bd{cap,
+                                                               D3D11_USAGE_DYNAMIC,
+                                                               D3D11_BIND_VERTEX_BUFFER,
+                                                               D3D11_CPU_ACCESS_WRITE,
+                                                               0,
+                                                               0};
+                                    if (SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &entry.first)))
+                                        entry.second = cap;
+                                    dev->Release();
+                                }
+                                slice = entry.first;
+                            }
+                            if (slice) {
+                                D3D11_MAPPED_SUBRESOURCE mp{};
+                                if (SUCCEEDED(
+                                        context->Map(slice, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) {
+                                    std::memcpy(mp.pData, reinterpret_cast<const void *>(address),
+                                                copy_len);
+                                    context->Unmap(slice, 0);
+                                }
+                                const UINT zero_off = 0;
+                                context->IASetVertexBuffers(slot, 1, &slice, &stride, &zero_off);
+                            }
+                        }
+                    }
+                }
             }
             continue;
         }
@@ -2589,6 +2655,9 @@ void *STDMETHODCALLTYPE make_ce_space(void *self) {
         buffer = owned.get();
     }
     auto *const words = static_cast<std::byte **>(self);
+    if (words[command_write] && words[command_write] > buffer)
+        apply_descriptors(static_cast<ID3D11DeviceContext *>(unwrap(self)), buffer,
+                          words[command_write]);
     words[command_write] = buffer;
     words[command_end] = buffer + scratch_bytes - 4096; // the biased limit
     words[command_end + 1] = buffer + scratch_bytes;
@@ -2645,24 +2714,70 @@ std::mutex tex_map_mutex;
 std::map<std::pair<ID3D11Resource *, UINT>, TexShadow> tex_shadows;
 std::map<std::tuple<ID3D11DeviceContext *, ID3D11Resource *, UINT>, bool> tex_active_maps;
 
-UINT tex_format_bpp(DXGI_FORMAT fmt) {
+struct TexFormatInfo {
+    UINT unit_bytes = 0;
+    bool block = false;
+};
+
+TexFormatInfo tex_format_info(DXGI_FORMAT fmt) {
+    if ((fmt >= DXGI_FORMAT_BC1_TYPELESS && fmt <= DXGI_FORMAT_BC1_UNORM_SRGB) ||
+        (fmt >= DXGI_FORMAT_BC4_TYPELESS && fmt <= DXGI_FORMAT_BC4_SNORM))
+        return {8, true};
+    if ((fmt >= DXGI_FORMAT_BC2_TYPELESS && fmt <= DXGI_FORMAT_BC3_UNORM_SRGB) ||
+        (fmt >= DXGI_FORMAT_BC5_TYPELESS && fmt <= DXGI_FORMAT_BC5_SNORM) ||
+        (fmt >= DXGI_FORMAT_BC6H_TYPELESS && fmt <= DXGI_FORMAT_BC7_UNORM_SRGB))
+        return {16, true};
     if (fmt >= DXGI_FORMAT_R32G32B32A32_TYPELESS && fmt <= DXGI_FORMAT_R32G32B32A32_SINT)
-        return 16;
+        return {16, false};
     if (fmt >= DXGI_FORMAT_R32G32B32_TYPELESS && fmt <= DXGI_FORMAT_R32G32B32_SINT)
-        return 12;
+        return {12, false};
     if ((fmt >= DXGI_FORMAT_R16G16B16A16_TYPELESS && fmt <= DXGI_FORMAT_X32_TYPELESS_G8X24_UINT) ||
         fmt == DXGI_FORMAT_Y416)
-        return 8;
+        return {8, false};
     if ((fmt >= DXGI_FORMAT_R10G10B10A2_TYPELESS && fmt <= DXGI_FORMAT_X24_TYPELESS_G8_UINT) ||
         (fmt >= DXGI_FORMAT_B8G8R8A8_UNORM && fmt <= DXGI_FORMAT_B8G8R8X8_UNORM_SRGB))
-        return 4;
+        return {4, false};
     if ((fmt >= DXGI_FORMAT_R8G8_TYPELESS && fmt <= DXGI_FORMAT_R16_SINT) ||
         fmt == DXGI_FORMAT_B5G6R5_UNORM || fmt == DXGI_FORMAT_B5G5R5A1_UNORM ||
         fmt == DXGI_FORMAT_B4G4R4A4_UNORM)
-        return 2;
+        return {2, false};
     if (fmt >= DXGI_FORMAT_R8_TYPELESS && fmt <= DXGI_FORMAT_A8_UNORM)
-        return 1;
-    return 0;
+        return {1, false};
+    return {};
+}
+
+void seed_tex_shadow(ID3D11Texture2D *created, const D3D11_TEXTURE2D_DESC &host,
+                     const D3D11_SUBRESOURCE_DATA *initial) {
+    if (!created || !initial)
+        return;
+    const auto finfo = tex_format_info(host.Format);
+    if (!finfo.unit_bytes)
+        return;
+    const UINT mips = std::max(host.MipLevels, 1u);
+    const UINT slices = std::max(host.ArraySize, 1u);
+    const std::lock_guard lock(tex_map_mutex);
+    for (UINT s = 0; s < slices; ++s) {
+        for (UINT m = 0; m < mips; ++m) {
+            const UINT sub = s * mips + m;
+            const auto &src = initial[sub];
+            if (!src.pSysMem)
+                continue;
+            const UINT w = std::max(host.Width >> m, 1u), h = std::max(host.Height >> m, 1u);
+            const UINT ux = finfo.block ? (w + 3u) / 4u : w;
+            const UINT uy = finfo.block ? (h + 3u) / 4u : h;
+            const UINT row_bytes = ux * finfo.unit_bytes;
+            const UINT src_pitch = src.SysMemPitch ? src.SysMemPitch : row_bytes;
+            auto &sh = tex_shadows[{created, sub}];
+            sh.row_pitch = row_bytes;
+            sh.slice_pitch = row_bytes * uy;
+            sh.bytes.assign(sh.slice_pitch, std::byte{0});
+            for (UINT r = 0; r < uy; ++r)
+                std::memcpy(sh.bytes.data() + std::size_t{r} * row_bytes,
+                            static_cast<const std::byte *>(src.pSysMem) +
+                                std::size_t{r} * src_pitch,
+                            std::min(row_bytes, src_pitch));
+        }
+    }
 }
 
 HRESULT STDMETHODCALLTYPE context_map(void *self, void *resource, UINT subresource,
@@ -2679,10 +2794,10 @@ HRESULT STDMETHODCALLTYPE context_map(void *self, void *resource, UINT subresour
             tex->GetDesc(&td);
             const UINT mip = subresource % std::max(td.MipLevels, 1u);
             const UINT w = std::max(td.Width >> mip, 1u), h = std::max(td.Height >> mip, 1u);
-            const UINT bpp = tex_format_bpp(td.Format);
-            // Preserve previous pixels on Xbox One UMA when titles update font/sprite atlases
-            // partially via MAP_WRITE_DISCARD or map DEFAULT textures directly.
-            if (bpp > 0 && td.SampleDesc.Count <= 1 &&
+            const auto finfo = tex_format_info(td.Format);
+            const UINT units_x = finfo.block ? (w + 3u) / 4u : w;
+            const UINT units_y = finfo.block ? (h + 3u) / 4u : h;
+            if (finfo.unit_bytes > 0 && td.SampleDesc.Count <= 1 &&
                 (td.Usage == D3D11_USAGE_DYNAMIC || td.Usage == D3D11_USAGE_DEFAULT) &&
                 map_type != D3D11_MAP_READ) {
                 if (td.Usage == D3D11_USAGE_DYNAMIC) {
@@ -2693,14 +2808,23 @@ HRESULT STDMETHODCALLTYPE context_map(void *self, void *resource, UINT subresour
                     if (SUCCEEDED(hr) && mapped->pData) {
                         const std::lock_guard lock(tex_map_mutex);
                         auto &sh = tex_shadows[{res, subresource}];
-                        const std::size_t total = std::size_t{mapped->RowPitch} * h;
+                        const std::size_t total = std::size_t{mapped->RowPitch} * units_y;
                         if (sh.bytes.size() != total) {
+                            const auto prev = std::move(sh.bytes);
+                            const UINT prev_pitch = sh.row_pitch;
                             sh.bytes.assign(total, std::byte{0});
+                            if (!prev.empty() && prev_pitch > 0) {
+                                const UINT copy_row = std::min(prev_pitch, mapped->RowPitch);
+                                const std::size_t prev_rows = prev.size() / prev_pitch;
+                                for (UINT r = 0; r < std::min<UINT>(units_y, prev_rows); ++r)
+                                    std::memcpy(sh.bytes.data() + std::size_t{r} * mapped->RowPitch,
+                                                prev.data() + std::size_t{r} * prev_pitch,
+                                                copy_row);
+                            }
                             sh.row_pitch = mapped->RowPitch;
                             sh.slice_pitch = static_cast<UINT>(total);
-                        } else {
-                            std::memcpy(mapped->pData, sh.bytes.data(), total);
                         }
+                        std::memcpy(mapped->pData, sh.bytes.data(), total);
                         sh.host_mapped = true;
                         sh.host_ptr = mapped->pData;
                         tex_active_maps[{ctx, res, subresource}] = true;
@@ -2709,8 +2833,8 @@ HRESULT STDMETHODCALLTYPE context_map(void *self, void *resource, UINT subresour
                 } else {
                     const std::lock_guard lock(tex_map_mutex);
                     auto &sh = tex_shadows[{res, subresource}];
-                    const UINT pitch = (w * bpp + 255u) & ~255u;
-                    const std::size_t total = std::size_t{pitch} * h;
+                    const UINT pitch = (units_x * finfo.unit_bytes + 255u) & ~255u;
+                    const std::size_t total = std::size_t{pitch} * units_y;
                     if (sh.bytes.size() != total) {
                         sh.bytes.assign(total, std::byte{0});
                         sh.row_pitch = pitch;
@@ -3120,7 +3244,8 @@ Layout context() {
     console(156, {Method::ignore}); // InsertWaitOnFence
     // Remap...Inheritance: which bindings a command list takes over from the context that
     // runs it. Lists take over nothing here, so there is nothing to remap.
-    for (std::size_t slot = 157; slot <= 160; ++slot)
+    console(157, custom(&remap_rt_inheritance));
+    for (std::size_t slot = 158; slot <= 160; ++slot)
         console(slot, {Method::ignore});
     // Set{Fast,Placement}{ConstantBuffer,ShaderResource,Sampler} per stage from 161, in the
     // order PS, VS, GS, CS, HS, DS

@@ -288,11 +288,12 @@ HRESULT WINAPI create_device(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT flag
         std::fflush(stderr);
         return DXGI_ERROR_UNSUPPORTED;
     }
-    // Console-only flag bits and the debug layer, which may not be installed, are dropped.
-    const UINT host_flags =
-        flags & (D3D11_CREATE_DEVICE_SINGLETHREADED | D3D11_CREATE_DEVICE_BGRA_SUPPORT |
-                 D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS |
-                 D3D11_CREATE_DEVICE_VIDEO_SUPPORT);
+    // Console-only flag bits and single-threaded mode are dropped; multithread protection is
+    // turned on so background streaming threads and placement uploads share the device safely.
+    const UINT host_flags = (flags & (D3D11_CREATE_DEVICE_BGRA_SUPPORT |
+                                      D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS |
+                                      D3D11_CREATE_DEVICE_VIDEO_SUPPORT)) |
+                            D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     ID3D11Device1 *latest = nullptr;
     bool debug_layer = false;
     const bool vulkan = backend == graphics::Backend::vulkan;
@@ -301,6 +302,12 @@ HRESULT WINAPI create_device(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT flag
                                : graphics::d3d11::create_device(
                                      host_flags, std::getenv("XV_D3D_DEBUG") != nullptr, levels,
                                      level_count, &latest, level, context, debug_layer);
+    if (SUCCEEDED(result) && latest) {
+        if (ID3D10Multithread *mt = nullptr; SUCCEEDED(latest->QueryInterface(&mt))) {
+            mt->SetMultithreadProtected(TRUE);
+            mt->Release();
+        }
+    }
     if (debug_layer)
         d3d11x::watch_debug_messages(latest);
     std::fprintf(stderr, "[Runtime] Direct3D 11 device on %s (flags 0x%x, sdk 0x%x): 0x%08lx\n",
