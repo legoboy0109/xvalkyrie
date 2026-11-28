@@ -20,18 +20,18 @@ further than its state says. Logs of a run are in `%APPDATA%\xvalkyrie\logs`.
 
 | Title                                    | ID         | State        | Notes                                                                                                                        |
 | ---------------------------------------- | ---------- | ------------ | ---------------------------------------------------------------------------------------------------------------------------- |
-| DRAGON BALL FighterZ                     | `00F385F6` | **In-game**  | Unreal Engine 4. Enters the 3D "FighterZ Lobby" hub with Goku, shadows, audio, saves, and UI (`CreateDerivedGraphicsPipelineStateX` & `GetUserById` fixed) |
+| DRAGON BALL FighterZ                     | `00F385F6` | **Playable** | Unreal Engine 4. Plays from the 3D "FighterZ Lobby" hub into matches with audio, saves, and UI (`CreateDerivedGraphicsPipelineStateX` & `GetUserById` fixed) |
 | Forza Motorsport 6 Demo                  | `132D50F5` | **Menu**     | Direct3D 11.X. Intro video plays with the right colors (green tint fixed); reaches menu with striped background textures       |
 | Minecraft: Xbox One Edition              | `149E11AE` | **Menu**     | Direct3D 11.X. Both legacy Xbox One Edition builds work properly with the right picture                                       |
 | Terraria                                 | `1738CA2A` | **Playable** | Main menu and character selection with the right picture; writes its save                                                     |
 | Puyo Puyo Champions                      | `62B3A350` | **Menu**     | Direct3D 11.X. Main menu and mode transitions work without crashing (`1024x2610` BC3 aligned); occasional sprite flicker      |
 | Crash Bandicoot N. Sane Trilogy          | `044D0F74` | **Playable** | Intro video, 3D cutscenes, full 3D trilogy hub, button icons, audio, controls, and gameplay render with the right colors      |
-| Mega Man 11                              | `1F337CFB` | **Menu**     | Direct3D 11.X. Clean startup text, main menu, and boss select (2D atlas discard preserved); no audio, drops to ~0.1 FPS on boss info |
+| Mega Man 11                              | `1F337CFB` | **Menu**     | Direct3D 11.X. Reaches main menu and boss select, with rapid texture flicker on startup; no audio, drops to ~0.1 FPS on boss info |
 | Overcooked                               | `145207D1` | **Menu**     | Unity. 3D kitchen and recipe-book menu ("Press A to Join") with shadows, audio, gamepad input, and connected storage          |
 | Rock Band 4                              | `2DBB840F` | **Boots**    | Direct3D 11.X. Presents frames and reads the gamepad; stays on a black screen                                                 |
 | SPACE JAM: A NEW LEGACY - THE GAME       | `622B018E` | **Playable** | GDK title on Direct3D 12. Plays with the right picture                                                                        |
 | LEGO CITY UNDERCOVER                     | `27D78EC2` | **Menu**     | Main menu, reads the gamepad; textures flicker during loading and on the menu, and the 3D scene behind it is black            |
-| Minecraft (Bedrock)                      | `6CFA0C1E` | **Menu**     | Direct3D 12. Black intro; reaches main menu at ~8 FPS without panorama background, and player model loads slowly              |
+| Minecraft (Bedrock)                      | `6CFA0C1E` | **Menu**     | Direct3D 12. Starts on a black menu with visible buttons while the panorama background and remaining assets load slowly (~8 FPS) |
 | Puyo Puyo Tetris 2                       | `6AA460A3` | **Menu**     | Direct3D 12. Main menu with the right picture; reads the gamepad                                                             |
 | Rocket League                            | `214E91AC` | **Intro**    | Unreal Engine 3. Initial 3D scene renders broken at very low FPS without UI; pressing A crashes before reaching the main menu |
 | 1001 Spikes                              | `6B2E4F1B` | **Playable** | Plays, with the right picture; reads the gamepad                                                                             |
@@ -67,7 +67,7 @@ further than its state says. Logs of a run are in `%APPDATA%\xvalkyrie\logs`.
 
 | Title                                             | ID         | State        | Notes                                                                                                       |
 | ------------------------------------------------- | ---------- | ------------ | ----------------------------------------------------------------------------------------------------------- |
-| Minecraft Preview                                 | `639AA8DD` | **Playable** | Main menu at 60 FPS with 3D village panorama, character model, and UI                                       |
+| Minecraft Preview                                 | `639AA8DD` | **Playable** | Plays at low framerate; menu starts black with visible buttons while the 3D panorama and assets take time to load           |
 | Unicorn Overlord                                  | `6897AC80` | **Playable** |                                                                                                             |
 | Fortnite                                          | `0FF4B5BD` | **Intro**    | Unreal Engine. Regression: crashes during intro (previously reached the "connecting" loading screen)         |
 | Psychonauts 2                                     | `68076383` | **Intro**    | Unreal Engine 4. First frames, then the host drops the Direct3D 12 device                                   |
