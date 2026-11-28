@@ -20,13 +20,13 @@ further than its state says. Logs of a run are in `%APPDATA%\xvalkyrie\logs`.
 
 | Title                                    | ID         | State        | Notes                                                                                                                        |
 | ---------------------------------------- | ---------- | ------------ | ---------------------------------------------------------------------------------------------------------------------------- |
-| DRAGON BALL FighterZ                     | `00F385F6` | **Menu**     | Unreal Engine 4. Reaches main menu, then crashes on accepting the notice (`CreateDerivedGraphicsPipelineStateX` `E_INVALIDARG`) |
-| Forza Motorsport 6 Demo                  | `132D50F5` | **Menu**     | Direct3D 11.X. Intro video has a green tint and textures are glitched/mis-decoded; reaches main menu                          |
+| DRAGON BALL FighterZ                     | `00F385F6` | **In-game**  | Unreal Engine 4. Enters the 3D "FighterZ Lobby" hub with Goku, shadows, audio, saves, and UI (`CreateDerivedGraphicsPipelineStateX` & `GetUserById` fixed) |
+| Forza Motorsport 6 Demo                  | `132D50F5` | **Menu**     | Direct3D 11.X. Intro video plays with the right colors (green tint fixed); reaches menu with striped background textures       |
 | Minecraft: Xbox One Edition              | `149E11AE` | **Menu**     | Direct3D 11.X. Both legacy Xbox One Edition builds work properly with the right picture                                       |
 | Terraria                                 | `1738CA2A` | **Playable** | Main menu and character selection with the right picture; writes its save                                                     |
 | Puyo Puyo Champions                      | `62B3A350` | **Menu**     | Direct3D 11.X. Main menu and mode transitions work without crashing (`1024x2610` BC3 aligned); occasional sprite flicker      |
-| Crash Bandicoot N. Sane Trilogy          | `044D0F74` | **In-game**  | Intro video has a green tint; menu lacks background/button sprites; cutscenes and in-game 3D are black, while audio, controls, and pause menu work |
-| Mega Man 11                              | `1F337CFB` | **Menu**     | Direct3D 11.X. Flickering/font-atlas artifacts on startup, clean main menu and boss select, no audio, drops to ~0.1 FPS on boss info |
+| Crash Bandicoot N. Sane Trilogy          | `044D0F74` | **Playable** | Intro video, 3D cutscenes, full 3D trilogy hub, button icons, audio, controls, and gameplay render with the right colors      |
+| Mega Man 11                              | `1F337CFB` | **Menu**     | Direct3D 11.X. Clean startup text, main menu, and boss select (2D atlas discard preserved); no audio, drops to ~0.1 FPS on boss info |
 | Overcooked                               | `145207D1` | **Menu**     | Unity. 3D kitchen and recipe-book menu ("Press A to Join") with shadows, audio, gamepad input, and connected storage          |
 | Rock Band 4                              | `2DBB840F` | **Boots**    | Direct3D 11.X. Presents frames and reads the gamepad; stays on a black screen                                                 |
 | SPACE JAM: A NEW LEGACY - THE GAME       | `622B018E` | **Playable** | GDK title on Direct3D 12. Plays with the right picture                                                                        |
@@ -35,7 +35,7 @@ further than its state says. Logs of a run are in `%APPDATA%\xvalkyrie\logs`.
 | Puyo Puyo Tetris 2                       | `6AA460A3` | **Menu**     | Direct3D 12. Main menu with the right picture; reads the gamepad                                                             |
 | Rocket League                            | `214E91AC` | **Intro**    | Unreal Engine 3. Initial 3D scene renders broken at very low FPS without UI; pressing A crashes before reaching the main menu |
 | 1001 Spikes                              | `6B2E4F1B` | **Playable** | Plays, with the right picture; reads the gamepad                                                                             |
-| 7 Days to Die                            | `039D30F6` | **Intro**    | Unity. Intro has graphical glitches and the screen glitches when entering the main menu                                       |
+| 7 Days to Die                            | `039D30F6` | **Menu**     | Unity. Clean intro and interactive main menu ("Join Game / New Game / Options") at 1080p                                      |
 | A KING'S TALE: FINAL FANTASY XV          | `05401907` | **Playable** | Direct3D 11.X. Plays with the right picture, audio, and gamepad input                                                        |
 | Cyberpunk 2077                           | `0D42AD14` | **Nothing**  | Launcher package (`cpLauncher.exe`) starts CoreApplication, then stops with missing `engine/` and `r6/` data archives         |
 | Dance Central Spotlight                  | `295F3C44` | **Intro**    | First kits. Stuck in a recurring pause/controller prompt before the main menu that reappears when dismissed                   |
@@ -44,7 +44,7 @@ further than its state says. Logs of a run are in `%APPDATA%\xvalkyrie\logs`.
 | FRU                                      | `3C646A12` | **Intro**    | Unity. Initial loading screen is graphically glitched and does not advance (Kinect title)                                     |
 | FUSER Demo                               | `61BEB2FD` | **Nothing**  | Unreal Engine 4 on Direct3D 12. Crashes on startup after initializing FMOD audio (1 blank frame)                              |
 | Just Dance 2020                          | `13E02891` | **Menu**     | Direct3D 11.X. Black intro after loading; reaches menu with missing button glyphs and does not respond to gamepad input       |
-| Minecraft Story Mode                     | `781521BD` | **Intro**    | Direct3D 11.X. Title screen and DLC check modal without audio, then goes black when entering the main menu                    |
+| Minecraft Story Mode                     | `781521BD` | **Menu**     | Direct3D 11.X. Title screen, DLC check, and interactive 3D main menu ("Play / Episodes") render (dimmed gamma, no audio)      |
 | Peggle 2                                 | `32966611` | **Playable** | Launch kit, Direct3D 11. Plays, with the right picture                                                                       |
 | Pixel Piracy                             | `30D1E0F7` | **Menu**     | Unity. Animated title and main menu ("Press A to start") with pirates, water, audio, and gamepad input                       |
 | Project Spark                            | `60D19E14` | **Playable** | Playable with minor glitches (some features want fuller online/network emulation)                                             |

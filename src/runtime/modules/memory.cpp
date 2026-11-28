@@ -972,7 +972,11 @@ bool promote_range(Physical &state, std::uintptr_t first, std::size_t count, boo
 }
 } // namespace
 bool title_memory_section(std::uintptr_t address, SectionSpan &span) {
-    if (!address)
+    static const bool off = [] {
+        const auto *const v = std::getenv("XV_NO_TITLE_HEAP");
+        return v && *v && *v != '0';
+    }();
+    if (off || !address)
         return false;
     auto &state = physical();
     const std::lock_guard lock(state.mutex);

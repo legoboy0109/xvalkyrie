@@ -623,6 +623,8 @@ int report_fault(EXCEPTION_POINTERS *info, bool last = true) {
     std::fflush(nullptr);
     if (!last) // one the title may yet handle
         return EXCEPTION_CONTINUE_SEARCH;
+    if (std::getenv("XV_STACKS"))
+        detail::report_thread_stacks(info->ContextRecord->Rsp);
     // Unwinding a guest in an unknown state can block or fault again.
     if (auto *const cleanup = fatal_cleanup_fn.load())
         cleanup();
@@ -675,6 +677,8 @@ LONG WINAPI unhandled(EXCEPTION_POINTERS *info) {
     if (guest) {
         std::fprintf(stderr, "[Runtime] on thread %lu:\n", GetCurrentThreadId());
         report_fault(info);
+        if (std::getenv("XV_STACKS"))
+            detail::report_thread_stacks(info->ContextRecord->Rsp);
     }
     return title_filter ? title_filter(info) : EXCEPTION_CONTINUE_SEARCH;
 }

@@ -993,7 +993,7 @@ HRESULT STDMETHODCALLTYPE create_placement_texture2d(void *self, const D3D11_TEX
         result = create_texture2d(self, &host, nullptr, &created);
     if (FAILED(result))
         return result;
-    if (initial)
+    if (initial || (address && !desc->MipLevels))
         track_placement(static_cast<ID3D11Texture2D *>(unwrap(created)), address, tile_mode, pitch);
     if (texture)
         *texture = created;
@@ -1585,7 +1585,7 @@ void probe_draw(ID3D11DeviceContext *host) {
         }
     }
     const int n = ++probe_draws_logged;
-    if (n <= 20) {
+    if (n <= 60) {
         UINT nvp = 1, nsc = 1;
         D3D11_VIEWPORT vp{};
         D3D11_RECT sc{};
@@ -1598,7 +1598,7 @@ void probe_draw(ID3D11DeviceContext *host) {
         ID3D11Buffer *vb = nullptr;
         ID3D11Buffer *vcbs[14]{}, *pcbs[14]{};
         UINT vbs = 0, vbo = 0, vmask = 0, pmask = 0;
-        ID3D11ShaderResourceView *psrv = nullptr;
+        ID3D11ShaderResourceView *psrvs[4]{};
         ID3D11RasterizerState *rs = nullptr;
         ID3D11DepthStencilState *dss = nullptr;
         ID3D11BlendState *bs = nullptr;
@@ -1612,7 +1612,7 @@ void probe_draw(ID3D11DeviceContext *host) {
         host->IAGetVertexBuffers(0, 1, &vb, &vbs, &vbo);
         host->VSGetConstantBuffers(0, 14, vcbs);
         host->PSGetConstantBuffers(0, 14, pcbs);
-        host->PSGetShaderResources(0, 1, &psrv);
+        host->PSGetShaderResources(0, 4, psrvs);
         host->RSGetState(&rs);
         host->OMGetDepthStencilState(&dss, nullptr);
         host->OMGetBlendState(&bs, nullptr, nullptr);
@@ -1638,16 +1638,39 @@ void probe_draw(ID3D11DeviceContext *host) {
                 pcbs[s]->Release();
             }
         }
+        std::string srv_info;
+        for (UINT s = 0; s < 4; ++s) {
+            if (!psrvs[s])
+                continue;
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+            psrvs[s]->GetDesc(&sd);
+            UINT sw = 0, sh = 0, tf = 0;
+            if (ID3D11Resource *sr = nullptr; (psrvs[s]->GetResource(&sr), sr)) {
+                if (ID3D11Texture2D *st = nullptr; SUCCEEDED(sr->QueryInterface(&st))) {
+                    D3D11_TEXTURE2D_DESC stdc{};
+                    st->GetDesc(&stdc);
+                    sw = stdc.Width;
+                    sh = stdc.Height;
+                    tf = static_cast<UINT>(stdc.Format);
+                    st->Release();
+                }
+                sr->Release();
+            }
+            srv_info += " t" + std::to_string(s) + "=" + std::to_string(sw) + "x" +
+                        std::to_string(sh) + "(" + std::to_string(sd.Format) + "/" +
+                        std::to_string(tf) + ")";
+            psrvs[s]->Release();
+        }
         std::fprintf(
             stderr,
             "[Probe] draw #%d: rtv=%ux%u(fmt %u) dsv=%d vp=%.0fx%.0f sc=%ld,%ld..%ld,%ld(en=%d) "
             "cull=%d z=%d(fn=%d) wmask=0x%x vs=%d ps=%d il=%d topo=%u vb=%d(s=%u,o=%u) "
-            "vcbs=0x%x pcbs=0x%x psrv0=%d\n",
+            "vcbs=0x%x pcbs=0x%x%s\n",
             n, rtw, rth, rtf, dsv != nullptr, vp.Width, vp.Height, sc.left, sc.top, sc.right,
             sc.bottom, rsd.ScissorEnable, static_cast<int>(rsd.CullMode), dsd.DepthEnable,
             static_cast<int>(dsd.DepthFunc), bsd.RenderTarget[0].RenderTargetWriteMask,
             vs != nullptr, ps != nullptr, il != nullptr, static_cast<unsigned>(topo), vb != nullptr,
-            vbs, vbo, vmask, pmask, psrv != nullptr);
+            vbs, vbo, vmask, pmask, srv_info.c_str());
         std::fflush(stderr);
         if (vs)
             vs->Release();
@@ -1657,8 +1680,6 @@ void probe_draw(ID3D11DeviceContext *host) {
             il->Release();
         if (vb)
             vb->Release();
-        if (psrv)
-            psrv->Release();
     }
     if (rtv)
         rtv->Release();
@@ -1844,11 +1865,18 @@ void restore_pixel_views(void *self) {
 }
 template <void (STDMETHODCALLTYPE ID3D11DeviceContext::*Set)(UINT, UINT,
                                                              ID3D11ShaderResourceView *const *)>
-void STDMETHODCALLTYPE set_shader_resource(void *self, void **view, UINT slot, UINT) {
-    auto *const host = static_cast<ID3D11ShaderResourceView *>(view ? unwrap(*view) : nullptr);
-    if constexpr (Set == &ID3D11DeviceContext::PSSetShaderResources)
-        keep_pixel_view(self, slot, host);
-    (static_cast<ID3D11DeviceContext *>(unwrap(self))->*Set)(slot, 1, &host);
+void STDMETHODCALLTYPE set_shader_resource(void *self, void **views, UINT slot, UINT header) {
+    if (slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
+        return;
+    const UINT max_count = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - slot;
+    const UINT count = std::clamp(((header >> 16) + 1u) / 8u, 1u, max_count);
+    std::array<ID3D11ShaderResourceView *, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> hosts{};
+    for (UINT i = 0; i < count; ++i) {
+        hosts[i] = static_cast<ID3D11ShaderResourceView *>(views ? unwrap(views[i]) : nullptr);
+        if constexpr (Set == &ID3D11DeviceContext::PSSetShaderResources)
+            keep_pixel_view(self, slot + i, hosts[i]);
+    }
+    (static_cast<ID3D11DeviceContext *>(unwrap(self))->*Set)(slot, count, hosts.data());
 }
 
 // IASetIndexBuffer through the in-object table takes the index size first, as the

@@ -972,9 +972,13 @@ struct PlacedTexture {
 };
 std::mutex placed_texture_mutex;
 std::map<const void *, PlacedTexture> placed_textures;
+void forget_aliased_involving(const void *resource);
 void forget_placed_texture(void *resource) {
-    const std::lock_guard lock(placed_texture_mutex);
-    placed_textures.erase(resource);
+    {
+        const std::lock_guard lock(placed_texture_mutex);
+        placed_textures.erase(resource);
+    }
+    forget_aliased_involving(resource);
 }
 void note_placed_texture(ID3D12Resource *resource, std::uint64_t address,
                          const D3D12_RESOURCE_DESC &desc) {
@@ -999,7 +1003,7 @@ bool placed_texture_address(const void *resource, std::uint64_t &address) {
     address = found->second.address;
     return true;
 }
-// the texture placed at `address` that a title's description `of` describes, with a reference
+// the texture placed at `address` that a title's description `of` describes
 ID3D12Resource *texture_placed_at(std::uint64_t address, const D3D12_RESOURCE_DESC &of) {
     const std::lock_guard lock(placed_texture_mutex);
     for (const auto &[resource, placed] : placed_textures) {
@@ -1007,9 +1011,7 @@ ID3D12Resource *texture_placed_at(std::uint64_t address, const D3D12_RESOURCE_DE
         if (placed.address == address && d.Dimension == of.Dimension && d.Width == of.Width &&
             d.Height == of.Height && d.DepthOrArraySize == of.DepthOrArraySize &&
             d.MipLevels == of.MipLevels && d.Format == of.Format) {
-            auto *const texture = static_cast<ID3D12Resource *>(const_cast<void *>(resource));
-            texture->AddRef();
-            return texture;
+            return static_cast<ID3D12Resource *>(const_cast<void *>(resource));
         }
     }
     return nullptr;
@@ -1031,9 +1033,7 @@ ID3D12Resource *texture_alias_at(std::uint64_t address, const D3D12_RESOURCE_DES
             (d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) &&
             element_bytes(d.Format) == elem) {
-            auto *const texture = static_cast<ID3D12Resource *>(const_cast<void *>(resource));
-            texture->AddRef();
-            return texture;
+            return static_cast<ID3D12Resource *>(const_cast<void *>(resource));
         }
     }
     return nullptr;
@@ -4055,23 +4055,24 @@ struct AliasedTexture {
 };
 std::mutex aliased_texture_mutex;
 std::map<ID3D12Resource *, AliasedTexture> aliased_textures;
-void forget_aliased_texture(ID3D12Resource *dest) {
-    AliasedTexture gone;
+void forget_aliased_involving(const void *resource) {
+    std::vector<ID3D12Resource *> throughs;
     {
         const std::lock_guard lock(aliased_texture_mutex);
-        const auto found = aliased_textures.find(dest);
-        if (found == aliased_textures.end())
-            return;
-        gone = std::move(found->second);
-        aliased_textures.erase(found);
+        for (auto it = aliased_textures.begin(); it != aliased_textures.end();) {
+            if (it->second.dest == resource || it->second.source == resource) {
+                if (it->second.through)
+                    throughs.push_back(it->second.through);
+                it = aliased_textures.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
-    if (gone.through)
-        gone.through->Release();
-    if (gone.source)
-        gone.source->Release();
-    if (gone.dest)
-        gone.dest->Release();
+    for (auto *t : throughs)
+        t->Release();
 }
+void forget_aliased_texture(ID3D12Resource *dest) { forget_aliased_involving(dest); }
 void register_aliased_texture(ID3D12Device *device, ID3D12Resource *dest, ID3D12Resource *source,
                               std::uint64_t address) {
     const auto sd = source->GetDesc(), dd = dest->GetDesc();
@@ -4117,8 +4118,6 @@ void register_aliased_texture(ID3D12Device *device, ID3D12Resource *dest, ID3D12
                                             IID_PPV_ARGS(&through))) ||
         !through)
         return;
-    dest->AddRef();
-    source->AddRef();
     {
         const std::lock_guard lock(aliased_texture_mutex);
         aliased_textures[dest] = {dest, source, through, std::move(sfp), std::move(dfp)};
@@ -4149,10 +4148,8 @@ ID3D12Resource *texture_at(ID3D12Device *self, std::uint64_t address,
         memory_textures.erase(found);
     }
     // the texture the title placed there, if the view is of one like it
-    if (auto *const placed = texture_placed_at(address, *of)) {
-        memory_textures[address] = {placed, *of};
+    if (auto *const placed = texture_placed_at(address, *of))
         return placed;
-    }
     ID3D12Resource *resource = nullptr;
     if (const auto result = create_placed_resource_x(self, address, of, D3D12_RESOURCE_STATE_COMMON,
                                                      nullptr, IID_PPV_ARGS(&resource));
@@ -4168,10 +4165,8 @@ ID3D12Resource *texture_at(ID3D12Device *self, std::uint64_t address,
         }
         return nullptr;
     }
-    if (auto *const alias_src = texture_alias_at(address, *of)) {
+    if (auto *const alias_src = texture_alias_at(address, *of))
         register_aliased_texture(self, resource, alias_src, address);
-        alias_src->Release();
-    }
     memory_textures[address] = {resource, *of};
     return resource;
 }

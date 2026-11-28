@@ -142,12 +142,15 @@ UINT rows(UINT height, DXGI_FORMAT format) {
 }
 // the subresources of a 2D texture in XG's linear layout: per array slice, mips in order
 std::size_t texture_layout(const D3D11_TEXTURE2D_DESC &desc, std::uintptr_t address,
-                           D3D11_SUBRESOURCE_DATA *data, UINT count) {
+                           D3D11_SUBRESOURCE_DATA *data, UINT count, UINT linear_pitch = 0) {
     const UINT mips = std::max(desc.MipLevels, 1u);
+    const auto fsize = format_size(static_cast<std::uint32_t>(desc.Format));
     std::size_t offset = 0;
     for (UINT slice = 0; slice < std::max(desc.ArraySize, 1u); ++slice)
         for (UINT mip = 0; mip < mips; ++mip) {
-            const auto pitch = row_bytes(desc.Width >> mip, desc.Format);
+            auto pitch = row_bytes(desc.Width >> mip, desc.Format);
+            if (mip == 0 && linear_pitch >= desc.Width && !fsize.blocks)
+                pitch = linear_pitch * fsize.bytes;
             const auto bytes = std::size_t{pitch} * rows(desc.Height >> mip, desc.Format);
             if (const auto index = slice * mips + mip; data && index < count)
                 data[index] = {reinterpret_cast<const void *>(address + offset), pitch,
@@ -339,7 +342,8 @@ void upload(ID3D11DeviceContext *context, const Placement &placement) {
     }
     std::vector<D3D11_SUBRESOURCE_DATA> data(std::size_t{std::max(desc.MipLevels, 1u)} *
                                              std::max(desc.ArraySize, 1u));
-    texture_layout(desc, placement.start, data.data(), static_cast<UINT>(data.size()));
+    texture_layout(desc, placement.start, data.data(), static_cast<UINT>(data.size()),
+                   placement.pitch);
     for (UINT index = 0; index < data.size(); ++index)
         context->UpdateSubresource(resource, index, nullptr, data[index].pSysMem,
                                    data[index].SysMemPitch, data[index].SysMemSlicePitch);
