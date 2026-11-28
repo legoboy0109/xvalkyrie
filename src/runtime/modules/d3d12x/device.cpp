@@ -1412,6 +1412,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE host_view(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
 }
 // a constant buffer view of nothing, as the device's inline CreateConstantBufferView writes it
 bool null_buffer(const std::uint32_t *words) { return words[2] == 1 && words[3] == 0x0002403c; }
+bool is_unmarked(std::uintptr_t at, const std::uint32_t *words);
 std::uint64_t gpu_address(std::uint64_t address);
 std::uint64_t readable_bytes(const void *address, std::uint64_t bytes);
 std::uint64_t ring_copy(const void *source, std::uint64_t bytes, std::uint64_t most = 64 << 10,
@@ -1436,7 +1437,7 @@ void decode_written(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
     std::memcpy(&first, words, sizeof first);
     if (first == host_mark)
         resolve(*heap, handle.ptr);
-    if (first == host_mark || first == 0 || null_buffer(words))
+    if (first == host_mark || first == 0 || null_buffer(words) || is_unmarked(handle.ptr, words))
         return;
     // what kinds of descriptors titles write, by the type in the last dword (buffers 0, images
     // 8 and up), once each
@@ -1748,9 +1749,28 @@ std::map<std::uint64_t, BufferRange> buffers_at; // by start
 // title is turned into the host's wherever the host takes one.
 struct MappedBuffer {
     std::uint64_t end, gpu;
+    const void *resource = nullptr;
 };
 std::map<std::uint64_t, MappedBuffer> mapped_at;    // by the address the title has
 std::map<const void *, std::uint64_t> mapped_start; // by resource
+std::atomic<bool> buffers_gone{false};
+void forget_buffer(void *gone) {
+    if (buffers_gone.load(std::memory_order_acquire))
+        return;
+    const std::lock_guard lock(buffer_mutex);
+    if (const auto it = mapped_start.find(gone); it != mapped_start.end()) {
+        if (const auto m = mapped_at.find(it->second);
+            m != mapped_at.end() && m->second.resource == gone)
+            mapped_at.erase(m);
+        mapped_start.erase(it);
+    }
+    for (auto it = buffers_at.begin(); it != buffers_at.end();) {
+        if (it->second.resource == gone)
+            it = buffers_at.erase(it);
+        else
+            ++it;
+    }
+}
 bool mapped_address(const void *resource, std::uint64_t &address) {
     const std::lock_guard lock(buffer_mutex);
     const auto found = mapped_start.find(resource);
@@ -1914,10 +1934,21 @@ void track_buffer(ID3D12Resource *resource, bool mapped = false) {
         mapped_start.erase(resource);
         return;
     }
+    static std::once_flag atexit_registered;
+    std::call_once(atexit_registered, [] {
+        std::atexit([] { buffers_gone.store(true, std::memory_order_release); });
+    });
     auto start = resource->GetGPUVirtualAddress();
     void *memory = nullptr;
     const D3D12_RANGE nothing_read{0, 0};
     const bool kept = mapped && SUCCEEDED(resource->Map(0, &nothing_read, &memory)) && memory;
+    ID3DDestructionNotifier *notifier = nullptr;
+    if (SUCCEEDED(resource->QueryInterface(IID_PPV_ARGS(&notifier))) && notifier) {
+        UINT id = 0;
+        notifier->RegisterDestructionCallback([](void *gone) { forget_buffer(gone); }, resource,
+                                              &id);
+        notifier->Release();
+    }
     const std::lock_guard lock(buffer_mutex);
     if (kept) {
         const auto address = reinterpret_cast<std::uint64_t>(memory);
@@ -1925,12 +1956,15 @@ void track_buffer(ID3D12Resource *resource, bool mapped = false) {
         for (auto old = mapped_at.lower_bound(address);
              old != mapped_at.end() && old->first < address + desc.Width;)
             old = mapped_at.erase(old);
-        mapped_at[address] = {address + desc.Width, start};
+        mapped_at[address] = {address + desc.Width, start, resource};
         mapped_start[resource] = address;
         start = address;
     } else {
         mapped_start.erase(resource);
     }
+    for (auto old = buffers_at.lower_bound(start);
+         old != buffers_at.end() && old->first < start + desc.Width;)
+        old = buffers_at.erase(old);
     buffers_at[start] = {start + desc.Width, resource};
 }
 bool buffer_at(std::uint64_t address, ID3D12Resource *&resource, std::uint64_t &offset,
@@ -2190,6 +2224,13 @@ struct Unmarked {
 };
 std::mutex unmarked_mutex;
 std::unordered_map<std::uintptr_t, Unmarked> unmarked;
+bool is_unmarked(std::uintptr_t at, const std::uint32_t *words) {
+    const std::lock_guard lock(unmarked_mutex);
+    const auto found = unmarked.find(at);
+    return found != unmarked.end() &&
+           found->second.words ==
+               std::array<std::uint32_t, 4>{words[0], words[1], words[2], words[3]};
+}
 void decode_as(const ShadowHeap &heap, std::uintptr_t at, D3D12_DESCRIPTOR_RANGE_TYPE type) {
     std::uint32_t words[4];
     std::memcpy(words, reinterpret_cast<const void *>(at), sizeof words);
@@ -2300,6 +2341,7 @@ void decode_as(const ShadowHeap &heap, std::uintptr_t at, D3D12_DESCRIPTOR_RANGE
                                                D3D12_CPU_DESCRIPTOR_HANDLE)>(device, 19)(
                 device, nullptr, nullptr, &view, host);
         }
+        wrote(heap, at);
     };
     // a descriptor the title cleared is a null one, whose reads give 0: the host's slot may
     // hold anything until it is made so. What decodes to nothing is left unmarked, as it may
@@ -4097,10 +4139,7 @@ void register_aliased_texture(ID3D12Device *device, ID3D12Resource *dest, ID3D12
             sfp[i].Footprint.RowPitch != dfp[i].Footprint.RowPitch)
             return;
     }
-    D3D12_HEAP_PROPERTIES props{};
-    props.Type = D3D12_HEAP_TYPE_CUSTOM;
-    props.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
-    props.MemoryPoolPreference = D3D12_MEMORY_POOL_L1;
+    const D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC bdesc{};
     bdesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     bdesc.Width = sbytes;
@@ -8611,7 +8650,7 @@ Clamper clamper;
 constexpr std::uint64_t clamp_ring = 64ull << 20;
 bool make_clamper(ID3D12Device *device) {
     if (clamper.tried)
-        return clamper.pipeline != nullptr;
+        return clamper.pipeline && clamper.rings[0] && clamper.rings[1];
     clamper.tried = true;
     using Compile =
         HRESULT(WINAPI *)(const void *, SIZE_T, const char *, const void *, void *, const char *,
@@ -8654,8 +8693,7 @@ bool make_clamper(ID3D12Device *device) {
     }
     code->Release();
     // the card's memory, in a heap the host's buffers of the title's are not moved out of
-    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
-                                     D3D12_MEMORY_POOL_L1};
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC ring{};
     ring.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     ring.Width = clamp_ring;
@@ -8663,9 +8701,12 @@ bool make_clamper(ID3D12Device *device) {
     ring.SampleDesc.Count = 1;
     ring.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     ring.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    using Create = HRESULT(STDMETHODCALLTYPE *)(
+        void *, const D3D12_HEAP_PROPERTIES *, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC *,
+        D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
     for (auto *&made : clamper.rings)
-        device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &ring,
-                                        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&made));
+        original<Create>(device, 27)(device, &heap, D3D12_HEAP_FLAG_NONE, &ring,
+                                     D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&made));
     if (!clamper.pipeline || !clamper.rings[0] || !clamper.rings[1])
         std::fprintf(stderr, "[Runtime] indirect records are executed unbounded\n");
     return clamper.pipeline && clamper.rings[0] && clamper.rings[1];
@@ -12025,41 +12066,46 @@ HRESULT WINAPI xbox_create_device(void *, const UINT *parameters, REFIID iid, vo
         IDXGIAdapter1 *chosen = nullptr;
         int best_score = -1;
         if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))) && factory) {
-            IDXGIAdapter1 *candidate = nullptr;
-            for (UINT idx = 0; SUCCEEDED(factory->EnumAdapterByGpuPreference(
-                     idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&candidate)));
-                 ++idx, candidate = nullptr) {
-                DXGI_ADAPTER_DESC1 desc{};
-                candidate->GetDesc1(&desc);
-                if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
-                    candidate->Release();
-                    continue;
-                }
-                ID3D12Device *probe = nullptr;
-                if (FAILED(create(candidate, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&probe))) ||
-                    !probe) {
-                    candidate->Release();
-                    continue;
-                }
-                D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_6};
-                const bool sm66 = SUCCEEDED(probe->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL,
-                                                                       &sm, sizeof sm)) &&
-                                  sm.HighestShaderModel >= D3D_SHADER_MODEL_6_6;
-                D3D12_FEATURE_DATA_D3D12_OPTIONS7 opt7{};
-                const bool mesh = SUCCEEDED(probe->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7,
-                                                                       &opt7, sizeof opt7)) &&
-                                  opt7.MeshShaderTier >= D3D12_MESH_SHADER_TIER_1;
-                probe->Release();
-                const int score = (mesh ? 4 : 0) + (sm66 ? 2 : 0) + (idx == 0 ? 1 : 0);
-                if (score > best_score) {
-                    if (chosen)
-                        chosen->Release();
-                    chosen = candidate;
-                    best_score = score;
-                    if (mesh && sm66)
-                        break;
-                } else {
-                    candidate->Release();
+            if (const auto *const warp = std::getenv("XV_D3D_WARP");
+                warp && *warp && *warp != '0') {
+                factory->EnumWarpAdapter(IID_PPV_ARGS(&chosen));
+            } else {
+                IDXGIAdapter1 *candidate = nullptr;
+                for (UINT idx = 0; SUCCEEDED(factory->EnumAdapterByGpuPreference(
+                         idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&candidate)));
+                     ++idx, candidate = nullptr) {
+                    DXGI_ADAPTER_DESC1 desc{};
+                    candidate->GetDesc1(&desc);
+                    if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
+                        candidate->Release();
+                        continue;
+                    }
+                    ID3D12Device *probe = nullptr;
+                    if (FAILED(create(candidate, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&probe))) ||
+                        !probe) {
+                        candidate->Release();
+                        continue;
+                    }
+                    D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_6};
+                    const bool sm66 = SUCCEEDED(probe->CheckFeatureSupport(
+                                          D3D12_FEATURE_SHADER_MODEL, &sm, sizeof sm)) &&
+                                      sm.HighestShaderModel >= D3D_SHADER_MODEL_6_6;
+                    D3D12_FEATURE_DATA_D3D12_OPTIONS7 opt7{};
+                    const bool mesh = SUCCEEDED(probe->CheckFeatureSupport(
+                                          D3D12_FEATURE_D3D12_OPTIONS7, &opt7, sizeof opt7)) &&
+                                      opt7.MeshShaderTier >= D3D12_MESH_SHADER_TIER_1;
+                    probe->Release();
+                    const int score = (mesh ? 4 : 0) + (sm66 ? 2 : 0) + (idx == 0 ? 1 : 0);
+                    if (score > best_score) {
+                        if (chosen)
+                            chosen->Release();
+                        chosen = candidate;
+                        best_score = score;
+                        if (mesh && sm66)
+                            break;
+                    } else {
+                        candidate->Release();
+                    }
                 }
             }
             factory->Release();

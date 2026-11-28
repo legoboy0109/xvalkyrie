@@ -1,0 +1,39 @@
+#!/usr/bin/env sh
+set -eu
+
+if [ "${XV_SKIP_HOOKS:-0}" = "1" ]; then
+    exit 0
+fi
+
+zero="0000000000000000000000000000000000000000"
+saw_refs=0
+has_push=0
+if [ ! -t 0 ]; then
+    while read -r _local_ref local_oid _remote_ref _remote_oid; do
+        [ -z "${local_oid:-}" ] && continue
+        saw_refs=1
+        if [ "$local_oid" != "$zero" ]; then
+            has_push=1
+        fi
+    done
+    if [ "$saw_refs" -eq 1 ] && [ "$has_push" -eq 0 ]; then
+        exit 0
+    fi
+fi
+
+cd "$(git rev-parse --show-toplevel)"
+
+echo "[pre-push] Checking clang-format..."
+if ! command -v clang-format >/dev/null 2>&1; then
+    echo "[pre-push] clang-format not found (install with: pip install clang-format==18.1.8)" >&2
+    exit 1
+fi
+git ls-files -z 'src/*.c' 'src/*.cpp' 'src/*.hpp' 'tests/*.cpp' | xargs -0 clang-format --dry-run --Werror
+
+echo "[pre-push] Building Release and running tests on host GPU..."
+MSYS_NO_PATHCONV=1 cmd.exe /c "build.cmd Release --test"
+
+echo "[pre-push] Running D3D12/runtime tests on WARP (CI parity)..."
+XV_D3D_WARP=1 ctest --test-dir build/win -C Release --output-on-failure -R parsers
+
+echo "[pre-push] All checks passed."
