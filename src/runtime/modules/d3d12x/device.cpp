@@ -766,7 +766,7 @@ void *scratch_memory(ID3D12Resource *self) {
     const bool known = scratch_maps.contains(self);
     auto &scratch = scratch_maps[self];
     if (scratch.size < size) {
-        const auto alloc_size = std::max(size * 2, size + (16ull << 20));
+        const auto alloc_size = size + std::max<std::uint64_t>(size * 2, 65536ull);
         scratch = {VirtualAlloc(nullptr, static_cast<SIZE_T>(alloc_size),
                                 MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE),
                    size};
@@ -4682,6 +4682,8 @@ HRESULT STDMETHODCALLTYPE deferred_graphics_pipeline(ID3D12Device *self,
 HRESULT STDMETHODCALLTYPE deferred_compute_pipeline(ID3D12Device *self,
                                                     const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc,
                                                     REFIID iid, void **state);
+HRESULT wrap_ready_pipeline(ID3D12Device *self, ID3D12PipelineState *host, REFIID iid,
+                            void **state);
 // What each graphics pipeline was made from, as the host was given it: the console derives
 // a pipeline from another with some of its state changed, and the host makes one whole.
 // Shaders are kept once each, however many pipelines use them.
@@ -4972,15 +4974,17 @@ HRESULT STDMETHODCALLTYPE create_derived_graphics_pipeline(ID3D12Device *self,
             desc.BlendState = states[i].blend;
         else if (states[i].type == 3)
             desc.SampleMask = states[i].sample_mask;
-    const auto result = original<Create>(self, 10)(self, &desc, iid, state);
-    if (SUCCEEDED(result))
-        lost_pipeline("derived", state, desc.pRootSignature);
-    if (SUCCEEDED(result) && *state) {
-        keep_pipeline(*state, desc);
+    ID3D12PipelineState *made_host = nullptr;
+    const auto result = original<Create>(self, 10)(self, &desc, IID_PPV_ARGS(&made_host));
+    if (SUCCEEDED(result) && made_host) {
+        void *raw_host = made_host;
+        lost_pipeline("derived", &raw_host, desc.pRootSignature);
+        keep_pipeline(made_host, desc);
         if (const auto uses = heap_uses(source)) {
             const std::lock_guard lock(kept_mutex);
-            heap_pipelines[*state] = uses;
+            heap_pipelines[made_host] = uses;
         }
+        return wrap_ready_pipeline(self, made_host, iid, state);
     } else {
         std::fprintf(stderr, "[Runtime] CreateDerivedGraphicsPipelineStateX: 0x%08lx\n",
                      static_cast<unsigned long>(result));
@@ -11532,6 +11536,18 @@ HRESULT hand_out_deferred(std::unique_ptr<DeferredPipeline> pipeline, REFIID iid
     const auto result = deferred_query(made, iid, state);
     deferred_release(made);
     return result;
+}
+HRESULT wrap_ready_pipeline(ID3D12Device *self, ID3D12PipelineState *host, REFIID iid,
+                            void **state) {
+    if (!deferrable(iid)) {
+        *state = host;
+        return S_OK;
+    }
+    auto wrapped = std::make_unique<DeferredPipeline>();
+    wrapped->device = self;
+    wrapped->host = host;
+    wrapped->ready.store(true, std::memory_order_release);
+    return hand_out_deferred(std::move(wrapped), iid, state);
 }
 HRESULT STDMETHODCALLTYPE deferred_graphics_pipeline(ID3D12Device *self,
                                                      const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,

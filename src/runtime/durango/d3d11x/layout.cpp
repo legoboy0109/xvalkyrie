@@ -2607,11 +2607,98 @@ void STDMETHODCALLTYPE set_shader(void *self, void *shader) {
                                                              nullptr, 0);
 }
 
+struct TexShadow {
+    std::vector<std::byte> bytes;
+    UINT row_pitch = 0, slice_pitch = 0;
+    bool host_mapped = false;
+    void *host_ptr = nullptr;
+};
+std::mutex tex_map_mutex;
+std::map<std::pair<ID3D11Resource *, UINT>, TexShadow> tex_shadows;
+std::map<std::tuple<ID3D11DeviceContext *, ID3D11Resource *, UINT>, bool> tex_active_maps;
+
+UINT tex_format_bpp(DXGI_FORMAT fmt) {
+    if (fmt >= DXGI_FORMAT_R32G32B32A32_TYPELESS && fmt <= DXGI_FORMAT_R32G32B32A32_SINT)
+        return 16;
+    if (fmt >= DXGI_FORMAT_R32G32B32_TYPELESS && fmt <= DXGI_FORMAT_R32G32B32_SINT)
+        return 12;
+    if ((fmt >= DXGI_FORMAT_R16G16B16A16_TYPELESS && fmt <= DXGI_FORMAT_X32_TYPELESS_G8X24_UINT) ||
+        fmt == DXGI_FORMAT_Y416)
+        return 8;
+    if ((fmt >= DXGI_FORMAT_R10G10B10A2_TYPELESS && fmt <= DXGI_FORMAT_X24_TYPELESS_G8_UINT) ||
+        (fmt >= DXGI_FORMAT_B8G8R8A8_UNORM && fmt <= DXGI_FORMAT_B8G8R8X8_UNORM_SRGB))
+        return 4;
+    if ((fmt >= DXGI_FORMAT_R8G8_TYPELESS && fmt <= DXGI_FORMAT_R16_SINT) ||
+        fmt == DXGI_FORMAT_B5G6R5_UNORM || fmt == DXGI_FORMAT_B5G5R5A1_UNORM ||
+        fmt == DXGI_FORMAT_B4G4R4A4_UNORM)
+        return 2;
+    if (fmt >= DXGI_FORMAT_R8_TYPELESS && fmt <= DXGI_FORMAT_A8_UNORM)
+        return 1;
+    return 0;
+}
+
 HRESULT STDMETHODCALLTYPE context_map(void *self, void *resource, UINT subresource,
                                       D3D11_MAP map_type, UINT flags,
                                       D3D11_MAPPED_SUBRESOURCE *mapped) {
     auto *const ctx = static_cast<ID3D11DeviceContext *>(unwrap(self));
     auto *const res = static_cast<ID3D11Resource *>(unwrap(resource));
+    if (res && mapped) {
+        D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+        res->GetType(&dim);
+        if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+            auto *const tex = static_cast<ID3D11Texture2D *>(res);
+            D3D11_TEXTURE2D_DESC td{};
+            tex->GetDesc(&td);
+            const UINT mip = subresource % std::max(td.MipLevels, 1u);
+            const UINT w = std::max(td.Width >> mip, 1u), h = std::max(td.Height >> mip, 1u);
+            const UINT bpp = tex_format_bpp(td.Format);
+            // Preserve previous pixels on Xbox One UMA when titles update font/sprite atlases
+            // partially via MAP_WRITE_DISCARD or map DEFAULT textures directly.
+            if (bpp > 0 && td.SampleDesc.Count <= 1 &&
+                (td.Usage == D3D11_USAGE_DYNAMIC || td.Usage == D3D11_USAGE_DEFAULT) &&
+                map_type != D3D11_MAP_READ) {
+                if (td.Usage == D3D11_USAGE_DYNAMIC) {
+                    const auto hr =
+                        ctx->Map(res, subresource,
+                                 map_type == D3D11_MAP_WRITE ? D3D11_MAP_WRITE_DISCARD : map_type,
+                                 flags, mapped);
+                    if (SUCCEEDED(hr) && mapped->pData) {
+                        const std::lock_guard lock(tex_map_mutex);
+                        auto &sh = tex_shadows[{res, subresource}];
+                        const std::size_t total = std::size_t{mapped->RowPitch} * h;
+                        if (sh.bytes.size() != total) {
+                            sh.bytes.assign(total, std::byte{0});
+                            sh.row_pitch = mapped->RowPitch;
+                            sh.slice_pitch = static_cast<UINT>(total);
+                        } else {
+                            std::memcpy(mapped->pData, sh.bytes.data(), total);
+                        }
+                        sh.host_mapped = true;
+                        sh.host_ptr = mapped->pData;
+                        tex_active_maps[{ctx, res, subresource}] = true;
+                        return hr;
+                    }
+                } else {
+                    const std::lock_guard lock(tex_map_mutex);
+                    auto &sh = tex_shadows[{res, subresource}];
+                    const UINT pitch = (w * bpp + 255u) & ~255u;
+                    const std::size_t total = std::size_t{pitch} * h;
+                    if (sh.bytes.size() != total) {
+                        sh.bytes.assign(total, std::byte{0});
+                        sh.row_pitch = pitch;
+                        sh.slice_pitch = static_cast<UINT>(total);
+                    }
+                    sh.host_mapped = false;
+                    sh.host_ptr = nullptr;
+                    mapped->pData = sh.bytes.data();
+                    mapped->RowPitch = sh.row_pitch;
+                    mapped->DepthPitch = sh.slice_pitch;
+                    tex_active_maps[{ctx, res, subresource}] = false;
+                    return S_OK;
+                }
+            }
+        }
+    }
     const auto hr = ctx->Map(res, subresource, map_type, flags, mapped);
     if (SUCCEEDED(hr) && mapped && mapped->pData && subresource == 0) {
         const std::lock_guard lock(cb_mutex);
@@ -2623,6 +2710,39 @@ HRESULT STDMETHODCALLTYPE context_map(void *self, void *resource, UINT subresour
 void STDMETHODCALLTYPE context_unmap(void *self, void *resource, UINT subresource) {
     auto *const ctx = static_cast<ID3D11DeviceContext *>(unwrap(self));
     auto *const res = static_cast<ID3D11Resource *>(unwrap(resource));
+    {
+        std::vector<std::byte> upload_copy;
+        UINT up_row = 0, up_slice = 0;
+        bool was_tex = false, host_mapped = false;
+        {
+            const std::lock_guard lock(tex_map_mutex);
+            if (const auto act = tex_active_maps.find({ctx, res, subresource});
+                act != tex_active_maps.end()) {
+                was_tex = true;
+                host_mapped = act->second;
+                tex_active_maps.erase(act);
+                if (auto it = tex_shadows.find({res, subresource}); it != tex_shadows.end()) {
+                    if (host_mapped && it->second.host_ptr) {
+                        std::memcpy(it->second.bytes.data(), it->second.host_ptr,
+                                    it->second.bytes.size());
+                        it->second.host_ptr = nullptr;
+                    } else if (!host_mapped) {
+                        upload_copy = it->second.bytes;
+                        up_row = it->second.row_pitch;
+                        up_slice = it->second.slice_pitch;
+                    }
+                }
+            }
+        }
+        if (was_tex) {
+            if (host_mapped)
+                ctx->Unmap(res, subresource);
+            else if (!upload_copy.empty())
+                ctx->UpdateSubresource(res, subresource, nullptr, upload_copy.data(), up_row,
+                                       up_slice);
+            return;
+        }
+    }
     if (subresource == 0) {
         const std::lock_guard lock(cb_mutex);
         if (const auto m = cb_mapped.find({ctx, res}); m != cb_mapped.end()) {
