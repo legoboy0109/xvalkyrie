@@ -3,6 +3,7 @@
 #include "app/version.hpp"
 #include "backends/graphics/backend.hpp"
 #include "backends/input/input.hpp"
+#include "runtime/modules/achievements.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -101,6 +102,8 @@ constexpr LanguageEntry languages[] = {
 };
 
 constexpr const char *age_groups[] = {"Unknown", "Child", "Teen", "Adult"};
+constexpr const char *reputations[] = {"Good", "Fair", "Needs work", "Avoid me"};
+constexpr const char *account_tiers[] = {"Ultimate / Gold", "Free / Silver", "Guest"};
 constexpr float profile_field = 240;
 // The profile in use at a glance: its initial on a disc, the gamertag, what tells it from
 // the others and its gamerscore.
@@ -113,7 +116,9 @@ void profile_card(const Fonts &fonts, const ConsoleSettings &profile) {
     list->AddRectFilled(min, {min.x + width, min.y + height}, IM_COL32(255, 255, 255, 14), 8);
     list->AddRect(min, {min.x + width, min.y + height}, IM_COL32(255, 255, 255, 26), 8);
     const ImVec2 center{min.x + 18 + radius, min.y + height / 2};
-    list->AddCircleFilled(center, radius, color::fade(color::scarlet, .9f), 48);
+    const auto pal = runtime::modules::avatar_palette[std::min<std::size_t>(
+        profile.avatar_color, runtime::modules::avatar_palette.size() - 1)];
+    list->AddCircleFilled(center, radius, IM_COL32(pal.r, pal.g, pal.b, 230), 48);
     // the first character of the gamertag, all the bytes of it
     std::size_t bytes = profile.gamertag.empty() ? 0 : 1;
     while (bytes < profile.gamertag.size() &&
@@ -126,7 +131,11 @@ void profile_card(const Fonts &fonts, const ConsoleSettings &profile) {
     const auto letter = heading->CalcTextSizeA(heading->FontSize, FLT_MAX, 0, initial.c_str());
     list->AddText(heading, heading->FontSize, {center.x - letter.x / 2, center.y - letter.y / 2},
                   IM_COL32_WHITE, initial.c_str());
-    const auto score = "G  " + std::to_string(profile.gamerscore);
+    const auto unlocked =
+        runtime::modules::total_unlocked_achievements(profile_directory(profile.profile));
+    const auto score =
+        "G  " + std::to_string(profile.gamerscore) +
+        (unlocked ? "  \xc2\xb7  " + std::to_string(unlocked) + " unlocked" : std::string());
     const float pill =
         fonts.small->CalcTextSizeA(fonts.small->FontSize, FLT_MAX, 0, score.c_str()).x + 14;
     badge(list, fonts, {min.x + width - pill - 18, min.y + (height - badge_height) / 2},
@@ -137,9 +146,11 @@ void profile_card(const Fonts &fonts, const ConsoleSettings &profile) {
     ImGui::PopFont();
     list->AddText(heading, heading->FontSize, {left, min.y + 16}, color::text, gamertag.c_str());
     ImGui::PushFont(fonts.small);
-    const auto line = fitted(profile.profile + "  \xc2\xb7  XUID " + profile.xbox_user_id +
-                                 "  \xc2\xb7  " + age_groups[std::min(profile.age_group, 3u)],
-                             room);
+    const auto line =
+        fitted(profile.profile + "  \xc2\xb7  XUID " + profile.xbox_user_id + "  \xc2\xb7  " +
+                   account_tiers[std::min(profile.account_tier, 2u)] + "  \xc2\xb7  " +
+                   age_groups[std::min(profile.age_group, 3u)],
+               room);
     ImGui::PopFont();
     list->AddText(fonts.small, fonts.small->FontSize, {left, min.y + 16 + heading->FontSize + 4},
                   color::muted, line.c_str());
@@ -473,6 +484,36 @@ void Settings::profiles(const Fonts &fonts, const Host &host, ConsoleSettings &s
             settings.age_group = static_cast<std::uint32_t>(age);
             changed();
         }
+        setting(fonts, "Account tier",
+                "Membership and privileges reported to Xbox Live and multiplayer checks.");
+        int tier = static_cast<int>(std::min(settings.account_tier, 2u));
+        if (segmented("tier", account_tiers, tier)) {
+            settings.account_tier = static_cast<std::uint32_t>(tier);
+            changed();
+        }
+        setting(fonts, "Reputation", "Xbox Live player standing reported to titles.");
+        int rep = static_cast<int>(std::min(settings.reputation, 3u));
+        if (segmented("reputation", reputations, rep)) {
+            settings.reputation = static_cast<std::uint32_t>(rep);
+            changed();
+        }
+        setting(fonts, "Avatar color",
+                "Used for the profile badge and generated gamerpic PNG (or put avatar.png in the "
+                "profile folder).");
+        ImGui::SetNextItemWidth(profile_field);
+        const auto cur_color = runtime::modules::avatar_palette[std::min<std::size_t>(
+            settings.avatar_color, runtime::modules::avatar_palette.size() - 1)];
+        if (ImGui::BeginCombo("##avatar_color", cur_color.name)) {
+            for (std::size_t i = 0; i < runtime::modules::avatar_palette.size(); ++i) {
+                const auto &entry = runtime::modules::avatar_palette[i];
+                if (ImGui::Selectable(entry.name, settings.avatar_color == i) &&
+                    settings.avatar_color != i) {
+                    settings.avatar_color = static_cast<std::uint32_t>(i);
+                    changed();
+                }
+            }
+            ImGui::EndCombo();
+        }
         end_settings();
     }
 
@@ -480,12 +521,16 @@ void Settings::profiles(const Fonts &fonts, const Host &host, ConsoleSettings &s
     const auto folder = profile_directory(settings.profile);
     bool remove = false;
     if (begin_settings("files")) {
-        setting(fonts, "Folder", "The profile's settings and the saves made as this user.");
+        setting(fonts, "Folder",
+                "The profile's settings, saves and unlocked achievements for this user.");
         if (ImGui::Button("Open folder"))
             show_folder(folder);
         ImGui::SameLine();
         if (ImGui::Button("Open saves"))
             show_folder(folder / "saves");
+        ImGui::SameLine();
+        if (ImGui::Button("Open achievements"))
+            show_folder(folder / "achievements");
         setting(fonts, "Delete",
                 names.size() > 1 ? "The profile and its saves. They cannot be brought back."
                                  : "The only profile there is cannot be deleted.");
@@ -626,6 +671,47 @@ void Settings::console(const Fonts &fonts, const Host &host, ConsoleSettings &se
         choose("series model", Target::scarlett, settings.series_model);
         setting(fonts, "Xbox One titles", "The console they are told they run on.");
         choose("one model", Target::durango, settings.one_model);
+        end_settings();
+    }
+    section(fonts, "Network & Xbox Live");
+    if (begin_settings("network")) {
+        setting(fonts, "Network mode",
+                settings.network_mode == NetworkMode::xbox_live
+                    ? "Xbox Live: emulates Xbox Live tokens, profile, social, title storage and "
+                      "achievements locally while keeping sockets open."
+                : settings.network_mode == NetworkMode::local
+                    ? "Local / Direct: host sockets and HTTP without local Xbox Live service "
+                      "interception."
+                    : "Offline: console reports no connection and refuses sockets and HTTP.");
+        static constexpr const char *net_modes[] = {"Xbox Live", "Local / Direct", "Offline"};
+        int net_mode = static_cast<int>(settings.network_mode);
+        if (segmented("network_mode", net_modes, net_mode)) {
+            settings.network_mode = static_cast<NetworkMode>(net_mode);
+            changed();
+        }
+        setting(fonts, "Xbox Live sandbox",
+                "Sandbox ID reported to titles (RETAIL for retail releases).");
+        std::snprintf(sandbox_id_, sizeof sandbox_id_, "%s", settings.sandbox_id.c_str());
+        ImGui::SetNextItemWidth(180);
+        ImGui::InputText("##sandbox", sandbox_id_, sizeof sandbox_id_);
+        if (ImGui::IsItemDeactivatedAfterEdit() && *sandbox_id_) {
+            settings.sandbox_id = sandbox_id_;
+            changed();
+        }
+        end_settings();
+    }
+    section(fonts, "Achievements");
+    if (begin_settings("achievements")) {
+        setting(fonts, "Track achievements",
+                "Unlock and save achievements per profile and add their Gamerscore.");
+        if (ImGui::Checkbox("##achievements", &settings.achievements))
+            changed();
+        setting(fonts, "Unlock notifications",
+                "Show newly unlocked achievements in the title window's caption.");
+        ImGui::BeginDisabled(!settings.achievements);
+        if (ImGui::Checkbox("##achievement_notifications", &settings.achievement_notifications))
+            changed();
+        ImGui::EndDisabled();
         end_settings();
     }
     section(fonts, "Language");

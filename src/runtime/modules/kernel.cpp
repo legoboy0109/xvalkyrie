@@ -2,6 +2,7 @@
 #include "runtime/common/com_forward.hpp"
 #include "runtime/common/runtime.hpp"
 #include "runtime/modules/locale.hpp"
+#include "runtime/modules/network.hpp"
 #include "runtime/modules/placement.hpp"
 #include <algorithm>
 #include <atomic>
@@ -687,6 +688,8 @@ HRESULT WINAPI co_create_instance(const GUID *class_id, IUnknown *outer, DWORD c
         *object = audio_info();
         return S_OK;
     }
+    if (object && wrap_xml_http_request(*class_id, *iid, object))
+        return S_OK;
     auto result = CoCreateInstance(*class_id, outer, context, *iid, object);
     // a console title's threads have COM without asking for it
     if (result == CO_E_NOTINITIALIZED && SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)))

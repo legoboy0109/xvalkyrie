@@ -97,8 +97,10 @@ std::wstring title_info(std::wstring_view key) {
         return info.title_id;
     if (key == L"service_config_id")
         return info.service_config_id;
-    if (key == L"sandbox_id")
-        return L"RETAIL";
+    if (key == L"sandbox_id") {
+        const auto &configured = console_settings().sandbox_id;
+        return configured.empty() ? L"RETAIL" : configured;
+    }
     if (key == L"package_name")
         return info.name;
     if (key == L"package_publisher")

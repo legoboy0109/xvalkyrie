@@ -6,6 +6,7 @@
 #include <mutex>
 #include <utility>
 #include <windows.h>
+#include <winstring.h>
 
 namespace xv::runtime::durango::winrt {
 namespace {
@@ -268,10 +269,278 @@ class Iterator final : public IInspectable {
 IInspectable *make_iterator(const std::vector<IInspectable *> &items) {
     return new Iterator(items);
 }
+
+class U32Iterator final : public IInspectable {
+  public:
+    explicit U32Iterator(std::vector<std::uint32_t> items) : items_(std::move(items)) {}
+    STDMETHODIMP QueryInterface(REFIID, void **object) override {
+        if (!object)
+            return E_POINTER;
+        *object = this;
+        AddRef();
+        return S_OK;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return ++references_; }
+    STDMETHODIMP_(ULONG) Release() override {
+        const auto left = --references_;
+        if (!left)
+            delete this;
+        return left;
+    }
+    STDMETHODIMP GetIids(ULONG *count, IID **iids) override {
+        *count = 0;
+        *iids = nullptr;
+        return S_OK;
+    }
+    STDMETHODIMP GetRuntimeClassName(HSTRING *name) override {
+        *name = nullptr;
+        return S_OK;
+    }
+    STDMETHODIMP GetTrustLevel(TrustLevel *level) override {
+        *level = BaseTrust;
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE get_Current(std::uint32_t *item) {
+        if (at_ >= items_.size())
+            return E_BOUNDS;
+        *item = items_[at_];
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE get_HasCurrent(boolean *value) {
+        *value = at_ < items_.size();
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE MoveNext(boolean *value) {
+        if (at_ < items_.size())
+            ++at_;
+        *value = at_ < items_.size();
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE GetMany(unsigned capacity, std::uint32_t *items,
+                                              unsigned *actual) {
+        unsigned count = 0;
+        for (; count < capacity && at_ < items_.size(); ++count, ++at_)
+            items[count] = items_[at_];
+        *actual = count;
+        return S_OK;
+    }
+
+  private:
+    std::vector<std::uint32_t> items_;
+    std::size_t at_ = 0;
+    std::atomic<ULONG> references_{1};
+};
+
+class U32VectorView final : public IInspectable {
+  public:
+    explicit U32VectorView(std::vector<std::uint32_t> items) : items_(std::move(items)) {}
+    STDMETHODIMP QueryInterface(REFIID iid, void **object) override {
+        constexpr GUID marshal{0x00000003, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}};
+        if (!object)
+            return E_POINTER;
+        *object = nullptr;
+        if (iid == marshal)
+            return E_NOINTERFACE;
+        *object = this;
+        AddRef();
+        return S_OK;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return ++references_; }
+    STDMETHODIMP_(ULONG) Release() override {
+        const auto left = --references_;
+        if (!left)
+            delete this;
+        return left;
+    }
+    STDMETHODIMP GetIids(ULONG *count, IID **iids) override {
+        *count = 0;
+        *iids = nullptr;
+        return S_OK;
+    }
+    STDMETHODIMP GetRuntimeClassName(HSTRING *name) override {
+        *name = nullptr;
+        return S_OK;
+    }
+    STDMETHODIMP GetTrustLevel(TrustLevel *level) override {
+        *level = BaseTrust;
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE GetAt(std::uint64_t index, std::uint32_t *item) {
+        if (index >> 32) {
+            *reinterpret_cast<IInspectable **>(index) = new U32Iterator(items_);
+            return S_OK;
+        }
+        if (index >= items_.size())
+            return E_BOUNDS;
+        *item = items_[index];
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE get_Size(unsigned *size) {
+        *size = static_cast<unsigned>(items_.size());
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE IndexOf(std::uint32_t item, unsigned *index, boolean *found) {
+        const auto pos = std::find(items_.begin(), items_.end(), item);
+        *found = pos != items_.end();
+        *index = *found ? static_cast<unsigned>(pos - items_.begin()) : 0;
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE GetMany(unsigned start, unsigned capacity,
+                                              std::uint32_t *items, unsigned *actual) {
+        unsigned count = 0;
+        for (; count < capacity && start + count < items_.size(); ++count)
+            items[count] = items_[start + count];
+        *actual = count;
+        return S_OK;
+    }
+
+  private:
+    std::vector<std::uint32_t> items_;
+    std::atomic<ULONG> references_{1};
+};
+
+class StringIterator final : public IInspectable {
+  public:
+    explicit StringIterator(std::vector<std::wstring> items) : items_(std::move(items)) {}
+    STDMETHODIMP QueryInterface(REFIID, void **object) override {
+        if (!object)
+            return E_POINTER;
+        *object = this;
+        AddRef();
+        return S_OK;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return ++references_; }
+    STDMETHODIMP_(ULONG) Release() override {
+        const auto left = --references_;
+        if (!left)
+            delete this;
+        return left;
+    }
+    STDMETHODIMP GetIids(ULONG *count, IID **iids) override {
+        *count = 0;
+        *iids = nullptr;
+        return S_OK;
+    }
+    STDMETHODIMP GetRuntimeClassName(HSTRING *name) override {
+        *name = nullptr;
+        return S_OK;
+    }
+    STDMETHODIMP GetTrustLevel(TrustLevel *level) override {
+        *level = BaseTrust;
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE get_Current(HSTRING *item) {
+        if (at_ >= items_.size())
+            return E_BOUNDS;
+        return WindowsCreateString(items_[at_].c_str(), static_cast<UINT32>(items_[at_].size()),
+                                   item);
+    }
+    virtual HRESULT STDMETHODCALLTYPE get_HasCurrent(boolean *value) {
+        *value = at_ < items_.size();
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE MoveNext(boolean *value) {
+        if (at_ < items_.size())
+            ++at_;
+        *value = at_ < items_.size();
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE GetMany(unsigned capacity, HSTRING *items, unsigned *actual) {
+        unsigned count = 0;
+        for (; count < capacity && at_ < items_.size(); ++count, ++at_)
+            WindowsCreateString(items_[at_].c_str(), static_cast<UINT32>(items_[at_].size()),
+                                &items[count]);
+        *actual = count;
+        return S_OK;
+    }
+
+  private:
+    std::vector<std::wstring> items_;
+    std::size_t at_ = 0;
+    std::atomic<ULONG> references_{1};
+};
+
+class StringVectorView final : public IInspectable {
+  public:
+    explicit StringVectorView(std::vector<std::wstring> items) : items_(std::move(items)) {}
+    STDMETHODIMP QueryInterface(REFIID iid, void **object) override {
+        constexpr GUID marshal{0x00000003, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}};
+        if (!object)
+            return E_POINTER;
+        *object = nullptr;
+        if (iid == marshal)
+            return E_NOINTERFACE;
+        *object = this;
+        AddRef();
+        return S_OK;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return ++references_; }
+    STDMETHODIMP_(ULONG) Release() override {
+        const auto left = --references_;
+        if (!left)
+            delete this;
+        return left;
+    }
+    STDMETHODIMP GetIids(ULONG *count, IID **iids) override {
+        *count = 0;
+        *iids = nullptr;
+        return S_OK;
+    }
+    STDMETHODIMP GetRuntimeClassName(HSTRING *name) override {
+        *name = nullptr;
+        return S_OK;
+    }
+    STDMETHODIMP GetTrustLevel(TrustLevel *level) override {
+        *level = BaseTrust;
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE GetAt(std::uint64_t index, HSTRING *item) {
+        if (index >> 32) {
+            *reinterpret_cast<IInspectable **>(index) = new StringIterator(items_);
+            return S_OK;
+        }
+        if (index >= items_.size())
+            return E_BOUNDS;
+        return WindowsCreateString(items_[index].c_str(), static_cast<UINT32>(items_[index].size()),
+                                   item);
+    }
+    virtual HRESULT STDMETHODCALLTYPE get_Size(unsigned *size) {
+        *size = static_cast<unsigned>(items_.size());
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE IndexOf(HSTRING item, unsigned *index, boolean *found) {
+        UINT32 len = 0;
+        const wchar_t *raw = WindowsGetStringRawBuffer(item, &len);
+        const std::wstring_view needle(raw, len);
+        const auto pos = std::find(items_.begin(), items_.end(), needle);
+        *found = pos != items_.end();
+        *index = *found ? static_cast<unsigned>(pos - items_.begin()) : 0;
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE GetMany(unsigned start, unsigned capacity, HSTRING *items,
+                                              unsigned *actual) {
+        unsigned count = 0;
+        for (; count < capacity && start + count < items_.size(); ++count)
+            WindowsCreateString(items_[start + count].c_str(),
+                                static_cast<UINT32>(items_[start + count].size()), &items[count]);
+        *actual = count;
+        return S_OK;
+    }
+
+  private:
+    std::vector<std::wstring> items_;
+    std::atomic<ULONG> references_{1};
+};
 } // namespace
 
 void *make_vector_view(std::vector<IInspectable *> items) {
     return static_cast<IObjectVectorView *>(new VectorView(std::move(items)));
+}
+void *make_u32_vector_view(std::vector<std::uint32_t> items) {
+    return static_cast<IInspectable *>(new U32VectorView(std::move(items)));
+}
+void *make_string_vector_view(std::vector<std::wstring> items) {
+    return static_cast<IInspectable *>(new StringVectorView(std::move(items)));
 }
 void *make_vector() { return static_cast<IObjectVector *>(new Vector); }
 } // namespace xv::runtime::durango::winrt

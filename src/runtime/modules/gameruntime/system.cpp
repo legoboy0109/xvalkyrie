@@ -1,8 +1,10 @@
 #include "formats/gdk/game_config.hpp"
 #include "host/files.hpp"
 #include "runtime/common/runtime.hpp"
+#include "runtime/modules/achievements.hpp"
 #include "runtime/modules/gameruntime/gameruntime.hpp"
 #include "runtime/modules/locale.hpp"
+#include "runtime/modules/network.hpp"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -85,7 +87,11 @@ HRESULT WINAPI console_id(void *, std::size_t size, char *buffer, std::size_t *u
     return copy_text(std::string(38, '0'), size, buffer, used);
 }
 HRESULT WINAPI sandbox_id(void *, std::size_t size, char *buffer, std::size_t *used) {
-    return copy_text("RETAIL", size, buffer, used);
+    const auto &wide = console_settings().sandbox_id;
+    char text[64] = "RETAIL";
+    if (!wide.empty())
+        WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), -1, text, sizeof text, nullptr, nullptr);
+    return copy_text(text, size, buffer, used);
 }
 HRESULT WINAPI app_device_id(void *, std::size_t size, char *buffer, std::size_t *used) {
     return copy_text(std::string(44, 'A'), size, buffer, used);
@@ -365,8 +371,11 @@ struct ConnectivityHint {
 HRESULT WINAPI connectivity_hint(void *, ConnectivityHint *hint) {
     if (!hint)
         return E_POINTER;
-    // internet access, unrestricted, over Ethernet
-    *hint = {3, 1, 6, true, false, false, false};
+    const auto mode = effective_network_mode();
+    const std::uint32_t level = mode == NetworkMode::offline ? 0u
+                                : mode == NetworkMode::local ? 1u
+                                                             : 3u;
+    *hint = {level, 1, 6, true, false, false, false};
     return S_OK;
 }
 HRESULT WINAPI udp_port(void *, std::uint16_t *port) {
@@ -452,7 +461,12 @@ HRESULT WINAPI succeeded(void *) { return S_OK; }
 bool WINAPI no(void *) { return false; }
 bool WINAPI yes(void *) { return true; }
 std::uint32_t WINAPI none(void *) { return 0; }
-// XGameStreaming: no client is streaming the title
+HRESULT WINAPI game_event_write(void *, void *, const char *, const char *event_name,
+                                const char *dimensions, const char *measurements) {
+    record_game_event(event_name ? event_name : "", dimensions ? dimensions : "",
+                      measurements ? measurements : "");
+    return S_OK;
+}
 HRESULT WINAPI streaming_clients(void *, std::uint32_t, void *, std::uint32_t *used) {
     if (!used)
         return E_POINTER;
@@ -576,7 +590,7 @@ void install_system() {
     implement("XGameActivationUnregisterForEvent", &unregister);
     implement("XGameProtocolRegisterForActivation", &register_3);
     implement("XGameProtocolUnregisterForActivation", &unregister);
-    implement("XGameEventWrite", &succeeded);
+    implement("XGameEventWrite", &game_event_write);
     implement("XGameStreamingInitialize", &succeeded);
     implement("XGameStreamingUninitialize", &succeeded);
     implement("XGameStreamingIsStreaming", &no);

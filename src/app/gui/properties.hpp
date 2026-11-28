@@ -1,6 +1,7 @@
 #pragma once
 #include "app/gui/debug_options.hpp"
 #include "app/gui/theme.hpp"
+#include "runtime/modules/achievements.hpp"
 #include "runtime/modules/console_shader.hpp"
 #include <atomic>
 #include <filesystem>
@@ -34,6 +35,7 @@ class Properties {
     void libraries() const;
     void imports();
     void options(const Fonts &fonts, OptionGroups groups, const char *page);
+    void achievements();
     void shaders();
     void shader_details(const runtime::modules::JournalShader &shader);
     void save_title();
@@ -52,6 +54,8 @@ class Properties {
     std::filesystem::path reading_for_;
     std::vector<Shader> shaders_;
     bool shaders_read_ = false;
+    std::vector<runtime::modules::AchievementEntry> achievements_;
+    bool achievements_read_ = false;
     char shader_filter_[64] = "";
     int stage_shown_ = 0, state_shown_ = 0;
     std::string selected_; // the file of the one shown below the list

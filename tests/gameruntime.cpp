@@ -1,5 +1,6 @@
 #include "runtime/modules/gameruntime.hpp"
 #include "runtime/common/runtime.hpp"
+#include "runtime/modules/achievements.hpp"
 #include "runtime/modules/gameruntime/gameruntime.hpp"
 #include <catch2/catch.hpp>
 #include <cstring>
@@ -430,4 +431,66 @@ TEST_CASE("a networking limit is what the title set it to") {
     CHECK(value == 1 << 20);
     CHECK(call<HRESULT, std::uint32_t, std::uint64_t *>(
               "XNetworking", "XNetworkingQueryConfigurationSetting", 3, &value) == E_INVALIDARG);
+}
+
+TEST_CASE("XUser tokens, gamerpics, connectivity hints and achievements follow console settings") {
+    ConsoleSettings settings;
+    settings.keyboard_dialog = false;
+    settings.network_mode = xv::NetworkMode::xbox_live;
+    settings.profile_directory = std::filesystem::temp_directory_path() / "xv-test-profile";
+    settings.title_id = "044D0F74";
+    std::filesystem::remove_all(settings.profile_directory);
+    std::filesystem::create_directories(settings.profile_directory);
+    std::ofstream(settings.profile_directory / "profile.ini") << "gamerscore = 0\n";
+    detail::set_console_settings(settings);
+
+    struct TokenDataA {
+        std::size_t token_size, signature_size;
+        const char *token, *signature;
+    };
+    XAsyncBlock block{};
+    REQUIRE(call<HRESULT, void *, std::uint32_t, const void *, const void *, std::size_t,
+                 const void *, std::size_t, const void *, XAsyncBlock *>(
+                "XUser", "XUserGetTokenAndSignatureAsync", nullptr, 0, "GET",
+                "https://profile.xboxlive.com", 0, nullptr, 0, nullptr, &block) == S_OK);
+    REQUIRE(wait(&block) == S_OK);
+    std::size_t size = 0, used = 0;
+    REQUIRE(call<HRESULT, XAsyncBlock *, std::size_t *>(
+                "XUser", "XUserGetTokenAndSignatureResultSize", &block, &size) == S_OK);
+    std::vector<std::uint8_t> token_buf(size);
+    void *data_ptr = nullptr;
+    REQUIRE(call<HRESULT, XAsyncBlock *, std::size_t, void *, void **, std::size_t *>(
+                "XUser", "XUserGetTokenAndSignatureResult", &block, size, token_buf.data(),
+                &data_ptr, &used) == S_OK);
+    REQUIRE(data_ptr == token_buf.data());
+    const auto *token_data = static_cast<const TokenDataA *>(data_ptr);
+    REQUIRE(token_data->token != nullptr);
+    CHECK(std::string_view(token_data->token).starts_with("XBL3.0 x="));
+
+    block = {};
+    REQUIRE(call<HRESULT, void *, std::uint32_t, XAsyncBlock *>(
+                "XUser", "XUserGetGamerPictureAsync", nullptr, 0, &block) == S_OK);
+    REQUIRE(wait(&block) == S_OK);
+    size = 0;
+    REQUIRE(call<HRESULT, XAsyncBlock *, std::size_t *>("XUser", "XUserGetGamerPictureResultSize",
+                                                        &block, &size) == S_OK);
+    REQUIRE(size > 32);
+    std::vector<std::uint8_t> png(size);
+    REQUIRE(call<HRESULT, XAsyncBlock *, std::size_t, void *, std::size_t *>(
+                "XUser", "XUserGetGamerPictureResult", &block, size, png.data(), &used) == S_OK);
+    CHECK(!std::memcmp(png.data(), "\x89PNG\r\n\x1a\n", 8));
+
+    REQUIRE(call<HRESULT, void *, const char *, const char *, const char *, const char *>(
+                "XGameEvent", "XGameEventWrite", nullptr, "scid", "BossDefeated",
+                R"({"AchievementId":"7","PercentComplete":100})", "{}") == S_OK);
+    const auto unlocked = modules::load_achievements(settings.profile_directory, "044D0F74");
+    REQUIRE(unlocked.size() == 1);
+    CHECK(unlocked[0].id == "7");
+    CHECK(unlocked[0].unlocked);
+    CHECK(console_settings().gamerscore == 10);
+
+    settings = ConsoleSettings{};
+    settings.keyboard_dialog = false;
+    detail::set_console_settings(settings);
+    std::filesystem::remove_all(std::filesystem::temp_directory_path() / "xv-test-profile");
 }

@@ -17,11 +17,18 @@ struct ConsoleSettings {
     std::string gamertag = "Player";
     std::string xbox_user_id = "2814600000000001";
     std::uint32_t gamerscore = 0;
-    std::uint32_t age_group = 3; // unknown, child, teen, adult
+    std::uint32_t age_group = 3;    // unknown, child, teen, adult
+    std::uint32_t reputation = 0;   // GoodPlayer, FairPlayer, NeedsWork, AvoidMe
+    std::uint32_t account_tier = 0; // Ultimate/Gold, Free/Silver, Guest
+    std::uint32_t avatar_color = 0; // 0..7 palette index
     // the console's language and region as a locale name ("es-AR"); empty for the host's
     std::string language;
     bool headset = false;
     bool keyboard_dialog = true;
+    NetworkMode network_mode = NetworkMode::xbox_live;
+    std::string sandbox_id = "RETAIL";
+    bool achievements = true;
+    bool achievement_notifications = true;
     // The folder with the console's own apps, each unpacked in a folder of its own (the
     // dashboard, its frameworks and the rest of the system's packages). Optional: with it,
     // an app finds the packages it depends on there, and the dashboard can be started.

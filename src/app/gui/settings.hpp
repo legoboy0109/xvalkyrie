@@ -76,9 +76,10 @@ class Settings {
     struct ProfileForm {
         char name[40] = "", gamertag[64] = "", user_id[32] = "";
         std::uint32_t gamerscore = 0;
-        int age = 3;
+        int age = 3, reputation = 0, tier = 0, avatar_color = 0;
     };
     ProfileForm profile_, new_;
+    char sandbox_id_[40] = "RETAIL";
     bool profile_loaded_ = false; // profile_ is of the profile in use
     // the debug settings for all titles, as debug.ini has them when the page is shown
     DebugValues debug_;

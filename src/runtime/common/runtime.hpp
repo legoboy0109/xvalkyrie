@@ -71,6 +71,15 @@ struct ConsoleSettings {
     // the console a title is told it runs on, by its generation
     ConsoleModel series_model = default_model(Target::scarlett);
     ConsoleModel one_model = default_model(Target::durango);
+    std::uint32_t reputation = 0;
+    std::uint32_t account_tier = 0;
+    std::uint32_t avatar_color = 0;
+    NetworkMode network_mode = NetworkMode::xbox_live;
+    std::wstring sandbox_id = L"RETAIL";
+    bool achievements = true;
+    bool achievement_notifications = true;
+    std::filesystem::path profile_directory{};
+    std::string title_id{};
 };
 struct ExecuteOptions {
     // start even if some imports can't be resolved; calling one of them ends the process
@@ -123,6 +132,7 @@ namespace detail {
 void set_save_directory(std::filesystem::path directory);
 void set_shader_cache_directory(std::filesystem::path directory);
 void set_console_settings(ConsoleSettings settings);
+void add_console_gamerscore(std::uint32_t points);
 // the generation the title is of, which its modules are installed for
 void set_console_target(Target target);
 struct Binding {

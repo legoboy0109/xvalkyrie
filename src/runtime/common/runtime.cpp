@@ -35,6 +35,7 @@ void detail::set_shader_cache_directory(std::filesystem::path directory) {
 }
 const ConsoleSettings &console_settings() { return console; }
 void detail::set_console_settings(ConsoleSettings settings) { console = std::move(settings); }
+void detail::add_console_gamerscore(std::uint32_t points) { console.gamerscore += points; }
 void detail::set_console_target(Target generation) { target = generation; }
 ConsoleModel console_model() {
     return model_for(target, target == Target::scarlett ? console.series_model : console.one_model);

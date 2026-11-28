@@ -55,9 +55,19 @@ enum class Inert : std::uint8_t {
     failed_action_at,   // HRESULT start(..., IAsyncAction **) that fails with `error` at once
     failed_progress_at, // likewise, IAsyncOperationWithProgress<T, P> **
     number32,           // HRESULT get(T *result) with the 4-byte value `argument`
+    number64,           // HRESULT get(T *result) with the 8-byte value `argument`
+    zero_guid,          // HRESULT get(GUID *result) with 16 zero bytes
     console_string,     // HRESULT get(HSTRING *result): the console_string() named `result`
     console32,          // HRESULT get(T *result): the 4-byte console_number() named `result`
+    console8,           // HRESULT get(bool *result): 1-byte console_number() named `result`
     audio_devices,      // HRESULT get(IVectorView<AudioDeviceInfo> **): the user's headset
+    privileges,         // HRESULT get(IVectorView<uint32> **): the user's privileges
+    gamer_picture,    // GetGamerPictureAsync(size, IBuffer *, IAsyncOperation<GetPictureResult> **)
+    network_profiles, // GetConnectionProfiles(IVectorView<ConnectionProfile> **)
+    internet_profile, // GetInternetConnectionProfile(ConnectionProfile **)
+    network_names,    // GetNetworkNames(IVectorView<HSTRING> **)
+    host_names,       // GetHostNames(IVectorView<HostName> **)
+    token_at,         // GetTokenAndSignature*Async(..., IAsyncOperation<Result> **) in `argument`
     keyboard, // ShowVirtualKeyboardAsync(text, title, description, scope, IAsyncOperation **)
     keyboard_options, // ShowVirtualKeyboardWithOptionsAsync(options, IAsyncOperation **)
 };

@@ -289,6 +289,12 @@ HRESULT STDMETHODCALLTYPE method(Placeholder *self, void *first, void *second, v
         case Inert::number32:
             *static_cast<std::uint32_t *>(first) = known->argument;
             break;
+        case Inert::number64:
+            *static_cast<std::uint64_t *>(first) = known->argument;
+            break;
+        case Inert::zero_guid:
+            std::memset(first, 0, 16);
+            break;
         case Inert::console_string: {
             const auto value = winrt::console_string(known->result);
             return WindowsCreateString(value.c_str(), static_cast<UINT32>(value.size()),
@@ -297,8 +303,38 @@ HRESULT STDMETHODCALLTYPE method(Placeholder *self, void *first, void *second, v
         case Inert::console32:
             *static_cast<std::uint32_t *>(first) = console_number(known->result);
             break;
+        case Inert::console8:
+            *static_cast<std::uint8_t *>(first) =
+                static_cast<std::uint8_t>(console_number(known->result) != 0);
+            break;
         case Inert::audio_devices:
             *static_cast<void **>(first) = audio_devices();
+            break;
+        case Inert::privileges:
+            *static_cast<void **>(first) = user_privileges();
+            break;
+        case Inert::gamer_picture:
+            if (!third)
+                return E_POINTER;
+            *static_cast<void **>(third) = gamer_picture_operation(
+                static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(first)), second);
+            break;
+        case Inert::network_profiles:
+            *static_cast<void **>(first) = network_profiles();
+            break;
+        case Inert::internet_profile:
+            *static_cast<void **>(first) = internet_profile();
+            break;
+        case Inert::network_names:
+            *static_cast<void **>(first) = network_names();
+            break;
+        case Inert::host_names:
+            *static_cast<void **>(first) = host_names();
+            break;
+        case Inert::token_at:
+            if (!at)
+                return E_NOTIMPL;
+            *at = token_and_signature_operation();
             break;
         case Inert::keyboard:
             *static_cast<void **>(a5) =

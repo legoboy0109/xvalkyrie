@@ -1,5 +1,6 @@
 #include "app/gui/properties.hpp"
 #include "app/gui/widgets.hpp"
+#include "launcher/config.hpp"
 #include "launcher/debug.hpp"
 #include "launcher/launch.hpp"
 #include <algorithm>
@@ -85,6 +86,8 @@ void Properties::show(const std::filesystem::path &path, const std::string &name
     }
     shaders_.clear();
     shaders_read_ = false;
+    achievements_.clear();
+    achievements_read_ = false;
     selected_.clear();
     checked_.clear();
     source_text_.clear();
@@ -313,6 +316,69 @@ void Properties::options(const Fonts &fonts, OptionGroups groups, const char *pa
     ImGui::Dummy({0, 4});
     const auto file = title_settings_file(path_).u8string();
     note(fonts, ("Kept in " + std::string(file.begin(), file.end())).c_str());
+}
+
+void Properties::achievements() {
+    const auto console = load_console_settings();
+    const auto prof_dir = profile_directory(console.profile);
+    const auto key = title_folder_name(path_);
+    if (!achievements_read_) {
+        achievements_ = runtime::modules::load_achievements(prof_dir, key);
+        achievements_read_ = true;
+    }
+    std::size_t unlocked = 0;
+    std::uint32_t points = 0;
+    for (const auto &item : achievements_)
+        if (item.unlocked) {
+            ++unlocked;
+            points += item.gamerscore;
+        }
+    ImGui::Text("Profile \"%s\": %zu of %zu unlocked (%u G)", console.gamertag.c_str(), unlocked,
+                achievements_.size(), points);
+    ImGui::SameLine();
+    if (ImGui::Button("Reload"))
+        achievements_read_ = false;
+    ImGui::SameLine();
+    if (ImGui::Button("Open folder"))
+        show_folder(runtime::modules::achievements_directory(prof_dir));
+    if (!achievements_.empty()) {
+        ImGui::SameLine();
+        if (ImGui::Button("Reset title achievements")) {
+            std::error_code error;
+            std::filesystem::remove(runtime::modules::achievements_file(prof_dir, key), error);
+            achievements_.clear();
+        }
+    }
+    if (achievements_.empty()) {
+        ImGui::Dummy({0, 6});
+        ImGui::TextDisabled("No achievements recorded for this title yet.");
+        return;
+    }
+    if (ImGui::BeginTable("achievements_table", 5, grid)) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("ID", 0, 1.0f);
+        ImGui::TableSetupColumn("Achievement", 0, 2.5f);
+        ImGui::TableSetupColumn("Progress", 0, 1.0f);
+        ImGui::TableSetupColumn("Score", 0, 0.8f);
+        ImGui::TableSetupColumn("Unlocked at", 0, 1.8f);
+        ImGui::TableHeadersRow();
+        for (const auto &item : achievements_) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(item.id.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(item.name.c_str());
+            if (!item.description.empty())
+                ImGui::SetItemTooltip("%s", item.description.c_str());
+            ImGui::TableNextColumn();
+            ImGui::Text("%u%%", item.percent_complete);
+            ImGui::TableNextColumn();
+            ImGui::Text("%u G", item.gamerscore);
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(item.unlocked ? item.unlocked_at.c_str() : "Locked");
+        }
+        ImGui::EndTable();
+    }
 }
 
 namespace {
@@ -614,6 +680,10 @@ void Properties::draw(const Fonts &fonts) {
             }
             if (ImGui::BeginTabItem("Shaders")) {
                 shaders();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Achievements")) {
+                achievements();
                 ImGui::EndTabItem();
             }
             // everything above and the manifest as it was read, to select and copy

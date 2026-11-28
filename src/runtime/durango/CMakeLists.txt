@@ -4,4 +4,4 @@ add_library(xv_runtime_durango runtime.cpp kernelx.cpp system.cpp winrt/activati
 target_include_directories(xv_runtime_durango PUBLIC ${PROJECT_SOURCE_DIR}/src)
 target_compile_definitions(xv_runtime_durango PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(xv_runtime_durango PRIVATE xv_options xv_appx xv_host xv_runtime_common xv_runtime_modules xv_graphics xv_input xv_surface
-  xv_graphics_d3d11 xv_graphics_dxvk runtimeobject d3d11 dxgi shlwapi onecore)
+  xv_graphics_d3d11 xv_graphics_dxvk runtimeobject d3d11 dxgi shlwapi onecore ws2_32)

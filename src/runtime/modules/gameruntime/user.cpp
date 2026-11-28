@@ -1,6 +1,8 @@
 #include "runtime/common/runtime.hpp"
+#include "runtime/modules/achievements.hpp"
 #include "runtime/modules/gameinput.hpp"
 #include "runtime/modules/gameruntime/gameruntime.hpp"
+#include "runtime/modules/network.hpp"
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -110,7 +112,7 @@ HRESULT WINAPI find_by_id(void *, std::uint64_t id, User **handle) {
 HRESULT WINAPI get_is_guest(void *, User *, bool *guest) {
     if (!guest)
         return E_POINTER;
-    *guest = false;
+    *guest = console_settings().account_tier == 2;
     return S_OK;
 }
 HRESULT WINAPI get_state(void *, User *, std::uint32_t *state) {
@@ -137,13 +139,16 @@ HRESULT WINAPI get_age_group(void *, User *, std::uint32_t *group) {
     *group = console_settings().age_group;
     return S_OK;
 }
-HRESULT WINAPI check_privilege(void *, User *, std::uint32_t, std::uint32_t, bool *has,
+HRESULT WINAPI check_privilege(void *, User *, std::uint32_t, std::uint32_t privilege, bool *has,
                                std::uint32_t *reason) {
     if (!has)
         return E_POINTER;
-    *has = true;
+    const auto tier = console_settings().account_tier;
+    // XUserPrivilege::Multiplayer = 254: requires Ultimate/Gold (tier 0)
+    const bool denied = tier == 2 || (tier == 1 && privilege == 254);
+    *has = !denied;
     if (reason)
-        *reason = 0;
+        *reason = denied ? 2u : 0u; // XUserPrivilegeDenyReason::PurchaseRequired
     return S_OK;
 }
 HRESULT WINAPI resolve_privilege_async(void *, User *, std::uint32_t, std::uint32_t,
@@ -153,10 +158,51 @@ HRESULT WINAPI resolve_privilege_async(void *, User *, std::uint32_t, std::uint3
 HRESULT WINAPI resolve_privilege_result(void *, XAsyncBlock *block) {
     return result(block, privilege_identity, 0, nullptr, nullptr);
 }
-// Xbox Live tokens: there is no service to give one
+const char token_utf16_identity[] = "XUserGetTokenAndSignatureUtf16Async";
+struct TokenDataA {
+    std::size_t token_size;
+    std::size_t signature_size;
+    const char *token;
+    const char *signature;
+};
+struct TokenDataW {
+    std::size_t token_count;
+    std::size_t signature_count;
+    const wchar_t *token;
+    const wchar_t *signature;
+};
+std::string make_xsts_token() {
+    char hash[32];
+    std::snprintf(hash, sizeof hash, "%016llx", static_cast<unsigned long long>(xbox_user_id()));
+    return std::string("XBL3.0 x=") + hash + ";eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ4dWlkIjoi" +
+           hash + "In0.xvalkyrie";
+}
 HRESULT WINAPI token_async(void *, User *, std::uint32_t, const void *, const void *, std::size_t,
                            const void *, std::size_t, const void *, XAsyncBlock *block) {
-    return finish(block, token_identity, E_FAIL);
+    if (effective_network_mode() == NetworkMode::offline)
+        return finish(block, token_identity, HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE));
+    const auto tok = make_xsts_token();
+    const std::size_t tok_bytes = tok.size() + 1;
+    std::vector<std::uint8_t> payload(sizeof(TokenDataA) + tok_bytes, 0);
+    TokenDataA header{tok_bytes, 0, nullptr, nullptr};
+    std::memcpy(payload.data(), &header, sizeof header);
+    std::memcpy(payload.data() + sizeof header, tok.c_str(), tok_bytes);
+    return finish(block, token_identity, S_OK, std::move(payload));
+}
+HRESULT WINAPI token_utf16_async(void *, User *, std::uint32_t, const void *, const void *,
+                                 std::size_t, const void *, std::size_t, const void *,
+                                 XAsyncBlock *block) {
+    if (effective_network_mode() == NetworkMode::offline)
+        return finish(block, token_utf16_identity, HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE));
+    const auto narrow = make_xsts_token();
+    const std::wstring tok(narrow.begin(), narrow.end());
+    const std::size_t tok_count = tok.size() + 1;
+    const std::size_t tok_bytes = tok_count * sizeof(wchar_t);
+    std::vector<std::uint8_t> payload(sizeof(TokenDataW) + tok_bytes, 0);
+    TokenDataW header{tok_count, 0, nullptr, nullptr};
+    std::memcpy(payload.data(), &header, sizeof header);
+    std::memcpy(payload.data() + sizeof header, tok.c_str(), tok_bytes);
+    return finish(block, token_utf16_identity, S_OK, std::move(payload));
 }
 HRESULT WINAPI token_result_size(void *, XAsyncBlock *block, std::size_t *size) {
     return result_size(block, size);
@@ -165,10 +211,38 @@ HRESULT WINAPI token_result(void *, XAsyncBlock *block, std::size_t size, void *
                             std::size_t *used) {
     if (data)
         *data = nullptr;
-    return result(block, token_identity, size, buffer, used);
+    const auto hr = result(block, token_identity, size, buffer, used);
+    if (SUCCEEDED(hr) && buffer) {
+        auto *const out = static_cast<TokenDataA *>(buffer);
+        out->token = out->token_size ? reinterpret_cast<const char *>(out + 1) : nullptr;
+        out->signature = out->signature_size
+                             ? reinterpret_cast<const char *>(out + 1) + out->token_size
+                             : nullptr;
+        if (data)
+            *data = out;
+    }
+    return hr;
 }
-HRESULT WINAPI picture_async(void *, User *, std::uint32_t, XAsyncBlock *block) {
-    return finish(block, picture_identity, E_FAIL);
+HRESULT WINAPI token_utf16_result(void *, XAsyncBlock *block, std::size_t size, void *buffer,
+                                  void **data, std::size_t *used) {
+    if (data)
+        *data = nullptr;
+    const auto hr = result(block, token_utf16_identity, size, buffer, used);
+    if (SUCCEEDED(hr) && buffer) {
+        auto *const out = static_cast<TokenDataW *>(buffer);
+        out->token = out->token_count ? reinterpret_cast<const wchar_t *>(out + 1) : nullptr;
+        out->signature = out->signature_count
+                             ? reinterpret_cast<const wchar_t *>(out + 1) + out->token_count
+                             : nullptr;
+        if (data)
+            *data = out;
+    }
+    return hr;
+}
+HRESULT WINAPI picture_async(void *, User *, std::uint32_t picture_size, XAsyncBlock *block) {
+    static constexpr std::uint32_t dims[] = {64, 100, 208, 424};
+    const auto dim = dims[std::min<std::size_t>(picture_size, 3)];
+    return finish(block, picture_identity, S_OK, make_gamerpic_png(dim));
 }
 HRESULT WINAPI picture_result(void *, XAsyncBlock *block, std::size_t size, void *buffer,
                               std::size_t *used) {
@@ -301,11 +375,11 @@ void install_user() {
     implement("XUserResolvePrivilegeWithUiAsync", &resolve_privilege_async);
     implement("XUserResolvePrivilegeWithUiResult", &resolve_privilege_result);
     implement("XUserGetTokenAndSignatureAsync", &token_async);
-    implement("XUserGetTokenAndSignatureUtf16Async", &token_async);
+    implement("XUserGetTokenAndSignatureUtf16Async", &token_utf16_async);
     implement("XUserGetTokenAndSignatureResultSize", &token_result_size);
     implement("XUserGetTokenAndSignatureUtf16ResultSize", &token_result_size);
     implement("XUserGetTokenAndSignatureResult", &token_result);
-    implement("XUserGetTokenAndSignatureUtf16Result", &token_result);
+    implement("XUserGetTokenAndSignatureUtf16Result", &token_utf16_result);
     implement("XUserGetGamerPictureAsync", &picture_async);
     implement("XUserGetGamerPictureResultSize", &token_result_size);
     implement("XUserGetGamerPictureResult", &picture_result);

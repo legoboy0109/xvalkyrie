@@ -1,10 +1,12 @@
 #pragma once
+#include "core/target.hpp"
+#include <guiddef.h>
 
 namespace xv::runtime {
 class Registry;
 namespace modules {
-// XV_NETWORK=0: a title that reaches nothing outside. Its WinHTTP session and its sockets
-// are refused where they are made, for the executable and for the DLLs it brings.
+NetworkMode effective_network_mode();
 void install_network(Registry &registry);
+bool wrap_xml_http_request(const GUID &class_id, const GUID &iid, void **object);
 } // namespace modules
 } // namespace xv::runtime

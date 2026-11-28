@@ -11,6 +11,7 @@
 #include "launcher/launch.hpp"
 #include "launcher/library.hpp"
 #include "runtime/console.hpp"
+#include "runtime/modules/achievements.hpp"
 #include "runtime/modules/console_shader.hpp"
 #include "runtime/modules/watchdog.hpp"
 #include <algorithm>
@@ -29,12 +30,27 @@ std::wstring wide(const std::string &utf8) {
     return std::filesystem::path(std::u8string(utf8.begin(), utf8.end())).wstring();
 }
 // what config.ini says, the way the runtime takes it
-runtime::ConsoleSettings console_settings() {
+runtime::ConsoleSettings console_settings(const std::filesystem::path &title_path) {
     const auto saved = load_console_settings();
-    return {
-        wide(saved.gamertag), wide(saved.xbox_user_id), saved.gamerscore,     saved.age_group,
-        saved.headset,        saved.keyboard_dialog,    wide(saved.language), saved.system_storage,
-        saved.series_model,   saved.one_model};
+    return {wide(saved.gamertag),
+            wide(saved.xbox_user_id),
+            saved.gamerscore,
+            saved.age_group,
+            saved.headset,
+            saved.keyboard_dialog,
+            wide(saved.language),
+            saved.system_storage,
+            saved.series_model,
+            saved.one_model,
+            saved.reputation,
+            saved.account_tier,
+            saved.avatar_color,
+            saved.network_mode,
+            wide(saved.sandbox_id),
+            saved.achievements,
+            saved.achievement_notifications,
+            profile_directory(saved.profile),
+            title_id(title_path)};
 }
 // "<title> [<title ID>] | <console> | <video driver> | <n> FPS | CPU <n>% | GPU <n>% |
 // MEM <n>% (<n>G) | VRAM <n>% (<n>G) | XValkyrie <version> <commit>", with the console the
@@ -69,6 +85,8 @@ struct Caption {
                     L" | " + numbers + L" | XValkyrie " + wide(release);
         if (*commit)
             text += L" " + wide(commit);
+        if (const auto banner = runtime::modules::recent_achievement_banner(); !banner.empty())
+            text = L"[" + wide(banner) + L"] | " + text;
         return text;
     }
 };
@@ -178,7 +196,7 @@ std::uint32_t run(const std::filesystem::path &path, runtime::ExecuteOptions opt
     const auto bytes = host::read_snapshot(file, 256 * 1024 * 1024);
     options.save_directory = title_save_directory(path);
     options.shader_cache_directory = cache_directory() / "shaders";
-    options.console = console_settings();
+    options.console = console_settings(path);
     std::cerr << "[Boot] a Series title is told it runs on an "
               << model_name(options.console.series_model) << ", an Xbox One one on an "
               << model_name(options.console.one_model) << std::endl;

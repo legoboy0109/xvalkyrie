@@ -54,4 +54,22 @@ constexpr std::optional<ConsoleModel> parse_model(std::string_view id) {
             return model;
     return std::nullopt;
 }
+
+enum class NetworkMode { xbox_live, local, offline };
+constexpr std::array<NetworkMode, 3> network_modes{NetworkMode::xbox_live, NetworkMode::local,
+                                                   NetworkMode::offline};
+constexpr std::string_view network_mode_id(NetworkMode mode) {
+    constexpr std::string_view ids[]{"xbox_live", "local", "offline"};
+    return ids[static_cast<int>(mode)];
+}
+constexpr std::string_view network_mode_name(NetworkMode mode) {
+    constexpr std::string_view names[]{"Xbox Live", "Local / Direct", "Offline"};
+    return names[static_cast<int>(mode)];
+}
+constexpr std::optional<NetworkMode> parse_network_mode(std::string_view id) {
+    for (const auto mode : network_modes)
+        if (network_mode_id(mode) == id)
+            return mode;
+    return std::nullopt;
+}
 } // namespace xv

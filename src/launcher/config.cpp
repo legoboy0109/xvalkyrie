@@ -95,6 +95,12 @@ bool read_profile(const std::string &name, ConsoleSettings &console) {
             console.gamerscore = *number(value);
         else if (key == "age_group" && number(value) && *number(value) <= 3)
             console.age_group = *number(value);
+        else if (key == "reputation" && number(value) && *number(value) <= 3)
+            console.reputation = *number(value);
+        else if (key == "account_tier" && number(value) && *number(value) <= 2)
+            console.account_tier = *number(value);
+        else if (key == "avatar_color" && number(value) && *number(value) <= 7)
+            console.avatar_color = *number(value);
     }
     console.profile = name;
     return true;
@@ -105,7 +111,9 @@ void write_profile(const ConsoleSettings &console) {
     std::ofstream file(path, std::ios::trunc);
     file << "gamertag = " << nlohmann::json(console.gamertag).dump()
          << "\nxbox_user_id = " << console.xbox_user_id << "\ngamerscore = " << console.gamerscore
-         << "\nage_group = " << console.age_group << '\n';
+         << "\nage_group = " << console.age_group << "\nreputation = " << console.reputation
+         << "\naccount_tier = " << console.account_tier
+         << "\navatar_color = " << console.avatar_color << '\n';
     if (!file)
         throw std::runtime_error("Cannot write " + path.string());
 }
@@ -122,6 +130,9 @@ void adopt_profile(ConsoleSettings &console) {
     console.xbox_user_id = new_xbox_user_id();
     console.gamerscore = 0;
     console.age_group = ConsoleSettings{}.age_group;
+    console.reputation = 0;
+    console.account_tier = 0;
+    console.avatar_color = 0;
     try {
         write_profile(console);
     } catch (const std::exception &) {
@@ -180,6 +191,14 @@ bool apply(Settings &result, const std::string &section, const std::string &key,
             console.series_model = *model;
         else if (key == "one_model" && model && model_target(*model) == Target::durango)
             console.one_model = *model;
+        else if (key == "network_mode" && parse_network_mode(value))
+            console.network_mode = *parse_network_mode(value);
+        else if (key == "sandbox_id" && !text.empty() && text.size() <= 32)
+            console.sandbox_id = text;
+        else if (key == "achievements" && (value == "true" || value == "false"))
+            console.achievements = value == "true";
+        else if (key == "achievement_notifications" && (value == "true" || value == "false"))
+            console.achievement_notifications = value == "true";
         else
             return false;
     } else if (section == "profile" && plain) {
@@ -192,6 +211,12 @@ bool apply(Settings &result, const std::string &section, const std::string &key,
             console.gamerscore = *number(value);
         else if (key == "age_group" && number(value) && *number(value) <= 3)
             console.age_group = *number(value);
+        else if (key == "reputation" && number(value) && *number(value) <= 3)
+            console.reputation = *number(value);
+        else if (key == "account_tier" && number(value) && *number(value) <= 2)
+            console.account_tier = *number(value);
+        else if (key == "avatar_color" && number(value) && *number(value) <= 7)
+            console.avatar_color = *number(value);
         else
             return false;
     } else if (section == "libraries") {
@@ -274,7 +299,12 @@ void write(const Settings &settings) {
             file << "system_storage = " << nlohmann::json(utf8(console.system_storage)).dump()
                  << '\n';
         file << "series_model = " << model_id(console.series_model)
-             << "\none_model = " << model_id(console.one_model) << '\n';
+             << "\none_model = " << model_id(console.one_model)
+             << "\nnetwork_mode = " << network_mode_id(console.network_mode)
+             << "\nsandbox_id = " << nlohmann::json(console.sandbox_id).dump()
+             << "\nachievements = " << (console.achievements ? "true" : "false")
+             << "\nachievement_notifications = "
+             << (console.achievement_notifications ? "true" : "false") << '\n';
         file << "\n[libraries]\nview = " << (settings.library.grid ? "grid" : "list") << '\n';
         for (const auto &directory : settings.library.directories)
             file << "path = " << nlohmann::json(utf8(directory)).dump() << '\n';

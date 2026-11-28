@@ -3,20 +3,29 @@
 #include "runtime/common/runtime.hpp"
 #include "runtime/durango/winrt/async.hpp"
 #include "runtime/durango/winrt/collection.hpp"
+#include "runtime/durango/winrt/inert.hpp"
 #include "runtime/durango/winrt/object.hpp"
 #include "runtime/durango/winrt/placeholder.hpp"
+#include "runtime/modules/achievements.hpp"
+#include "runtime/modules/network.hpp"
 #include <activation.h>
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <mmdeviceapi.h>
 #include <optional>
+#include <robuffer.h>
 #include <string>
 #include <thread>
 #include <utility>
 #include <windows.h>
+#include <windows.storage.streams.h>
 #include <windows.ui.popups.h>
+#include <winsock2.h>
 #include <winstring.h>
 #include <wrl/wrappers/corewrappers.h>
+#include <ws2tcpip.h>
 
 namespace xv::runtime::durango::winrt {
 namespace {
@@ -281,6 +290,42 @@ std::wstring console_string(std::wstring_view key) {
         return settings.gamertag;
     if (key == L"xbox_user_id")
         return settings.xbox_user_id;
+    if (key == L"xbox_user_hash" || key == L"xsts_token") {
+        const auto id_num = std::wcstoull(settings.xbox_user_id.c_str(), nullptr, 10);
+        wchar_t hash[32];
+        std::swprintf(hash, std::size(hash), L"%016llx", static_cast<unsigned long long>(id_num));
+        if (key == L"xbox_user_hash")
+            return hash;
+        return std::wstring(L"XBL3.0 x=") + hash +
+               L";eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ4dWlkIjoi" + hash + L"In0.xvalkyrie";
+    }
+    if (key == L"age_group_text") {
+        static constexpr const wchar_t *groups[] = {L"Unknown", L"Child", L"Teen", L"Adult"};
+        return groups[std::min(settings.age_group, 3u)];
+    }
+    if (key == L"privileges_text") {
+        return settings.account_tier == 0
+                   ? L"190 191 193 198 199 200 203 204 205 206 207 208 211 214 217 220 224 227 "
+                     L"228 235 238 245 247 249 252 254 255"
+                   : L"190 191 198 199 200 205 206 208 211 214 220 238 245 247 249 252 255";
+    }
+    if (key == L"local_ip") {
+        char host_buf[256] = "";
+        if (gethostname(host_buf, sizeof host_buf) == 0) {
+            addrinfo hints{};
+            hints.ai_family = AF_INET;
+            addrinfo *res = nullptr;
+            if (getaddrinfo(host_buf, nullptr, &hints, &res) == 0 && res) {
+                char ip[64] = "";
+                inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in *>(res->ai_addr)->sin_addr, ip,
+                          sizeof ip);
+                freeaddrinfo(res);
+                if (*ip)
+                    return std::wstring(ip, ip + std::strlen(ip));
+            }
+        }
+        return L"192.168.1.100";
+    }
     // ApplicationData's folders, inside the title's save folder
     for (const auto &[name, folder] :
          {std::pair{L"local_folder", L"LocalState"}, std::pair{L"roaming_folder", L"RoamingState"},
@@ -304,17 +349,99 @@ std::wstring console_string(std::wstring_view key) {
     }
     return {};
 }
+namespace {
+std::atomic<std::uint32_t> last_gamerpic_bytes{2150};
+std::atomic<std::uint32_t> last_gamerpic_status{0};
+} // namespace
 std::uint32_t console_number(std::wstring_view key) {
     const auto &settings = console_settings();
-    return key == L"gamerscore"  ? settings.gamerscore
-           : key == L"age_group" ? settings.age_group
-                                 : 0;
+    if (key == L"gamerscore")
+        return settings.gamerscore;
+    if (key == L"age_group")
+        return settings.age_group;
+    if (key == L"reputation")
+        return settings.reputation;
+    if (key == L"is_guest")
+        return settings.account_tier == 2 ? 1u : 0u;
+    if (key == L"gamerpic_bytes")
+        return last_gamerpic_bytes.load();
+    if (key == L"gamerpic_status")
+        return last_gamerpic_status.load();
+    if (key == L"connectivity_level") {
+        const auto mode = modules::effective_network_mode();
+        return mode == NetworkMode::offline ? 0u : mode == NetworkMode::local ? 1u : 3u;
+    }
+    return 0;
 }
 void *audio_devices() {
     if (!console_settings().headset)
         return make_vector_view({});
     return make_vector_view(
         {static_cast<IInspectable *>(shared_placeholder(L"Windows.Xbox.System.AudioDeviceInfo"))});
+}
+void *user_privileges() {
+    const auto tier = console_settings().account_tier;
+    if (tier == 2)
+        return make_u32_vector_view({});
+    std::vector<std::uint32_t> list{190, 191, 193, 198, 199, 200, 203, 204, 205,
+                                    206, 207, 208, 211, 214, 217, 220, 224, 227,
+                                    228, 235, 238, 245, 247, 249, 252, 255};
+    if (tier == 0)
+        list.push_back(254);
+    return make_u32_vector_view(std::move(list));
+}
+void *gamer_picture_operation(std::uint32_t picture_size, void *buffer_object) {
+    static constexpr std::uint32_t dims[] = {64, 64, 208, 424, 64};
+    const auto dim = dims[std::min<std::size_t>(picture_size, 4)];
+    const auto png = modules::make_gamerpic_png(dim);
+    last_gamerpic_bytes.store(static_cast<std::uint32_t>(png.size()));
+    std::uint32_t status =
+        static_cast<std::uint32_t>(HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+    if (auto *const unk = static_cast<IUnknown *>(buffer_object)) {
+        ABI::Windows::Storage::Streams::IBuffer *ibuf = nullptr;
+        Windows::Storage::Streams::IBufferByteAccess *access = nullptr;
+        if (SUCCEEDED(unk->QueryInterface(IID_PPV_ARGS(&ibuf)))) {
+            UINT32 cap = 0;
+            ibuf->get_Capacity(&cap);
+            if (cap >= png.size() && SUCCEEDED(unk->QueryInterface(IID_PPV_ARGS(&access)))) {
+                byte *raw = nullptr;
+                if (SUCCEEDED(access->Buffer(&raw)) && raw) {
+                    std::memcpy(raw, png.data(), png.size());
+                    ibuf->put_Length(static_cast<UINT32>(png.size()));
+                    status = 0;
+                }
+                access->Release();
+            }
+            ibuf->Release();
+        }
+    }
+    last_gamerpic_status.store(status);
+    return make_completed_operation(
+        make_placeholder(L"Windows.Xbox.System.GetPictureResult", direct));
+}
+void *network_profiles() {
+    if (modules::effective_network_mode() == NetworkMode::offline)
+        return make_vector_view({});
+    return make_vector_view({static_cast<IInspectable *>(
+        shared_placeholder(L"Windows.Networking.Connectivity.ConnectionProfile"))});
+}
+void *internet_profile() {
+    if (modules::effective_network_mode() == NetworkMode::offline)
+        return nullptr;
+    return shared_placeholder(L"Windows.Networking.Connectivity.ConnectionProfile");
+}
+void *network_names() { return make_string_vector_view({L"Ethernet"}); }
+void *host_names() {
+    if (modules::effective_network_mode() == NetworkMode::offline)
+        return make_vector_view({});
+    return make_vector_view(
+        {static_cast<IInspectable *>(shared_placeholder(L"Windows.Networking.HostName"))});
+}
+void *token_and_signature_operation() {
+    if (modules::effective_network_mode() == NetworkMode::offline)
+        return make_failed_operation(HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE));
+    return make_completed_operation(
+        make_placeholder(L"Windows.Xbox.System.GetTokenAndSignatureResult", direct));
 }
 void *show_keyboard(HSTRING value, HSTRING title, HSTRING description, std::uint32_t scope) {
     return keyboard({text(title), text(description), text(value)}, scope);
