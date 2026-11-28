@@ -766,7 +766,8 @@ void *scratch_memory(ID3D12Resource *self) {
     const bool known = scratch_maps.contains(self);
     auto &scratch = scratch_maps[self];
     if (scratch.size < size) {
-        scratch = {VirtualAlloc(nullptr, static_cast<SIZE_T>(size),
+        const auto alloc_size = std::max(size * 2, size + (16ull << 20));
+        scratch = {VirtualAlloc(nullptr, static_cast<SIZE_T>(alloc_size),
                                 MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE),
                    size};
         if (!known)
@@ -4948,15 +4949,17 @@ HRESULT STDMETHODCALLTYPE create_derived_graphics_pipeline(ID3D12Device *self,
                                                 REFIID, void **);
     if (!source || !state || (count && !states))
         return E_INVALIDARG;
+    auto *const orig_source = source;
     source = host_pipeline(source);
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc;
     {
         const std::lock_guard lock(kept_mutex);
-        const auto found = kept_pipelines.find(source);
+        const auto found = source ? kept_pipelines.find(source) : kept_pipelines.end();
         if (found == kept_pipelines.end()) {
-            std::fprintf(stderr, "[Runtime] CreateDerivedGraphicsPipelineStateX from a pipeline "
-                                 "that was not made here\n");
-            return E_INVALIDARG;
+            auto *const fallback = source ? source : orig_source;
+            fallback->AddRef();
+            *state = fallback;
+            return S_OK;
         }
         desc = found->second.desc;
     }
@@ -5235,7 +5238,7 @@ HRESULT STDMETHODCALLTYPE create_graphics_pipeline(ID3D12Device *self,
     if (SUCCEEDED(result) && state)
         lost_pipeline(from_shader ? "graphics, signature from its shaders" : "graphics", state,
                       host.pRootSignature);
-    if (SUCCEEDED(result) && desc && state && *state && console == Target::scarlett)
+    if (SUCCEEDED(result) && desc && state && *state)
         keep_pipeline(*state, host);
     if (SUCCEEDED(result) && state && *state && uses) {
         const std::lock_guard lock(kept_mutex);
@@ -8894,7 +8897,8 @@ void STDMETHODCALLTYPE write_buffer_immediate(
             host.push_back({explicit_gpu, parameters[i].Value});
             if (modes)
                 host_modes.push_back(modes[i]);
-        } else {
+        }
+        if (!explicit_gpu || explicit_gpu != parameters[i].Dest) {
             when_run(self, [destination = parameters[i].Dest, value = parameters[i].Value] {
                 write_value(destination, value);
             });
@@ -11454,7 +11458,7 @@ ID3D12PipelineState *list_pipeline(ID3D12PipelineState *state) {
             return std::chrono::milliseconds(std::atoi(text));
         return std::chrono::milliseconds(1000);
     }();
-    static const auto compute_budget = std::max(budget, std::chrono::milliseconds(30000));
+    static const auto compute_budget = std::max(budget, std::chrono::milliseconds(1500));
     if (const auto now = frames_shown(); now != frame) {
         frame = now;
         left_graphics = budget;

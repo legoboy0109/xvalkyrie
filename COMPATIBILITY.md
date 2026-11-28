@@ -23,11 +23,11 @@ further than its state says. Logs of a run are in `%APPDATA%\xvalkyrie\logs`.
 | DRAGON BALL FighterZ                     | `00F385F6` | **Menu**     | Unreal Engine 4. Reaches main menu, then crashes on accepting the notice (`CreateDerivedGraphicsPipelineStateX` `E_INVALIDARG`) |
 | Forza Motorsport 6 Demo                  | `132D50F5` | **Menu**     | Direct3D 11.X. Intro video has a green tint and textures are glitched/mis-decoded; reaches main menu                          |
 | Minecraft: Xbox One Edition              | `149E11AE` | **Menu**     | Direct3D 11.X. Both legacy Xbox One Edition builds work properly with the right picture                                       |
-| Terraria                                 | `1738CA2A` | **Nothing**  | Regression: exits with stowed exception `0xC000027B` after unimplemented `Windows.Kinect.KinectSensor` method 17 (`kinect.dll+0x16a8`) |
-| Puyo Puyo Champions                      | `62B3A350` | **Menu**     | Direct3D 11.X. Occasional sprite flicker on main menu; crashes leaving the menu (`CreateTexture2D` `1024x2610` BC3 `E_INVALIDARG`) |
+| Terraria                                 | `1738CA2A` | **Playable** | Main menu and character selection with the right picture; writes its save                                                     |
+| Puyo Puyo Champions                      | `62B3A350` | **Menu**     | Direct3D 11.X. Main menu and mode transitions work without crashing (`1024x2610` BC3 aligned); occasional sprite flicker      |
 | Crash Bandicoot N. Sane Trilogy          | `044D0F74` | **In-game**  | Intro video has a green tint; menu lacks background/button sprites; cutscenes and in-game 3D are black, while audio, controls, and pause menu work |
 | Mega Man 11                              | `1F337CFB` | **Menu**     | Direct3D 11.X. Flickering/font-atlas artifacts on startup, clean main menu and boss select, no audio, drops to ~0.1 FPS on boss info |
-| Overcooked                               | `145207D1` | **Intro**    | Unity. Shows splash screen, then textures glitch and go dark while audio and menu controls continue working blind             |
+| Overcooked                               | `145207D1` | **Menu**     | Unity. 3D kitchen and recipe-book menu ("Press A to Join") with shadows, audio, gamepad input, and connected storage          |
 | Rock Band 4                              | `2DBB840F` | **Boots**    | Direct3D 11.X. Presents frames and reads the gamepad; stays on a black screen                                                 |
 | SPACE JAM: A NEW LEGACY - THE GAME       | `622B018E` | **Playable** | GDK title on Direct3D 12. Plays with the right picture                                                                        |
 | LEGO CITY UNDERCOVER                     | `27D78EC2` | **Menu**     | Main menu, reads the gamepad; textures flicker during loading and on the menu, and the 3D scene behind it is black            |
@@ -46,12 +46,12 @@ further than its state says. Logs of a run are in `%APPDATA%\xvalkyrie\logs`.
 | Just Dance 2020                          | `13E02891` | **Menu**     | Direct3D 11.X. Black intro after loading; reaches menu with missing button glyphs and does not respond to gamepad input       |
 | Minecraft Story Mode                     | `781521BD` | **Intro**    | Direct3D 11.X. Title screen and DLC check modal without audio, then goes black when entering the main menu                    |
 | Peggle 2                                 | `32966611` | **Playable** | Launch kit, Direct3D 11. Plays, with the right picture                                                                       |
-| Pixel Piracy                             | `30D1E0F7` | **Intro**    | Unity. Minor glitch on loading screen; main menu is unreadable due to erratic primitive strokes and rectangles                |
+| Pixel Piracy                             | `30D1E0F7` | **Menu**     | Unity. Animated title and main menu ("Press A to start") with pirates, water, audio, and gamepad input                       |
 | Project Spark                            | `60D19E14` | **Playable** | Playable with minor glitches (some features want fuller online/network emulation)                                             |
 | Promenade (Demo)                         | `6DBB4B4C` | **Nothing**  | GDK title on Direct3D 12. Driver faults on a pipeline (`image+0x7d3cb5`), then guest code faults jumping to `0x0`             |
 | Rayman Legends                           | `27BDEA18` | **Playable** | Launch kit, Direct3D 11. Playable at 60 FPS with intro/cutscene audio; real-time gameplay lacks BGM/SFX                       |
 | Saints Row Boss Factory                  | `65D9BC13` | **Nothing**  | GDK title on Direct3D 12. Faults while it waits for its files, before its device                                             |
-| Seasons after Fall                       | `30AD5A99` | **Intro**    | Unity. Intro textures flicker and the main menu renders blank                                                                 |
+| Seasons after Fall                       | `30AD5A99` | **Menu**     | Unity. Illustrated intro and main menu at 1080p                                                                               |
 | Shadow of the Tomb Raider                | `36773C0D` | **Nothing**  | Access violation writing `0x31aba0000` on startup (sizes texture memory by the console's tiled layouts)                       |
 | Slender - The Arrival                    | `458E04D7` | **Playable** | Unity. Plays from its opening on                                                                                             |
 | SONIC FORCES                             | `07B5597E` | **Playable** | Plays well; the in-game HUD is glitched with alpha/blending issues                                                            |
@@ -60,14 +60,14 @@ further than its state says. Logs of a run are in `%APPDATA%\xvalkyrie\logs`.
 | Sonic Mania                              | `34BA1DE0` | **Playable** |                                                                                                                              |
 | Stardew Valley                           | `1240B5DA` | **Nothing**  | Faults in its own garbage collector before its device                                                                        |
 | Titanfall                                | `4D046B58` | **Boots**    | First kits, Source engine. Flashing color glitches on boot and goes no further                                                |
-| Trackmania                               | `700107ED` | **Menu**     | GDK title on Direct3D 12. Intro video is right, main menu runs at ~1.5 FPS (9 stand-in shaders), freezes on `PresentX` `0x80070057` when starting a track while audio continues |
+| Trackmania                               | `700107ED` | **Menu**     | GDK title on Direct3D 12. Intro video and title screen with SRV range overlap and dynamic-resolution `PresentX` fixed         |
 | UNDERTALE                                | `62F67ADD` | **Playable** | Plays from its opening on, with the right picture                                                                            |
 
 ## Xbox Series X|S
 
 | Title                                             | ID         | State        | Notes                                                                                                       |
 | ------------------------------------------------- | ---------- | ------------ | ----------------------------------------------------------------------------------------------------------- |
-| Minecraft Preview                                 | `639AA8DD` | **Nothing**  | Regression: faults in `vcruntime140.dll+0x1a95` writing placed texture memory (`0x26e5e620000`) before showing anything     |
+| Minecraft Preview                                 | `639AA8DD` | **Playable** | Main menu at 60 FPS with 3D village panorama, character model, and UI                                       |
 | Unicorn Overlord                                  | `6897AC80` | **Playable** |                                                                                                             |
 | Fortnite                                          | `0FF4B5BD` | **Intro**    | Unreal Engine. Regression: crashes during intro (previously reached the "connecting" loading screen)         |
 | Psychonauts 2                                     | `68076383` | **Intro**    | Unreal Engine 4. First frames, then the host drops the Direct3D 12 device                                   |

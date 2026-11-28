@@ -137,6 +137,13 @@ HRESULT STDMETHODCALLTYPE create_texture2d(void *self, const D3D11_TEXTURE2D_DES
     }
     host.Width = std::max(host.Width, 1u);
     host.Height = std::max(host.Height, 1u);
+    const bool bc_format =
+        (host.Format >= DXGI_FORMAT_BC1_TYPELESS && host.Format <= DXGI_FORMAT_BC5_SNORM) ||
+        (host.Format >= DXGI_FORMAT_BC6H_TYPELESS && host.Format <= DXGI_FORMAT_BC7_UNORM_SRGB);
+    if (bc_format) {
+        host.Width = (host.Width + 3u) & ~3u;
+        host.Height = (host.Height + 3u) & ~3u;
+    }
     if (host.BindFlags & (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS)) {
         const bool also_depth = (host.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0;
         if (host.Format == DXGI_FORMAT_D16_UNORM)
@@ -1979,11 +1986,11 @@ void apply_context_state(void *self) {
         host->PSSetShader(static_cast<ID3D11PixelShader *>(
                               unwrap(state::read<void *>(self, state::pixel_shader))),
                           nullptr, 0);
-    if (!(dirty & (0x04u | 0x10u))) {
+    const auto value = state::read<std::uint64_t>(self, state::topology);
+    if ((value & 0xffffffffull) != 0xc0009e00ull && !(dirty & (0x04u | 0x10u))) {
         probe_draw(host);
         return;
     }
-    const auto value = state::read<std::uint64_t>(self, state::topology);
     const auto prim = (value & 0xffffffffull) == 0xc0009e00ull ? ((value >> 37) & 0x3full) : 0ull;
     if (prim == 0x11ull || prim == 0x13ull) {
         const bool quad = prim == 0x13ull;
@@ -2098,6 +2105,9 @@ void STDMETHODCALLTYPE set_fast_vertex_buffer(void *self, UINT slot, void *buffe
     static_cast<ID3D11DeviceContext *>(unwrap(self))
         ->IASetVertexBuffers(slot, 1, &host, &stride, &offset);
 }
+std::mutex up_ib_mutex;
+std::map<ID3D11DeviceContext *, std::pair<ID3D11Buffer *, UINT>> up_ibs;
+
 void resolve_placed_buffer(ID3D11DeviceContext *ctx, void *object, ID3D11Buffer *host,
                            std::uintptr_t addr, UINT &offset) {
     offset = 0;
@@ -2122,7 +2132,7 @@ void resolve_placed_buffer(ID3D11DeviceContext *ctx, void *object, ID3D11Buffer 
         } else if (desc.Usage == D3D11_USAGE_DEFAULT) {
             ctx->UpdateSubresource(host, 0, nullptr, reinterpret_cast<const void *>(addr), 0, 0);
         }
-        describe_buffer(object, host, reinterpret_cast<void *>(addr));
+        rebind_buffer(object, host, reinterpret_cast<void *>(addr));
         track_placement(host, reinterpret_cast<const void *>(addr));
         return;
     }
@@ -2155,9 +2165,6 @@ void STDMETHODCALLTYPE set_placed_vertex_buffer(void *self, UINT slot, void *buf
 void STDMETHODCALLTYPE set_fast_index_buffer(void *self, UINT hardware_format, void *buffer) {
     set_index_buffer(self, hardware_format, buffer, 0);
 }
-std::mutex up_ib_mutex;
-std::map<ID3D11DeviceContext *, std::pair<ID3D11Buffer *, UINT>> up_ibs;
-
 void STDMETHODCALLTYPE set_placed_index_buffer(void *self, UINT hardware_format, void *buffer,
                                                void *address) {
     auto *const ctx = static_cast<ID3D11DeviceContext *>(unwrap(self));
@@ -2167,7 +2174,7 @@ void STDMETHODCALLTYPE set_placed_index_buffer(void *self, UINT hardware_format,
     if (host && addr && !buffer_offset(host, addr, offset) && readable_memory(addr, 4)) {
         D3D11_BUFFER_DESC desc{};
         host->GetDesc(&desc);
-        if (desc.ByteWidth <= 256u) {
+        if (desc.ByteWidth <= 8u) {
             UINT copy_len = 65536u;
             while (copy_len > 4 && !readable_memory(addr, copy_len))
                 copy_len /= 2;
@@ -2792,6 +2799,13 @@ void STDMETHODCALLTYPE set_placed_cb(void *self, UINT slot, void *buffer, void *
         &ID3D11DeviceContext1::VSSetConstantBuffers1, &ID3D11DeviceContext1::HSSetConstantBuffers1,
         &ID3D11DeviceContext1::DSSetConstantBuffers1, &ID3D11DeviceContext1::GSSetConstantBuffers1,
         &ID3D11DeviceContext1::PSSetConstantBuffers1, &ID3D11DeviceContext1::CSSetConstantBuffers1};
+    if (inside && offset % 256 == 0) {
+        const UINT fc = offset / 16;
+        const UINT nc = std::min(4096u, ((desc.ByteWidth - offset) / 16 + 15u) & ~15u);
+        (c1->*setters[Stage])(slot, 1, &host, &fc, &nc);
+        c1->Release();
+        return;
+    }
     const UINT avail =
         host ? (inside && desc.ByteWidth > offset ? desc.ByteWidth - offset : desc.ByteWidth)
              : 4096u;
@@ -3063,6 +3077,8 @@ Layout early_layout(const Layout &later, Kind kind) {
     // XXSetShaderResources takes the desktop's arguments there (start, count, views)
     const auto methods = context_methods();
     result.object[8 + 123] = methods[8];
+    result.object[20 + 123] = methods[20];
+    result.object[21 + 123] = methods[21];
     for (std::size_t host : {25, 31, 59, 63, 67})
         result.object[host + 122] = methods[host];
     return result;

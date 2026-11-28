@@ -295,12 +295,15 @@ HRESULT STDMETHODCALLTYPE query(void *self, REFIID iid, void **object) {
         if (dxgi)
             dxgi->Release();
     }
-    wchar_t text[40];
-    StringFromGUID2(iid, text, 40);
-    std::fprintf(stderr, "[Runtime] Direct3D %s asked for interface %ls: 0x%08lx%s\n",
-                 info->layout->name, text, static_cast<unsigned long>(result),
-                 SUCCEEDED(result) ? " (the host's object, desktop layout)" : "");
-    std::fflush(stderr);
+    if (static std::atomic<int> shown{0};
+        std::getenv("XV_D3D_TRACE") || shown.fetch_add(1, std::memory_order_relaxed) < 16) {
+        wchar_t text[40];
+        StringFromGUID2(iid, text, 40);
+        std::fprintf(stderr, "[Runtime] Direct3D %s asked for interface %ls: 0x%08lx%s\n",
+                     info->layout->name, text, static_cast<unsigned long>(result),
+                     SUCCEEDED(result) ? " (the host's object, desktop layout)" : "");
+        std::fflush(stderr);
+    }
     return result;
 }
 ULONG STDMETHODCALLTYPE add_ref(void *self) { return ++header(self)->references; }

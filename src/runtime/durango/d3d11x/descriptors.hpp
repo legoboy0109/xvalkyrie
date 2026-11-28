@@ -29,6 +29,7 @@ ID3D11UnorderedAccessView *described_unordered(const std::uint32_t *descriptor);
 void forget_described(IUnknown *host);
 // a buffer at the title's memory `address` (a placement buffer)
 void describe_buffer(void *object, ID3D11Buffer *host, const void *address);
+void rebind_buffer(void *object, ID3D11Buffer *host, const void *address);
 // how far into `host` the GPU address `address` is, if it is in it
 bool buffer_offset(ID3D11Buffer *host, std::uint64_t address, UINT &offset);
 // binds what the packets between `start` and `end` named, as the draw about to happen needs

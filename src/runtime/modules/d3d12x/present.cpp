@@ -478,22 +478,46 @@ HRESULT present_x(ID3D12CommandQueue *queue, UINT planes, const void *plane_para
     if (SUCCEEDED(result))
         result = state.list->Reset(state.allocator, nullptr);
     ID3D12Device *device = nullptr;
-    if (SUCCEEDED(result) && pictures.size() > 1 &&
-        SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device))) &&
+    D3D12_RESOURCE_DESC back_desc{};
+    if (back)
+        back_desc = back->GetDesc();
+    const bool needs_compose = pictures.size() > 1 || (back && (desc.Width != back_desc.Width ||
+                                                                desc.Height != back_desc.Height ||
+                                                                desc.Format != back_desc.Format));
+    if (SUCCEEDED(result) && needs_compose && SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device))) &&
         prepare_compositor(device, state.format)) {
         compose(device, state.list, back, pictures);
         result = state.list->Close();
     } else if (SUCCEEDED(result)) {
         // whatever state the title left its picture in is where it stays
         const auto left = tracked_state(picture, D3D12_RESOURCE_STATE_PRESENT);
-        D3D12_RESOURCE_BARRIER barriers[2] = {
-            transition(picture, left, D3D12_RESOURCE_STATE_COPY_SOURCE),
-            transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)};
-        state.list->ResourceBarrier(2, barriers);
-        state.list->CopyResource(back, picture);
-        std::swap(barriers[0].Transition.StateBefore, barriers[0].Transition.StateAfter);
-        std::swap(barriers[1].Transition.StateBefore, barriers[1].Transition.StateAfter);
-        state.list->ResourceBarrier(2, barriers);
+        std::vector<D3D12_RESOURCE_BARRIER> pre, post;
+        if (left != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+            pre.push_back(transition(picture, left, D3D12_RESOURCE_STATE_COPY_SOURCE));
+            post.push_back(transition(picture, D3D12_RESOURCE_STATE_COPY_SOURCE, left));
+        }
+        pre.push_back(
+            transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST));
+        post.push_back(
+            transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT));
+        state.list->ResourceBarrier(static_cast<UINT>(pre.size()), pre.data());
+        if (desc.Width == back_desc.Width && desc.Height == back_desc.Height &&
+            desc.Format == back_desc.Format) {
+            state.list->CopyResource(back, picture);
+        } else {
+            const D3D12_TEXTURE_COPY_LOCATION dst{
+                back, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+            const D3D12_TEXTURE_COPY_LOCATION src{
+                picture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+            const D3D12_BOX box{0,
+                                0,
+                                0,
+                                static_cast<UINT>(std::min(desc.Width, back_desc.Width)),
+                                std::min(desc.Height, back_desc.Height),
+                                1};
+            state.list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+        }
+        state.list->ResourceBarrier(static_cast<UINT>(post.size()), post.data());
         result = state.list->Close();
     }
     if (SUCCEEDED(result)) {

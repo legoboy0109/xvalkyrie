@@ -2479,6 +2479,14 @@ class Translator {
             auto reg = resource.reg;
             if (resource.type == 3 && resource.space == 200 && type == "SamplerComparisonState")
                 reg = 1;
+            for (const auto &arr : array_decls_)
+                if (arr.letter == letter && arr.space == resource.space && reg >= arr.base &&
+                    (arr.count == ~0u || reg - arr.base < arr.count)) {
+                    if (arr.type != type)
+                        throw Unsupported{arr.name + " as " + arr.type + " and as " + type, ~0u,
+                                          true};
+                    return arr.name + "[" + std::to_string(reg - arr.base) + "u]";
+                }
             const auto name =
                 std::string(1, letter) + std::to_string(reg) + "_" + std::to_string(resource.space);
             const auto found = declared_.find(name);
@@ -2507,13 +2515,34 @@ class Translator {
             const auto &range = ranges[chosen];
             const auto name = std::string(1, letter) + std::to_string(range.base) + "_" +
                               std::to_string(range.space);
-            if (declared_.count(name))
+            if (declared_.count(name) && declared_[name] != type)
                 give_up(name + " as " + declared_[name] + " and as an array of " + type);
+            // Any earlier static declaration inside [base, base + count) aliases this same range:
+            // fold it into `#define <prev> <name>[k]` so DXC/FXC never sees overlapping registers.
+            std::string aliases;
+            const std::uint32_t span = range.count == ~0u ? 256u : std::min(range.count, 512u);
+            for (std::uint32_t k = 0; k < span; ++k) {
+                const auto prev = std::string(1, letter) + std::to_string(range.base + k) + "_" +
+                                  std::to_string(range.space);
+                const auto df = declared_.find(prev);
+                if (df == declared_.end() || df->second == type + "[]")
+                    continue;
+                if (df->second != type)
+                    give_up(prev + " as " + df->second + " and as an array of " + type);
+                const auto decl_line = df->second + " " + prev + " : register(" + letter +
+                                       std::to_string(range.base + k) + ", space" +
+                                       std::to_string(range.space) + ");\n";
+                if (const auto pos = declarations_.find(decl_line); pos != std::string::npos)
+                    declarations_.erase(pos, decl_line.size());
+                if (prev != name)
+                    aliases += "#define " + prev + " " + name + "[" + std::to_string(k) + "u]\n";
+            }
             declared_[name] = type + "[]";
+            array_decls_.push_back({letter, range.base, range.count, range.space, name, type});
             declarations_ += type + " " + name + "[" +
                              (range.count == ~0u ? "" : std::to_string(range.count)) +
                              "] : register(" + letter + std::to_string(range.base) + ", space" +
-                             std::to_string(range.space) + ");\n";
+                             std::to_string(range.space) + ");\n" + aliases;
             found = arrays_.emplace(key, std::pair{name, range.offset}).first;
         }
         return found->second.first + "[" + slot(resource, found->second.second) + "]";
@@ -5476,6 +5505,12 @@ class Translator {
     std::map<std::uint32_t, std::uint32_t> attributes_;
     std::set<std::uint32_t> used_s_, used_v_;
     std::uint32_t relative_first_ = 256; // the first vector register of `vr` (v_name)
+    struct ArrayDecl {
+        char letter;
+        std::uint32_t base, count, space;
+        std::string name, type;
+    };
+    std::vector<ArrayDecl> array_decls_;
     std::map<std::string, std::string> declared_;
     std::string declarations_, prologue_, body_, indent_ = "    ";
     int temporaries_ = 0;

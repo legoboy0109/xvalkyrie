@@ -302,6 +302,11 @@ bool buffer_offset(ID3D11Buffer *host, std::uint64_t address, UINT &offset) {
     return true;
 }
 
+void rebind_buffer(void *object, ID3D11Buffer *host, const void *address) {
+    if (address)
+        put_buffer(object, host, reinterpret_cast<std::uintptr_t>(address));
+}
+
 void describe_buffer(void *object, ID3D11Buffer *host, const void *address) {
     if (address) {
         put_buffer(object, host, reinterpret_cast<std::uintptr_t>(address));
