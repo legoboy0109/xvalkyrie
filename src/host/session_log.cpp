@@ -1,4 +1,5 @@
 #include "host/session_log.hpp"
+#include "core/settings.hpp"
 #include <atomic>
 #include <cstdio>
 #include <ctime>
@@ -10,13 +11,10 @@
 #include <utility>
 #include <windows.h>
 
-// stdout and stderr are pointed at pipes, at the level of the OS handles so that a title,
-// which has a C runtime of its own, is caught too. A helper process reads the pipes and
-// copies what arrives to the log file and to where the stream went before. Being another
-// process, it keeps copying until the pipes are closed, which is when this one is gone.
 namespace xv::host {
 namespace {
 std::atomic<bool> active{false};
+
 std::filesystem::path log_path(const std::filesystem::path &directory) {
     std::filesystem::create_directories(directory);
     const auto now = std::time(nullptr);
@@ -24,8 +22,6 @@ std::filesystem::path log_path(const std::filesystem::path &directory) {
     localtime_s(&local, &now);
     char name[32];
     std::strftime(name, sizeof name, "%Y-%m-%d_%H-%M-%S", &local);
-    // Two programs that start in the same second, the window and the title it was asked
-    // to open, get a file each: the name is taken by creating it.
     for (int count = 1;; ++count) {
         const auto path =
             directory / (name + (count > 1 ? "_" + std::to_string(count) : std::string()) + ".log");
@@ -39,9 +35,7 @@ std::filesystem::path log_path(const std::filesystem::path &directory) {
             throw std::runtime_error("Cannot create the session log");
     }
 }
-} // namespace
 
-namespace {
 HANDLE inheritable(HANDLE handle) {
     HANDLE copy = nullptr;
     if (!handle || handle == INVALID_HANDLE_VALUE ||
@@ -50,32 +44,31 @@ HANDLE inheritable(HANDLE handle) {
         return nullptr;
     return copy;
 }
+
 std::wstring number(HANDLE handle) {
     return std::to_wstring(reinterpret_cast<std::uintptr_t>(handle));
 }
+
 void point_at(DWORD which, std::FILE *stream, HANDLE write) {
     const HANDLE before = GetStdHandle(which);
     SetStdHandle(which, write);
-    // without a console the C runtime has no such stream at all: give it one
     if (_fileno(stream) < 0)
         std::freopen("NUL", "w", stream);
     _dup2(_open_osfhandle(reinterpret_cast<intptr_t>(write), _O_BINARY), _fileno(stream));
     std::setvbuf(stream, nullptr, _IONBF, 0);
-    // _dup2 closed the handle the stream had. Other C runtimes in the process (system
-    // DLLs' and, later, the title's) still hold its value, and the next handle created
-    // would take it over. Make that next handle this pipe, so they write here too.
     HANDLE stale[8];
     int count = 0;
     for (; count < 8; ++count) {
         if (!DuplicateHandle(GetCurrentProcess(), write, GetCurrentProcess(), &stale[count], 0,
                              FALSE, DUPLICATE_SAME_ACCESS))
             break;
-        if (stale[count] == before) // kept open for good
+        if (stale[count] == before)
             break;
     }
     for (int index = 0; index < count; ++index)
         CloseHandle(stale[index]);
 }
+
 void copy(HANDLE read, HANDLE file, HANDLE original) {
     char buffer[8192];
     DWORD count = 0, written = 0;
@@ -113,7 +106,6 @@ std::filesystem::path start_session_log(const std::filesystem::path &directory) 
     std::fflush(nullptr);
     HANDLE read[2] = {}, write[2] = {};
     for (int stream = 0; stream < 2; ++stream) {
-        // the write ends stay in this process only, or the helper would never see the end
         if (!CreatePipe(&read[stream], &write[stream], nullptr, 1 << 20) ||
             !SetHandleInformation(read[stream], HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
             throw std::runtime_error("Cannot create the session log pipes");
@@ -145,20 +137,22 @@ std::filesystem::path start_session_log(const std::filesystem::path &directory) 
     return path;
 }
 
-int session_log_helper(const std::vector<std::wstring> &arguments) {
+int session_log_helper(const std::vector<std::string> &arguments) {
     if (arguments.size() != 5)
         return 2;
     const auto handle = [&](std::size_t index) {
         return reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(std::stoull(arguments[index])));
     };
+    const auto path = utf8_path(arguments[0]);
     const auto file =
-        CreateFileW(arguments[0].c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE)
         return 1;
     std::thread errors(copy, handle(2), file, handle(4));
     copy(handle(1), file, handle(3));
     errors.join();
+    CloseHandle(file);
     return 0;
 }
 } // namespace xv::host

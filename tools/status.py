@@ -321,9 +321,17 @@ def readme_block(data):
             f"Every function and instruction behind these numbers is listed in [docs/STATUS.md](docs/STATUS.md).\n{END}")
 
 
+def default_xvboot():
+    for candidate in ("build/windows/xvboot.exe", "build/linux/xvboot", "build/win/Release/xvboot.exe"):
+        path = ROOT / candidate
+        if path.exists():
+            return path
+    return ROOT / ("build/windows/xvboot.exe" if sys.platform == "win32" else "build/linux/xvboot")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--xvboot", type=pathlib.Path, default=ROOT / "build/win/Release/xvboot.exe")
+    parser.add_argument("--xvboot", type=pathlib.Path, default=default_xvboot())
     parser.add_argument("--check", action="store_true", help="write nothing; fail if something is out of date")
     arguments = parser.parse_args()
     if not arguments.xvboot.exists():

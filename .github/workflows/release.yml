@@ -21,35 +21,79 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
-      - run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-      - run: cmake --build build --config Release --parallel 3
-      - run: ctest --test-dir build -C Release --output-on-failure
+      - uses: ilammy/setup-dev-cmd@v1
+        with:
+          arch: x64
+      - run: cmake -S . -B tmp/windows/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DXV_OUTPUT_DIR="${{ github.workspace }}/build/windows"
+      - run: cmake --build tmp/windows/release --target xvalkyrie xvboot xv_tests --parallel 4
+      - run: ctest --test-dir tmp/windows/release -C Release --output-on-failure
       - name: Portable archive
         shell: pwsh
         run: |
           New-Item -ItemType Directory stage | Out-Null
-          Copy-Item build/Release/xvalkyrie.exe, build/Release/xvboot.exe, LICENSE, THIRD-PARTY.md, README.md stage
-          # the Agility SDK's runtime, where xvboot looks for it
+          Copy-Item build/windows/xvalkyrie.exe, build/windows/xvboot.exe, LICENSE, THIRD-PARTY.md, README.md stage
           New-Item -ItemType Directory stage/D3D12 | Out-Null
-          Copy-Item build/Release/D3D12/D3D12Core.dll, build/Release/D3D12/LICENSE.txt stage/D3D12
+          Copy-Item build/windows/D3D12/D3D12Core.dll, build/windows/D3D12/LICENSE.txt stage/D3D12
           Compress-Archive -Path stage/* -DestinationPath $env:PORTABLE
       - name: Installer
         shell: pwsh
         run: |
-          # Windows Installer versions are three numbers: v1.2.3-rc1 is 1.2.3
           $version = ($env:TAG -replace '^v', '') -replace '[-+].*$', ''
           dotnet tool install --global wix --version 5.0.2
           wix build packaging/windows/installer.wxs -arch x64 -d Version=$version -d Source=stage -o $env:INSTALLER
-      - name: Publish
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: |
+            ${{ env.PORTABLE }}
+            ${{ env.INSTALLER }}
+
+  linux:
+    runs-on: ubuntu-24.04
+    env:
+      PORTABLE: XValkyrie-Linux-x86_64-Portable.tar.gz
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+      - name: Install dependencies
         run: |
-          # a release made by hand for the tag gets the files; otherwise one is made
-          gh release view $env:TAG *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $env:TAG $env:PORTABLE $env:INSTALLER --clobber
-          } else {
-            $title = "XValkyrie v" + ($env:TAG -replace '^v', '')
-            gh release create $env:TAG $env:PORTABLE $env:INSTALLER --title $title --generate-notes --verify-tag
-          }
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build pkg-config \
+            libwayland-dev wayland-protocols libxkbcommon-dev \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+            libgl1-mesa-dev libdbus-1-dev
+      - run: cmake -S . -B tmp/linux/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DXV_OUTPUT_DIR="${{ github.workspace }}/build/linux"
+      - run: cmake --build tmp/linux/release --target xvalkyrie xvboot xv_tests --parallel 4
+      - run: ctest --test-dir tmp/linux/release --output-on-failure
+      - name: Portable archive
+        run: |
+          mkdir -p stage
+          cp build/linux/xvalkyrie build/linux/xvboot LICENSE THIRD-PARTY.md README.md stage/
+          tar -czf "${PORTABLE}" -C stage .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: ${{ env.PORTABLE }}
+
+  publish:
+    needs: [windows, linux]
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub Release
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            title="XValkyrie v${TAG#v}"
+            gh release create "${TAG}" dist/* --title "${title}" --generate-notes --verify-tag
+          fi

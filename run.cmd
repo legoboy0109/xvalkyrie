@@ -36,5 +36,5 @@ goto collect
 :run
 call "%~dp0build.cmd" %CONFIG% --target xvalkyrie%BUILD_ARGS%
 if errorlevel 1 exit /b %errorlevel%
-"%~dp0build\win\%CONFIG%\xvalkyrie.exe"%ARGS%
+"%~dp0build\windows\xvalkyrie.exe"%ARGS%
 exit /b %errorlevel%

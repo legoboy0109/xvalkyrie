@@ -9,7 +9,7 @@ concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  build:
+  windows:
     strategy:
       fail-fast: false
       matrix:
@@ -17,13 +17,36 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
-      - run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-      - run: cmake --build build --config ${{ matrix.config }} --parallel 3
-      - run: ctest --test-dir build -C ${{ matrix.config }} --output-on-failure
-  format:
-    runs-on: windows-2022
+      - uses: ilammy/setup-dev-cmd@v1
+        with:
+          arch: x64
+      - run: cmake -S . -B tmp/windows-${{ matrix.config }} -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.config }} -DXV_OUTPUT_DIR="${{ github.workspace }}/build/windows-${{ matrix.config }}"
+      - run: cmake --build tmp/windows-${{ matrix.config }} --target xvalkyrie xvboot xv_tests --parallel 4
+      - run: ctest --test-dir tmp/windows-${{ matrix.config }} -C ${{ matrix.config }} --output-on-failure
+
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [Debug, Release]
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: pip install clang-format==18.1.8
-      - shell: bash
-        run: git ls-files -z 'src/*.c' 'src/*.cpp' 'src/*.hpp' 'tests/*.cpp' | xargs -0 clang-format --dry-run --Werror
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build pkg-config \
+            libwayland-dev wayland-protocols libxkbcommon-dev \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+            libgl1-mesa-dev libdbus-1-dev libvulkan-dev
+      - run: cmake -S . -B tmp/linux-${{ matrix.config }} -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.config }} -DXV_VULKAN=ON -DXV_OUTPUT_DIR="${{ github.workspace }}/build/linux-${{ matrix.config }}"
+      - run: cmake --build tmp/linux-${{ matrix.config }} --target xvalkyrie xvboot xvalkyrie-vk-check xv_tests --parallel 4
+      - run: ctest --test-dir tmp/linux-${{ matrix.config }} --output-on-failure -E vulkan_readback
+
+  format:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: pipx run clang-format==18.1.8 --version
+      - run: git ls-files -z 'src/*.c' 'src/*.cpp' 'src/*.hpp' 'tests/*.cpp' | xargs -0 pipx run clang-format==18.1.8 --dry-run --Werror

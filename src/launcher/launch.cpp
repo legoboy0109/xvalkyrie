@@ -1,5 +1,6 @@
 #include "launcher/launch.hpp"
 #include "analysis/modules.hpp"
+#include "core/settings.hpp"
 #include "formats/appx/manifest.hpp"
 #include "formats/gdk/game_config.hpp"
 #include "formats/pe/inspect.hpp"
@@ -8,7 +9,6 @@
 #include "host/files.hpp"
 #include "launcher/config.hpp"
 #include "loader/image.hpp"
-#include "runtime/console.hpp"
 #include <algorithm>
 #include <cctype>
 #include <map>
@@ -36,28 +36,29 @@ std::string names(const nlohmann::json &profile, std::string_view prefix) {
 }
 constexpr char manifest_name[] = "AppxManifest.xml", config_name[] = "MicrosoftGame.config";
 bool named(const std::filesystem::path &path, std::string_view name) {
-    const auto text = path.filename().string();
-    return std::equal(text.begin(), text.end(), name.begin(), name.end(), [](char a, char b) {
-        return std::tolower(static_cast<unsigned char>(a)) ==
-               std::tolower(static_cast<unsigned char>(b));
-    });
+    return iequals(path_utf8(path.filename()), name);
 }
-// An ERA title has an AppxManifest.xml. A GDK title has a MicrosoftGame.config, and often
-// an AppxManifest.xml made from it as well: the config says more, so it wins.
+
 std::filesystem::path find_manifest(const std::filesystem::path &path) {
     if (!std::filesystem::is_directory(path))
         return named(path, manifest_name) || named(path, config_name) ? path
                                                                       : std::filesystem::path{};
-    for (const auto &folder : {path, path / "Mount"})
-        for (const auto *name : {config_name, manifest_name})
-            if (std::filesystem::is_regular_file(folder / name))
-                return folder / name;
+    std::error_code error;
+    for (const auto *sub : {"", "Mount"}) {
+        const auto folder = *sub ? host::resolve_subpath(path, sub) : path;
+        if (folder.empty())
+            continue;
+        for (const auto *name : {config_name, manifest_name}) {
+            const auto candidate = host::resolve_subpath(folder, name);
+            if (!candidate.empty() && std::filesystem::is_regular_file(candidate, error))
+                return candidate;
+        }
+    }
     throw std::runtime_error("No MicrosoftGame.config or AppxManifest.xml in this directory or "
                              "its Mount subdirectory");
 }
-// a MicrosoftGame.config as the fields of a package manifest
+
 nlohmann::json config_manifest(const nlohmann::json &config) {
-    // the Series executable of a package that has one for each console
     const auto &executables = config.at("executables");
     const auto *chosen = &executables.at(0);
     for (const auto &executable : executables)
@@ -93,15 +94,13 @@ nlohmann::json title_manifest(const std::filesystem::path &path, std::filesystem
         named(manifest, config_name)
             ? config_manifest(gdk::inspect_config(host::read_snapshot(manifest, gdk::config_limit)))
             : appx::inspect_manifest(host::read_snapshot(manifest, appx::manifest_limit));
-    // A display name that is a reference into the package's resources ("ms-resource:AppName")
-    // is replaced by what it stands for, from the resource index next to the manifest; the
-    // reference is kept beside it. A package without a readable index keeps the reference.
     if (const auto &name = info.at("display_name");
         name.is_string() && name.get_ref<const std::string &>().starts_with("ms-resource:")) {
         try {
             const auto reference = name.get<std::string>();
-            const auto index = directory / "resources.pri";
-            if (std::filesystem::is_regular_file(index))
+            const auto index = host::resolve_subpath(directory, "resources.pri");
+            std::error_code error;
+            if (!index.empty() && std::filesystem::is_regular_file(index, error))
                 if (const auto value = pri::resolve(
                         pri::strings(host::read_snapshot(index, pri::limit)), reference);
                     value && !value->empty()) {
@@ -111,8 +110,6 @@ nlohmann::json title_manifest(const std::filesystem::path &path, std::filesystem
         } catch (const std::exception &) {
         }
     }
-    // the Xbox Live title ID, which either kind of manifest has under a name of its own, as
-    // eight hexadecimal digits in capitals
     auto id = info.contains("title_id") && info.at("title_id").is_string() ? info.at("title_id")
               : info.contains("xbox_live_title_id") ? info.at("xbox_live_title_id")
                                                     : nlohmann::json(nullptr);
@@ -134,17 +131,10 @@ std::filesystem::path executable_of(const nlohmann::json &manifest,
                                     const std::filesystem::path &directory) {
     const auto &name =
         manifest.at("applications")[0].at("executable").get_ref<const std::string &>();
-    // a path inside the package, such as Binaries\\XboxOne\\Game.exe
-    auto text = name;
-    std::replace(text.begin(), text.end(), '\\', '/');
-    const std::filesystem::path relative(std::u8string(text.begin(), text.end()));
-    bool inside = !text.empty() && !relative.is_absolute() && text.find(':') == std::string::npos &&
-                  text.front() != '/';
-    for (const auto &part : relative)
-        inside = inside && part != ".." && part != ".";
-    if (!inside)
+    const auto resolved = host::resolve_subpath(directory, name);
+    if (resolved.empty())
         throw std::runtime_error("Package manifest executable is not a path inside the package");
-    return directory / relative;
+    return resolved;
 }
 } // namespace
 
@@ -155,15 +145,16 @@ std::filesystem::path title_executable(const std::filesystem::path &path) {
 }
 
 namespace {
-// the manifest of the title `path` stands for: an executable is the same title as the
-// package it is in
 nlohmann::json own_manifest(const std::filesystem::path &path) {
     std::filesystem::path directory;
     auto manifest = read_manifest(path, directory);
     if (manifest.is_null()) {
-        const auto package = runtime::package_directory(path.parent_path());
-        if (std::filesystem::is_regular_file(package / manifest_name) ||
-            std::filesystem::is_regular_file(package / config_name))
+        const auto package = analysis::package_directory(path.parent_path());
+        std::error_code error;
+        const auto appx_path = host::resolve_subpath(package, manifest_name);
+        const auto gdk_path = host::resolve_subpath(package, config_name);
+        if ((!appx_path.empty() && std::filesystem::is_regular_file(appx_path, error)) ||
+            (!gdk_path.empty() && std::filesystem::is_regular_file(gdk_path, error)))
             manifest = read_manifest(package, directory);
     }
     return manifest;
@@ -181,8 +172,7 @@ std::string title_name(const std::filesystem::path &path) {
     }
     std::error_code error;
     const auto file = std::filesystem::is_directory(path, error) ? path.filename() : path.stem();
-    const auto name = (file.empty() ? path.parent_path().filename() : file).u8string();
-    return {name.begin(), name.end()};
+    return path_utf8(file.empty() ? path.parent_path().filename() : file);
 }
 
 std::string title_id(const std::filesystem::path &path) {
@@ -197,10 +187,9 @@ std::string title_id(const std::filesystem::path &path) {
 
 std::filesystem::path title_save_directory(const std::filesystem::path &path) {
     const auto manifest = own_manifest(path);
-    const auto stem = path.stem().u8string();
     std::string name = manifest.is_object() && manifest.at("name").is_string()
                            ? manifest.at("name").get<std::string>()
-                           : std::string(stem.begin(), stem.end());
+                           : path_utf8(path.stem());
     for (auto &c : name)
         if (!std::isalnum(static_cast<unsigned char>(c)) && c != '.' && c != '-' && c != '_')
             c = '_';
@@ -210,9 +199,8 @@ std::filesystem::path title_save_directory(const std::filesystem::path &path) {
 }
 
 namespace {
-LaunchResult launch_file(const std::filesystem::path &path) {
-    const auto utf8 = path.u8string();
-    LaunchResult result{{utf8.begin(), utf8.end()}, LaunchStatus::unreadable, {}};
+LaunchResult launch_file(const std::filesystem::path &path, const BindPlanner &planner) {
+    LaunchResult result{path_utf8(path), LaunchStatus::unreadable, {}};
     try {
         const auto prefix = host::read_prefix(path, xvd::header_size);
         if (xvd::has_magic(prefix.bytes)) {
@@ -252,8 +240,7 @@ LaunchResult launch_file(const std::filesystem::path &path) {
             return result;
         }
         result.target = analysis::console_target(profile);
-        if (!result.target && runtime::windows_app(bytes)) {
-            // an app of the console's own system: started with the host's APIs
+        if (!result.target && analysis::windows_app(bytes)) {
             result.status = LaunchStatus::runnable;
             result.detail = "Read an x64 PE32+ executable built for an app container, with no "
                             "console graphics import: an app of the console's system. It is "
@@ -271,21 +258,16 @@ LaunchResult launch_file(const std::filesystem::path &path) {
             names(profile, *result.target == Target::durango ? "d3d_xbox_one" : "d3d_scarlett");
         if (modules.empty())
             modules = names(profile, "legacy_era");
-        // no relocations = can't rebase, map it at the preferred base just to look at it
-        loader::MapOptions options;
-        if (!report.at("directory_contents").contains("base_relocations"))
-            options.guest_base = report.at("image_base").get<std::uint64_t>();
-        const loader::MappedImage image(bytes, report, options);
-        const auto &map = image.report();
-        const auto plan = runtime::bind_plan(bytes, runtime::console_registry(*result.target),
-                                             std::filesystem::absolute(path).parent_path(),
-                                             runtime::console_system_directory(path));
+
+        const auto exec_dir = std::filesystem::absolute(path).parent_path();
+        const auto sys_dir = analysis::console_system_directory(path);
+        const auto plan = planner ? planner(bytes, result.target, exec_dir, sys_dir)
+                                  : analysis::static_bind_plan(bytes, exec_dir, sys_dir);
         const auto missing = plan.at("missing").get<std::size_t>();
         result.detail =
-            "Imports " + modules + ", which belong to an " + console + " build. Mapped " +
-            hex(map.at("size_of_image")) + " bytes at " + hex(map.at("guest_base")) + " with " +
-            std::to_string(map.at("relocation").at("dir64_fixups").get<std::uint64_t>()) +
-            " relocations. Of " + std::to_string(plan.at("imports").size()) + " imports in " +
+            "Imports " + modules + ", which belong to an " + console + " build (" +
+            hex(report.at("size_of_image").get<std::uint64_t>()) + " image bytes). Of " +
+            std::to_string(plan.at("imports").size()) + " imports in " +
             std::to_string(profile.at("modules").size()) + " modules, " +
             std::to_string(plan.at("own").get<std::size_t>()) + " bind to XValkyrie, " +
             std::to_string(plan.at("host").get<std::size_t>()) + " to host APIs, " +
@@ -306,9 +288,8 @@ LaunchResult launch_file(const std::filesystem::path &path) {
             result.detail += (listed++ ? ", " : " (") + import.at("module").get<std::string>() +
                              "!" + import.at("symbol").get<std::string>();
         }
-        result.detail += std::string(listed ? (missing > listed ? ", ...)" : ")") : "") +
-                         ", so the entry point was not called. The " + console +
-                         " runtime does not have them yet. No guest code ran.";
+        result.detail += std::string(listed ? (missing > listed ? ", ...)" : ")") : "") + ". The " +
+                         console + " runtime does not have them yet. No guest code ran.";
     } catch (const std::exception &e) {
         result.detail = e.what();
     }
@@ -316,20 +297,19 @@ LaunchResult launch_file(const std::filesystem::path &path) {
 }
 } // namespace
 
-LaunchResult launch_title(const std::filesystem::path &path) {
-    const auto utf8 = path.u8string();
-    LaunchResult result{{utf8.begin(), utf8.end()}, LaunchStatus::unreadable, {}};
+LaunchResult launch_title(const std::filesystem::path &path, const BindPlanner &planner) {
+    LaunchResult result{path_utf8(path), LaunchStatus::unreadable, {}};
     try {
         std::filesystem::path directory;
         const auto manifest = read_manifest(path, directory);
         if (manifest.is_null())
-            return launch_file(path);
+            return launch_file(path, planner);
         const auto label = [](const nlohmann::json &value) {
             return value.is_string() ? value.get<std::string>() : std::string("?");
         };
         const auto &application = manifest.at("applications")[0];
         const auto file = std::move(result.file);
-        result = launch_file(executable_of(manifest, directory));
+        result = launch_file(executable_of(manifest, directory), planner);
         result.file = file;
         result.detail = label(manifest.at("display_name")) + " " + label(manifest.at("version")) +
                         ", executable " + label(application.at("executable")) + ". " +
@@ -340,13 +320,8 @@ LaunchResult launch_title(const std::filesystem::path &path) {
     return result;
 }
 
-nlohmann::json title_properties(const std::filesystem::path &path) {
-    const auto text = [](const std::filesystem::path &value) {
-        const auto utf8 = value.u8string();
-        return std::string(utf8.begin(), utf8.end());
-    };
-    nlohmann::json report{{"path", text(path)}, {"errors", nlohmann::json::object()}};
-    // each part on its own: what one cannot tell does not hide the others
+nlohmann::json title_properties(const std::filesystem::path &path, const BindPlanner &planner) {
+    nlohmann::json report{{"path", path_utf8(path)}, {"errors", nlohmann::json::object()}};
     const auto part = [&](const char *name, const auto &work) {
         try {
             work();
@@ -363,13 +338,13 @@ nlohmann::json title_properties(const std::filesystem::path &path) {
         if (manifest.is_null())
             return;
         report["manifest"] = manifest;
-        report["manifest_directory"] = text(directory);
+        report["manifest_directory"] = path_utf8(directory);
         file = executable_of(manifest, directory);
     });
-    report["executable"] = text(file);
+    report["executable"] = path_utf8(file);
     part("folders", [&] {
-        report["save_directory"] = text(title_save_directory(path));
-        report["system_directory"] = text(runtime::console_system_directory(file));
+        report["save_directory"] = path_utf8(title_save_directory(path));
+        report["system_directory"] = path_utf8(analysis::console_system_directory(file));
     });
     std::vector<std::uint8_t> bytes;
     nlohmann::json image, profile;
@@ -406,11 +381,11 @@ nlohmann::json title_properties(const std::filesystem::path &path) {
                 report["mapping"][key] = map.at(key);
     });
     part("imports", [&] {
-        const auto plan = runtime::bind_plan(
-            bytes, target ? runtime::console_registry(*target) : runtime::title_registry(bytes),
-            std::filesystem::absolute(file).parent_path(), runtime::console_system_directory(file));
+        const auto exec_dir = std::filesystem::absolute(file).parent_path();
+        const auto sys_dir = analysis::console_system_directory(file);
+        const auto plan = planner ? planner(bytes, target, exec_dir, sys_dir)
+                                  : analysis::static_bind_plan(bytes, exec_dir, sys_dir);
         report["imports"] = plan.at("imports");
-        // the modules in the order the image imports them, with what the profile calls each
         auto modules = nlohmann::json::array();
         std::map<std::string, std::size_t> index;
         const auto entry = [&](const std::string &name) -> nlohmann::json & {
@@ -449,9 +424,9 @@ nlohmann::json title_properties(const std::filesystem::path &path) {
 std::string exit_description(std::uint32_t code) {
     if (code == 0)
         return "The title ended";
-    if (code == runtime::exit_unimplemented_import)
+    if (code == exit_unimplemented_import)
         return "The title called an import that is not implemented";
-    if (code == runtime::exit_guest_fault)
+    if (code == exit_guest_fault)
         return "The title's code faulted";
     if (const auto name = host::status_text(code); !name.empty())
         return name;

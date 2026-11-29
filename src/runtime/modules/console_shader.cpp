@@ -1,9 +1,8 @@
 #include "runtime/modules/console_shader.hpp"
+#include "core/settings.hpp"
 #include "host/files.hpp"
-#include "runtime/common/runtime.hpp"
 #include "runtime/modules/console_shader_rdna.hpp"
 #include "runtime/modules/inflate.hpp"
-#include "runtime/modules/system.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -26,18 +25,22 @@
 #include <string>
 #include <thread>
 #include <vector>
-#include <windows.h>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <xmmintrin.h>
-
+#endif
+#ifdef _WIN32
+#include <dxcapi.h>
 #include <objbase.h>
-
-#include <dxcapi.h>
+#include <windows.h>
 #include <wrl/client.h>
-
-#include <dxcapi.h>
+#else
+#include <pthread.h>
+#include <unistd.h>
+#endif
 
 namespace xv::runtime::modules {
 namespace {
+std::filesystem::path cache_folder;
 // Bumped whenever what is made for a shader changes: the cache keeps one file per version.
 constexpr int translator_version = 33;
 
@@ -320,7 +323,7 @@ std::vector<Element> signature(Bytes container, const char *name) {
         element.index = word(data, 4);
         element.type = word(data, 12);
         element.width = static_cast<std::uint32_t>(std::max(std::popcount(data[20]), 1));
-        element.system_value = word(data, 8) != 0 || !_strnicmp(element.name.c_str(), "SV_", 3);
+        element.system_value = word(data, 8) != 0 || xv::istarts_with(element.name, "SV_");
         element.reg = word(data, 16);
         element.mask = data[20];
         element.read = data[21];
@@ -343,7 +346,7 @@ std::string hlsl_struct(const char *name, const std::vector<Element> &elements, 
     const auto generated = [](const Element &element) {
         for (const auto *made : {"SV_VertexID", "SV_InstanceID", "SV_PrimitiveID", "SV_IsFrontFace",
                                  "SV_SampleIndex", "SV_Coverage"})
-            if (!_stricmp(element.name.c_str(), made))
+            if (xv::iequals(element.name, made))
                 return true;
         return false;
     };
@@ -354,11 +357,11 @@ std::string hlsl_struct(const char *name, const std::vector<Element> &elements, 
             if (generated(element) != last)
                 continue;
             const bool integer = element.type == 1 || element.type == 2;
-            const bool named = !_strnicmp(element.name.c_str(), "SV_", 3);
+            const bool named = xv::istarts_with(element.name, "SV_");
             text += "    ";
             if (interpolated && integer && !named)
                 text += "nointerpolation ";
-            if (interpolated && centroid && !_stricmp(element.name.c_str(), "SV_Position"))
+            if (interpolated && centroid && xv::iequals(element.name, "SV_Position"))
                 text += "linear noperspective centroid ";
             text += std::string(element.type == 1   ? "uint"
                                 : element.type == 2 ? "int"
@@ -366,9 +369,9 @@ std::string hlsl_struct(const char *name, const std::vector<Element> &elements, 
                     (element.width > 1 ? std::to_string(element.width) : "") + " f" +
                     std::to_string(field) + " : " + element.name;
             // SV_Position and the like take no index; the others always may
-            if (!named || element.index || !_stricmp(element.name.c_str(), "SV_Target") ||
-                !_stricmp(element.name.c_str(), "SV_ClipDistance") ||
-                !_stricmp(element.name.c_str(), "SV_CullDistance"))
+            if (!named || element.index || xv::iequals(element.name, "SV_Target") ||
+                xv::iequals(element.name, "SV_ClipDistance") ||
+                xv::iequals(element.name, "SV_CullDistance"))
                 text += std::to_string(element.index);
             text += ";\n";
         }
@@ -414,8 +417,8 @@ std::string stand_in(ShaderStage stage, Bytes container) {
                "    Output output = (Output)0;\n    stream.Append(output);\n}\n";
     }
     const bool one_way_depth = std::any_of(outputs.begin(), outputs.end(), [](const Element &one) {
-        return !_stricmp(one.name.c_str(), "SV_DepthGreaterEqual") ||
-               !_stricmp(one.name.c_str(), "SV_DepthLessEqual");
+        return xv::iequals(one.name, "SV_DepthGreaterEqual") ||
+               xv::iequals(one.name, "SV_DepthLessEqual");
     });
     std::string text =
         inputs.empty() ? ""
@@ -435,6 +438,12 @@ thread_local bool heap_shaders = false;
 // than 32 MiB left, `work` runs on one of 64 MiB, with this one's heap_shaders, while this
 // one waits.
 void on_large_stack(const std::function<void()> &work) {
+    struct Call {
+        const std::function<void()> *work;
+        bool heaps;
+        std::exception_ptr error;
+    } call{&work, heap_shaders, nullptr};
+#ifdef _WIN32
     ULONG_PTR low = 0, high = 0;
     GetCurrentThreadStackLimits(&low, &high);
     const char here = 0;
@@ -442,11 +451,6 @@ void on_large_stack(const std::function<void()> &work) {
         work();
         return;
     }
-    struct Call {
-        const std::function<void()> *work;
-        bool heaps;
-        std::exception_ptr error;
-    } call{&work, heap_shaders, nullptr};
     auto *const thread = CreateThread(
         nullptr, 64u << 20,
         [](void *argument) -> DWORD {
@@ -466,6 +470,37 @@ void on_large_stack(const std::function<void()> &work) {
     }
     WaitForSingleObject(thread, INFINITE);
     CloseHandle(thread);
+#else
+    static thread_local bool already_large = false;
+    if (already_large) {
+        work();
+        return;
+    }
+    pthread_attr_t attr{};
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 64u << 20);
+    pthread_t thread{};
+    const int created = pthread_create(
+        &thread, &attr,
+        [](void *argument) -> void * {
+            already_large = true;
+            auto *const call = static_cast<Call *>(argument);
+            heap_shaders = call->heaps;
+            try {
+                (*call->work)();
+            } catch (...) {
+                call->error = std::current_exception();
+            }
+            return nullptr;
+        },
+        &call);
+    pthread_attr_destroy(&attr);
+    if (created != 0) {
+        work();
+        return;
+    }
+    pthread_join(thread, nullptr);
+#endif
     if (call.error)
         std::rethrow_exception(call.error);
 }
@@ -497,12 +532,26 @@ std::optional<std::string> translated_source(ShaderStage stage, Bytes container,
     return source;
 }
 
+#ifdef _WIN32
 using Compile = HRESULT(WINAPI *)(const void *, SIZE_T, const char *, const void *, void *,
                                   const char *, const char *, UINT, UINT, IUnknown **, IUnknown **);
 struct Blob : IUnknown {
     virtual void *STDMETHODCALLTYPE GetBufferPointer() = 0;
     virtual SIZE_T STDMETHODCALLTYPE GetBufferSize() = 0;
 };
+DxcCreateInstanceProc fallback_dxc_compiler() {
+    static const auto create = []() -> DxcCreateInstanceProc {
+        auto library =
+            LoadLibraryExW((host::executable_directory() / "dxcompiler.dll").c_str(), nullptr,
+                           LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!library)
+            library = LoadLibraryExW(L"dxcompiler.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        return library ? reinterpret_cast<DxcCreateInstanceProc>(
+                             GetProcAddress(library, "DxcCreateInstance"))
+                       : nullptr;
+    }();
+    return create;
+}
 // The newer of the host's two compilers, which takes seconds over shaders the older one
 // takes minutes over. It is not part of Windows: it is used when dxcompiler.dll and the
 // dxil.dll that signs its shaders are next to xvalkyrie or in a Windows SDK. XV_SHADER_FXC
@@ -672,7 +721,8 @@ std::vector<std::uint8_t> compile_sm6(ShaderStage stage, const std::string &sour
     // models of mesh shaders and of the heaps
     if ((!newer_compiler() ||
          FAILED(newer_compiler()(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler)))) &&
-        FAILED(host_dxc_create_instance(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))))
+        (!fallback_dxc_compiler() ||
+         FAILED(fallback_dxc_compiler()(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler)))))
         return {};
     const bool heaps = source.find("DescriptorHeap[") != std::string::npos;
     const wchar_t *const profile = stage == ShaderStage::vertex    ? (heaps ? L"vs_6_6" : L"vs_6_0")
@@ -703,6 +753,15 @@ std::vector<std::uint8_t> compile_sm6(ShaderStage stage, const std::string &sour
     const auto *bytes = static_cast<const std::uint8_t *>(code->GetBufferPointer());
     return {bytes, bytes + code->GetBufferSize()};
 }
+#else
+std::vector<std::uint8_t> compile_now(ShaderStage, const std::string &, bool,
+                                      std::string *message = nullptr, bool = true, bool = true) {
+    if (message)
+        *message = "no host HLSL bytecode compiler available";
+    return {};
+}
+std::vector<std::uint8_t> compile_sm6(ShaderStage, const std::string &) { return {}; }
+#endif
 
 void write_file(const std::filesystem::path &path, Bytes bytes);
 // The host's compiler takes minutes over some of the largest shaders, and the title waits
@@ -771,7 +830,11 @@ void write_file(const std::filesystem::path &path, Bytes bytes) {
     std::filesystem::create_directories(path.parent_path(), error);
     // written whole or not at all: another title process may be writing the same shader
     auto partial = path;
+#ifdef _WIN32
     partial += "." + std::to_string(GetCurrentProcessId());
+#else
+    partial += "." + std::to_string(getpid());
+#endif
     {
         std::ofstream file(partial, std::ios::binary);
         file.write(reinterpret_cast<const char *>(bytes.data()),
@@ -808,7 +871,7 @@ std::span<const std::uint8_t> rectangle_shader(Bytes vertex, bool sm50) {
                          "[maxvertexcount(4)] void main(triangle Vertex input[3], inout "
                          "TriangleStream<Vertex> stream) {\n    int c = 0;\n";
     for (std::size_t field = 0; field < outputs.size(); ++field)
-        if (!_stricmp(outputs[field].name.c_str(), "SV_Position") && outputs[field].width == 4) {
+        if (xv::iequals(outputs[field].name, "SV_Position") && outputs[field].width == 4) {
             const auto name = ".f" + std::to_string(field);
             source += "    float least = 3.0e38;\n    for (int i = 0; i < 3; ++i) {\n"
                       "        float2 p = input[i]" +
@@ -844,6 +907,7 @@ std::span<const std::uint8_t> rectangle_shader(Bytes vertex, bool sm50) {
     if (found != rectangles.end())
         return found->second;
     if (sm50) {
+#ifdef _WIN32
         static const auto fn = [] {
             const auto lib =
                 LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -868,6 +932,9 @@ std::span<const std::uint8_t> rectangle_shader(Bytes vertex, bool sm50) {
                 errors->Release();
         }
         return rectangles.emplace(key, std::move(bytes)).first->second;
+#else
+        return rectangles.emplace(key, std::vector<std::uint8_t>{}).first->second;
+#endif
     }
     return rectangles
         .emplace(key,
@@ -894,6 +961,7 @@ std::span<const std::uint8_t> quad_shader(Bytes vertex, bool sm50) {
     if (const auto found = quads.find(key); found != quads.end())
         return found->second;
     if (sm50) {
+#ifdef _WIN32
         static const auto fn = [] {
             const auto lib =
                 LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -918,6 +986,9 @@ std::span<const std::uint8_t> quad_shader(Bytes vertex, bool sm50) {
                 errors->Release();
         }
         return quads.emplace(key, std::move(bytes)).first->second;
+#else
+        return quads.emplace(key, std::vector<std::uint8_t>{}).first->second;
+#endif
     }
     return quads
         .emplace(key, compile_now(ShaderStage::geometry_lines, source, true, nullptr, true, newer))
@@ -1149,9 +1220,9 @@ std::vector<std::uint8_t> console_program_shader(ShaderStage stage,
     // watch on its threads to end it
     std::vector<std::uint8_t> shader;
     std::filesystem::path kept;
-    if (source && !shader_cache_directory().empty()) {
+    if (source && !cache_folder.empty()) {
         kept =
-            shader_cache_directory() /
+            cache_folder /
             (hash_name({reinterpret_cast<const std::uint8_t *>(source->data()), source->size()}) +
              (stage == ShaderStage::vertex ? "-cv.dxil" : "-cp.dxil"));
         shader = read_file(kept);
@@ -1328,8 +1399,7 @@ std::span<const std::uint8_t> make_host_shader(ShaderStage stage, Bytes containe
         const auto inputs = signature(container, "ISG1");
         for (std::size_t i = 0; i < inputs.size() && i < 32; ++i)
             for (const auto &one : packed)
-                if (one.index == inputs[i].index &&
-                    !_stricmp(one.name.c_str(), inputs[i].name.c_str()))
+                if (one.index == inputs[i].index && xv::iequals(one.name, inputs[i].name))
                     signed_inputs |= 1u << i;
     }
     // XV_SHADER_STAND_INS: no translation, to tell what a translated shader breaks; with a
@@ -1376,7 +1446,7 @@ std::span<const std::uint8_t> make_host_shader(ShaderStage stage, Bytes containe
     }
     if (!stand_ins_only && !solid)
         note_in_journal(stage, container, model, signed_inputs, root_signature);
-    const auto &folder = shader_cache_directory();
+    const auto &folder = cache_folder;
     std::vector<std::uint8_t> shader;
     // XV_SHADER_WHY: every shader made anew, and what stopped the ones with a stand-in
     static const bool asking = std::getenv("XV_SHADER_WHY") != nullptr;
@@ -1388,13 +1458,18 @@ std::span<const std::uint8_t> make_host_shader(ShaderStage stage, Bytes containe
     // whole of what it was stored in (.fssm) and the shader itself (.dxbc)
     if (const auto *const dump = std::getenv("XV_SHADER_CODE")) {
         const auto base = std::filesystem::path(dump) / (hash + "-" + letter);
+        const auto ext = [&](const char *suffix) {
+            auto p = base;
+            p += suffix;
+            return p;
+        };
         if (!code.empty())
-            write_file(base.wstring() + L".bin",
+            write_file(ext(".bin"),
                        {reinterpret_cast<const std::uint8_t *>(code.data()), code.size() * 4});
-        write_file(base.wstring() + L".fssm", code_container(container));
-        write_file(base.wstring() + L".dxbc", container); // the shader as the title has it
+        write_file(ext(".fssm"), code_container(container));
+        write_file(ext(".dxbc"), container); // the shader as the title has it
         if (!root_signature.empty())
-            write_file(base.wstring() + L".rts0", root_signature);
+            write_file(ext(".rts0"), root_signature);
     }
     if (shader.empty()) {
         std::string why = "stand-ins asked for";
@@ -1488,6 +1563,8 @@ std::span<const std::uint8_t> make_host_shader(ShaderStage stage, Bytes containe
 }
 } // namespace
 
+void set_shader_cache(std::filesystem::path folder) { cache_folder = std::move(folder); }
+const std::filesystem::path &shader_cache() { return cache_folder; }
 void set_shader_journal(std::filesystem::path folder) { journal = std::move(folder); }
 
 namespace {
@@ -1633,8 +1710,10 @@ std::shared_ptr<Precompile> precompile_shaders(const std::filesystem::path &cach
         shared->left = count;
         for (unsigned n = 0; n < count; ++n)
             std::thread([work, shared, cache, folder] {
-                // what the title asks for meanwhile goes first, if it was let start
+            // what the title asks for meanwhile goes first, if it was let start
+#ifdef _WIN32
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
                 for (std::size_t at; (at = shared->next++) < shared->entries.size();) {
                     auto &entry = shared->entries[at];
                     {

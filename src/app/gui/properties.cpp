@@ -1,5 +1,7 @@
 #include "app/gui/properties.hpp"
 #include "app/gui/widgets.hpp"
+#include "core/settings.hpp"
+#include "host/files.hpp"
 #include "launcher/config.hpp"
 #include "launcher/debug.hpp"
 #include "launcher/launch.hpp"
@@ -92,7 +94,23 @@ void Properties::show(const std::filesystem::path &path, const std::string &name
     checked_.clear();
     source_text_.clear();
     source_of_.clear();
-    loading_ = std::async(std::launch::async, [path] { return title_properties(path); });
+    loading_ = std::async(std::launch::async, [path] {
+        try {
+            std::atomic<void *> child{nullptr};
+            std::string captured;
+            const auto code = host::run_beside(
+                host::boot_executable_name(), {"properties", path_utf8(path)}, child,
+                [&](std::string_view chunk) { captured.append(chunk.data(), chunk.size()); });
+            const auto brace = captured.find('{');
+            if (code == 0 && brace != std::string::npos) {
+                auto parsed = json::parse(captured.substr(brace), nullptr, false);
+                if (parsed.is_object())
+                    return parsed;
+            }
+        } catch (const std::exception &) {
+        }
+        return title_properties(path);
+    });
 }
 
 void Properties::overview() const {
@@ -323,7 +341,7 @@ void Properties::achievements() {
     const auto prof_dir = profile_directory(console.profile);
     const auto key = title_folder_name(path_);
     if (!achievements_read_) {
-        achievements_ = runtime::modules::load_achievements(prof_dir, key);
+        achievements_ = achievements::load_achievements(prof_dir, key);
         achievements_read_ = true;
     }
     std::size_t unlocked = 0;
@@ -340,12 +358,12 @@ void Properties::achievements() {
         achievements_read_ = false;
     ImGui::SameLine();
     if (ImGui::Button("Open folder"))
-        show_folder(runtime::modules::achievements_directory(prof_dir));
+        show_folder(achievements::achievements_directory(prof_dir));
     if (!achievements_.empty()) {
         ImGui::SameLine();
         if (ImGui::Button("Reset title achievements")) {
             std::error_code error;
-            std::filesystem::remove(runtime::modules::achievements_file(prof_dir, key), error);
+            std::filesystem::remove(achievements::achievements_file(prof_dir, key), error);
             achievements_.clear();
         }
     }
@@ -384,7 +402,7 @@ void Properties::achievements() {
 namespace {
 constexpr const char *stage_names[] = {"Vertex", "Pixel",    "Compute", "Hull",
                                        "Domain", "Geometry", "Mesh"};
-std::string shader_key(const runtime::modules::JournalShader &shader) {
+std::string shader_key(const shader::JournalShader &shader) {
     return shader.hash + "-" + "vpc123m"[static_cast<int>(shader.stage)];
 }
 } // namespace
@@ -410,8 +428,7 @@ void Properties::shaders() {
         shaders_read_ = true;
         reading_for_ = path_;
         reading_ = std::async(std::launch::async, [path = path_] {
-            return runtime::modules::journal_shaders(shader_cache_folder(),
-                                                     title_shader_journal(path));
+            return shader::journal_shaders(shader_cache_folder(), title_shader_journal(path));
         });
     }
     if (check_.valid() && check_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
@@ -453,8 +470,8 @@ void Properties::shaders() {
     }
     ImGui::Text("%zu shaders: %zu translated, %zu not, %zu not tried by translator v%d; %zu with "
                 "a stand-in",
-                shaders_.size(), made, failed, untried,
-                runtime::modules::shader_translator_version(), title_.stand_ins.size());
+                shaders_.size(), made, failed, untried, shader::shader_translator_version(),
+                title_.stand_ins.size());
     ImGui::SetNextItemWidth(220);
     ImGui::InputTextWithHint("##shader filter", "Hash or reason", shader_filter_,
                              sizeof shader_filter_);
@@ -484,7 +501,7 @@ void Properties::shaders() {
                 std::map<std::string, std::string> results;
                 for (const auto &shader : wanted) {
                     std::string why;
-                    const auto source = runtime::modules::journal_shader_source(shader, &why);
+                    const auto source = shader::journal_shader_source(shader, &why);
                     results[shader.file.string()] = source        ? std::string()
                                                     : why.empty() ? std::string("?")
                                                                   : why;
@@ -501,9 +518,9 @@ void Properties::shaders() {
         shaders_read_ = false;
     std::vector<const Shader *> shown;
     const std::string_view wanted = shader_filter_;
-    static constexpr runtime::modules::ShaderStage by_choice[] = {
-        runtime::modules::ShaderStage::vertex, runtime::modules::ShaderStage::pixel,
-        runtime::modules::ShaderStage::compute, runtime::modules::ShaderStage::mesh};
+    static constexpr shader::ShaderStage by_choice[] = {
+        shader::ShaderStage::vertex, shader::ShaderStage::pixel, shader::ShaderStage::compute,
+        shader::ShaderStage::mesh};
     for (const auto &shader : shaders_) {
         const auto state = state_of(shader);
         const bool stood_in = title_.stand_ins.count(shader_key(shader)) != 0;
@@ -580,10 +597,9 @@ void Properties::shaders() {
 void Properties::shader_details(const Shader &shader) {
     ImGui::BeginChild("shader", {0, 0}, ImGuiChildFlags_Borders);
     const auto key = shader_key(shader), file = shader.file.string();
-    const char *const model = shader.model == runtime::modules::HostShaderModel::sm6 ? "SM 6"
-                              : shader.model == runtime::modules::HostShaderModel::automatic
-                                  ? "SM 5 or 6"
-                                  : "SM 5";
+    const char *const model = shader.model == shader::HostShaderModel::sm6         ? "SM 6"
+                              : shader.model == shader::HostShaderModel::automatic ? "SM 5 or 6"
+                                                                                   : "SM 5";
     ImGui::Text("%s shader %s, %s, %ju bytes%s%s%s", stage_names[static_cast<int>(shader.stage)],
                 key.c_str(), model, shader.bytes, shader.heaps ? ", reads the heaps" : "",
                 shader.root.empty() ? "" : ", root signature ", shader.root.c_str());
@@ -599,7 +615,7 @@ void Properties::shader_details(const Shader &shader) {
         source_text_.clear();
         source_ = std::async(std::launch::async, [shader] {
             std::string why;
-            const auto source = runtime::modules::journal_shader_source(shader, &why);
+            const auto source = shader::journal_shader_source(shader, &why);
             return source ? *source : "// not translated: " + why;
         });
     }

@@ -16,7 +16,7 @@ class ThreadSlot {
     void *get() const;
 
   private:
-    std::uint32_t key_;
+    std::uintptr_t key_ = 0;
 };
 
 class ManualEvent {
@@ -32,11 +32,6 @@ class ManualEvent {
     bool signaled_ = false;
 };
 
-// Timers of `milliseconds` for this process while it is held: Sleep, the timeouts of waits
-// and waitable timers end within about that much of their time, not on the host's default
-// tick of 15.6 ms. Windows 11 ignores such a request while the process's windows are hidden
-// or minimized unless the process opts out, which this does. Where the host cannot go that
-// fine, its default stays.
 class TimerResolution {
   public:
     explicit TimerResolution(std::uint32_t milliseconds);
@@ -45,6 +40,6 @@ class TimerResolution {
     TimerResolution &operator=(const TimerResolution &) = delete;
 
   private:
-    std::uint32_t milliseconds_ = 0; // 0 if the host did not take the request
+    std::uint32_t milliseconds_ = 0;
 };
 } // namespace xv::host

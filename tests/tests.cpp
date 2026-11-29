@@ -1,30 +1,31 @@
 #define CATCH_CONFIG_MAIN
+#include "core/achievements.hpp"
 #include "core/settings.hpp"
+#include "core/target.hpp"
 #include "formats/pe/inspect.hpp"
+#include "shader/console_shader.hpp"
 #include <catch2/catch.hpp>
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <nlohmann/json.hpp>
-#include <sstream>
+#include <string>
 #include <vector>
 
-// The Agility SDK's Direct3D 12 runtime, in D3D12 next to the tests (see xv_deploy_agility),
-// which xvboot runs titles on: the tests see what titles get, on any host
+#ifdef _WIN32
 extern "C" {
 __declspec(dllexport) extern const unsigned int D3D12SDKVersion = XV_AGILITY_VERSION;
 __declspec(dllexport) extern const char *D3D12SDKPath = ".\\D3D12\\";
 }
 
 namespace {
-// Catch2's own handler of faults goes first at each test and ends the run at any access
-// violation, also one the code that made it catches itself: the Direct3D runtime, its debug
-// layer and WARP may read memory that is not there and catch the fault, and the module makes
-// the title's memory read-only to see its writes. It is off (CATCH_CONFIG_NO_WINDOWS_SEH, in
-// CMakeLists.txt). A fault that nothing catches still ends the run, and says in which test.
-char running[256]; // the test that runs
+char running[256];
 struct Running : Catch::TestEventListenerBase {
     using TestEventListenerBase::TestEventListenerBase;
     void testCaseStarting(const Catch::TestCaseInfo &test) override {
@@ -56,6 +57,7 @@ const struct Uncaught {
 } uncaught_filter;
 } // namespace
 CATCH_REGISTER_LISTENER(Running)
+#endif
 
 TEST_CASE("pe headers") {
     std::ifstream f("synthetic.pe", std::ios::binary);
@@ -85,14 +87,34 @@ TEST_CASE("pe headers") {
         CHECK_THROWS(xv::pe::inspect(data));
     }
 }
-TEST_CASE("settings") {
-    std::istringstream partial(R"({"vsync":false})");
-    const auto settings = xv::read_settings(partial);
-    CHECK_FALSE(settings.vsync);
-    std::istringstream defaults("{}");
-    CHECK(xv::read_settings(defaults).vsync);
-    for (auto invalid : {"[]", R"({"vsync":"false"})", R"({"typo":true})", "{"}) {
-        std::istringstream input(invalid);
-        CHECK_THROWS(xv::read_settings(input));
-    }
+
+TEST_CASE("ini parser and atomic write") {
+    const auto ini_path = std::filesystem::current_path() / "test_settings.ini";
+    xv::atomic_write_file(
+        ini_path,
+        "# comment\n[console]\n profile = \"Player\" \n; skip\n[graphics]\nbackend = vulkan\n");
+    std::map<std::string, std::string> entries;
+    xv::parse_ini(ini_path,
+                  [&](std::string_view section, std::string_view key, std::string_view val) {
+                      entries[std::string(section) + "." + std::string(key)] = std::string(val);
+                  });
+    CHECK(entries.at("console.profile") == "\"Player\"");
+    CHECK(entries.at("graphics.backend") == "vulkan");
+    CHECK(xv::iequals("AppxManifest.XML", "appxmanifest.xml"));
+    CHECK(xv::istarts_with("SV_Position", "sv_"));
+    std::error_code ec;
+    std::filesystem::remove(ini_path, ec);
+}
+
+TEST_CASE("portable console models and shader probe") {
+    for (const auto model : xv::console_models)
+        CHECK(xv::parse_model(xv::model_id(model)) == model);
+    CHECK_FALSE(xv::parse_model("series_z"));
+
+    // RDNA s_endpgm (0xbf810000) alone translates to a valid empty compute shader in HLSL.
+    const std::uint32_t words[] = {0xbf810000u};
+    std::string hlsl;
+    const auto reason = xv::shader::console_shader_probe(words, false, &hlsl);
+    CHECK(reason.empty());
+    CHECK(hlsl.find("numthreads") != std::string::npos);
 }

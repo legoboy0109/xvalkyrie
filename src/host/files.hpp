@@ -9,38 +9,39 @@
 #include <vector>
 
 namespace xv::host {
-// folder of the running executable
+std::string_view os_name();
+std::string_view boot_executable_name();
+std::string_view launcher_executable_name();
+
+// Folder of the running executable.
 std::filesystem::path executable_directory();
-// Runs the executable `name` of this one's folder with `arguments` and waits for it: its
-// exit code. `process` holds the child while it runs, for end_process from another thread,
-// and null otherwise. The child ends with this process, however this one goes. With
-// `output`, what the child writes to stdout and stderr comes there instead, as it is
-// written, in pieces that need not end where a line does, on the calling thread; without
-// it the child writes to this one's console if it has one.
-std::uint32_t run_beside(const std::wstring &name, const std::vector<std::wstring> &arguments,
+// Per-user configuration and cache folders.
+std::filesystem::path user_config_directory();
+std::filesystem::path user_cache_directory();
+std::string current_user_name();
+std::string system_locale_name();
+bool set_environment_variable(const std::string &name, const std::string &value);
+
+// Resolves a relative path from a Windows-authored manifest/package (`\` or `/`) inside
+// `root`, rejecting `..`, drive letters, and absolute paths, and falling back to
+// case-insensitive component matching on case-sensitive filesystems. Empty if invalid.
+std::filesystem::path resolve_subpath(const std::filesystem::path &root, std::string_view relative);
+
+// Runs the executable `name` next to this one with `arguments` (UTF-8) and waits for it.
+// `process` holds the child handle/PID while running for `end_process` from another thread.
+std::uint32_t run_beside(std::string_view name, const std::vector<std::string> &arguments,
                          std::atomic<void *> &process,
                          const std::function<void(std::string_view)> &output = {});
-// Ends a process run_beside started, whatever it is doing
 void end_process(void *process);
-// Ends this process at once with `code`, whatever its threads are doing and without
-// running anything else in it.
 [[noreturn]] void end_now(std::uint32_t code);
-// The host's words for an exit code that is one of its exceptions or statuses ("Access
-// violation", "Stack overflow"...), UTF-8; empty for a code it has no words for.
 std::string status_text(std::uint32_t code);
-// Shows a folder, or the folder a file is in with the file selected, in the host's file
-// manager. False if it could not be asked to.
+
 bool show_in_file_manager(const std::filesystem::path &path);
-// Puts a shortcut called `name` on the user's desktop that runs the executable `program`
-// of this one's folder with `arguments`, its console minimized. The file made, empty if it
-// could not be.
-std::filesystem::path create_desktop_shortcut(const std::wstring &name, const std::wstring &program,
-                                              const std::wstring &arguments);
-// Opens a file with whatever the host opens its kind with. False if it could not.
+std::filesystem::path create_desktop_shortcut(std::string_view name, std::string_view program,
+                                              const std::vector<std::string> &arguments);
 bool open_with_host(const std::filesystem::path &path);
 std::vector<std::uint8_t> read_snapshot(const std::filesystem::path &path, std::size_t limit);
 
-// first `count` bytes of a file (or fewer), plus its total size
 struct Prefix {
     std::vector<std::uint8_t> bytes;
     std::uint64_t file_size;

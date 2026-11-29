@@ -9,7 +9,11 @@
 
 namespace xv::graphics {
 namespace {
+#ifdef _WIN32
 std::atomic<Backend> selected{Backend::d3d11};
+#else
+std::atomic<Backend> selected{Backend::vulkan};
+#endif
 std::atomic<Fullscreen> fullscreen{Fullscreen::borderless};
 std::atomic<std::uint64_t> frames{0};
 // when the last frames were presented, by their number modulo the size
@@ -18,10 +22,12 @@ std::array<std::atomic<Clock::rep>, 512> presented_at{};
 std::mutex driver_mutex;
 std::string driver;
 
+#ifdef _WIN32
 bool installed(std::string_view module) {
     std::error_code error;
     return std::filesystem::is_regular_file(host::executable_directory() / module, error);
 }
+#endif
 } // namespace
 
 std::string_view backend_name(Backend backend) {
@@ -34,8 +40,12 @@ std::optional<Backend> parse_backend(std::string_view name) {
     return std::nullopt;
 }
 bool backend_renders_titles(Backend backend) {
+#ifdef _WIN32
     return backend == Backend::d3d11 ||
            (installed(vulkan_dxgi_module) && installed(vulkan_d3d11_module));
+#else
+    return backend == Backend::vulkan;
+#endif
 }
 Backend selected_backend() { return selected; }
 void select_backend(Backend backend) { selected = backend; }

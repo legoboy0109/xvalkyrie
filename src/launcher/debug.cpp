@@ -1,15 +1,15 @@
 #include "launcher/debug.hpp"
+#include "core/settings.hpp"
+#include "host/files.hpp"
 #include "launcher/config.hpp"
 #include "launcher/launch.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
 
 namespace xv {
 namespace {
@@ -17,12 +17,10 @@ using Kind = DebugOption::Kind;
 constexpr const char *graphics = "Graphics", *shaders = "Shaders", *gpu = "GPU diagnostics",
                      *traces = "Traces";
 constexpr DebugOption options[] = {
-    // for playing: what is drawn
     {"texture_quality", render_group, "Texture quality",
      "Textures the title streams in are kept on the GPU without their most detailed levels: "
      "a quarter of the video memory for each level left out, softer textures up close.",
      Kind::choice, "XV_TEXTURE_LOD", "Full|Half|Quarter|Eighth"},
-    // for playing: what the title reaches of the machine
     {"mute", game_group, "Mute", "The title plays no sound.", Kind::flag, "XV_MUTE"},
     {"no_network", game_group, "No network",
      "The title's sockets and WinHTTP fail as with no connection.", Kind::flag, "XV_NETWORK", "0"},
@@ -30,7 +28,6 @@ constexpr DebugOption options[] = {
      "Bytes of the title's code changed as it starts, where they are the expected ones: "
      "rva:old:new in hexadecimal, separated by commas.",
      Kind::text, "XV_PATCH"},
-    // what is drawn
     {"skip_draws", graphics, "Skip draws",
      "Draws (DrawInstanced, DrawIndexedInstanced) do nothing.", Kind::flag, "XV_D3D_NO_WORK", "",
      'd'},
@@ -61,7 +58,6 @@ constexpr DebugOption options[] = {
      Kind::flag, "XV_PSO_CACHE"},
     {"pipelines_at_once", graphics, "Make pipelines at once", "Not when a list first uses them.",
      Kind::flag, "XV_PSO_DEFER", "0"},
-    // what the shaders are made of
     {"stand_in_vertex", shaders, "Stand-ins for vertex shaders",
      "Shaders that draw nothing in place of the translated ones.", Kind::flag,
      "XV_SHADER_STAND_INS", "", 'v', true},
@@ -98,7 +94,6 @@ constexpr DebugOption options[] = {
     {"shader_code", shaders, "Keep the shaders in",
      "A folder for the code, the HLSL and the root signature of every shader met.", Kind::text,
      "XV_SHADER_CODE"},
-    // what the GPU did
     {"d3d_debug", gpu, "Direct3D debug layer", "The host's checks of every call (slow).",
      Kind::flag, "XV_D3D_DEBUG"},
     {"dred", gpu, "Device removed data (DRED)",
@@ -111,7 +106,6 @@ constexpr DebugOption options[] = {
      "XV_CAPTURE"},
     {"capture_folder", gpu, "Capture folder", "Where the captured pictures go.", Kind::text,
      "XV_CAPTURE_DIR"},
-    // what the log says
     {"d3d_trace", traces, "Direct3D calls", "The first calls of each kind.", Kind::flag,
      "XV_D3D_TRACE"},
     {"frame_trace", traces, "Frame pacing", "How the title paces its frames.", Kind::flag,
@@ -139,21 +133,14 @@ constexpr DebugOption options[] = {
      Kind::number, "XV_PROFILE"},
 };
 
-std::string trim(std::string value) {
-    const auto first = value.find_first_not_of(" \t\r");
-    if (first == std::string::npos)
-        return {};
-    const auto last = value.find_last_not_of(" \t\r");
-    return value.substr(first, last - first + 1);
-}
-const DebugOption *find_option(const std::string &key) {
+const DebugOption *find_option(std::string_view key) {
     for (const auto &option : options)
         if (key == option.key)
             return &option;
     return nullptr;
 }
-// whether a value is one its option takes
-bool valid(const DebugOption &option, const std::string &value) {
+
+bool valid(const DebugOption &option, std::string_view value) {
     if (option.kind == Kind::flag)
         return value == "true" || value == "false";
     if (option.kind == Kind::number || option.kind == Kind::choice) {
@@ -162,60 +149,41 @@ bool valid(const DebugOption &option, const std::string &value) {
                          [](char c) { return std::isdigit(static_cast<unsigned char>(c)); }))
             return false;
         return option.kind == Kind::number ||
-               static_cast<std::size_t>(std::stoi(value)) < option_choices(option).size();
+               static_cast<std::size_t>(std::stoi(std::string(value))) <
+                   option_choices(option).size();
     }
-    return value.find_first_of("\r\n") == std::string::npos;
+    return value.find_first_of("\r\n") == std::string_view::npos;
 }
-// The [debug] section of a file, and the stand-ins of its [shaders]. What is not known or
-// not valid is left out.
+
 void read_file(const std::filesystem::path &path, DebugValues &values,
                std::set<std::string> *stand_ins) {
-    std::ifstream file(path);
-    std::string line, section;
-    while (file && std::getline(file, line)) {
-        line = trim(line);
-        if (line.empty() || line[0] == '#' || line[0] == ';')
-            continue;
-        if (line.front() == '[' && line.back() == ']') {
-            section = line.substr(1, line.size() - 2);
-            continue;
-        }
-        const auto equal = line.find('=');
-        if (equal == std::string::npos)
-            continue;
-        const auto key = trim(line.substr(0, equal)), value = trim(line.substr(equal + 1));
+    parse_ini(path, [&](std::string_view section, std::string_view key, std::string_view value) {
         if (section == "debug") {
             if (const auto *const option = find_option(key); option && valid(*option, value))
-                values[key] = value;
+                values[std::string(key)] = std::string(value);
         } else if (section == "shaders" && key == "stand_in" && stand_ins && value.size() >= 3 &&
                    value[value.size() - 2] == '-') {
-            stand_ins->insert(value);
+            stand_ins->emplace(value);
         }
-    }
+    });
 }
+
 void write_file(const std::filesystem::path &path, const DebugValues &values,
                 const std::set<std::string> *stand_ins) {
-    std::filesystem::create_directories(path.parent_path());
-    const auto temp = path.string() + ".tmp";
-    {
-        std::ofstream file(temp, std::ios::trunc);
-        file << "[debug]\n";
-        for (const auto &option : options)
-            if (const auto found = values.find(option.key);
-                found != values.end() && valid(option, found->second))
-                file << option.key << " = " << found->second << '\n';
-        if (stand_ins && !stand_ins->empty()) {
-            file << "\n[shaders]\n";
-            for (const auto &shader : *stand_ins)
-                file << "stand_in = " << shader << '\n';
-        }
-        if (!file)
-            throw std::runtime_error("Cannot write " + temp);
+    std::ostringstream out;
+    out << "[debug]\n";
+    for (const auto &option : options)
+        if (const auto found = values.find(option.key);
+            found != values.end() && valid(option, found->second))
+            out << option.key << " = " << found->second << '\n';
+    if (stand_ins && !stand_ins->empty()) {
+        out << "\n[shaders]\n";
+        for (const auto &shader : *stand_ins)
+            out << "stand_in = " << shader << '\n';
     }
-    if (!MoveFileExW(std::filesystem::path(temp).c_str(), path.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        throw std::runtime_error("Cannot replace " + path.string());
+    atomic_write_file(path, out.str());
 }
+
 std::filesystem::path debug_file() { return config_directory() / "debug.ini"; }
 } // namespace
 
@@ -278,8 +246,8 @@ debug_environment(const DebugValues &all, const TitleDebugSettings &title) {
             return &found->second;
         return nullptr;
     };
-    std::map<std::string, std::string> lists; // of letters, by variable
-    std::set<std::string> listed;             // variables one of whose letters is on
+    std::map<std::string, std::string> lists;
+    std::set<std::string> listed;
     for (const auto &option : options) {
         const auto *const value = value_of(option);
         const bool on = value && *value == "true";
@@ -296,7 +264,6 @@ debug_environment(const DebugValues &all, const TitleDebugSettings &title) {
             environment.emplace_back(option.variable, *value);
         }
     }
-    // a list of the stages still translated may have none of them: "-" says so
     for (const auto &variable : listed)
         environment.emplace_back(variable, lists[variable].empty() ? "-" : lists[variable]);
     if (!title.stand_ins.empty()) {
@@ -318,7 +285,7 @@ std::vector<std::string> apply_debug_environment(const std::filesystem::path &pa
     for (const auto &[variable, value] : debug_environment(load_debug_settings(), title)) {
         if (std::getenv(variable.c_str()))
             continue;
-        if (_putenv_s(variable.c_str(), value.c_str()) == 0)
+        if (host::set_environment_variable(variable, value))
             applied.push_back(variable + "=" + value);
     }
     return applied;

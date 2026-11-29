@@ -3,6 +3,7 @@
 #include "app/version.hpp"
 #include "backends/graphics/backend.hpp"
 #include "backends/input/input.hpp"
+#include "core/settings.hpp"
 #include "host/files.hpp"
 #include "launcher/config.hpp"
 #include "launcher/launch.hpp"
@@ -14,41 +15,38 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
-// xvalkyrie: the window. It never runs a title itself: each one runs in xvboot, the
-// executable next to this one, in a process and a window of its own.
 namespace {
 using xv::app::text;
-constexpr wchar_t boot[] = L"xvboot.exe";
 constexpr std::string_view usage =
     "Usage: xvalkyrie [TITLE]\n"
     "Targets: Xbox One (Durango), Xbox Series X|S (Scarlett)\n\n"
     "Opens the XValkyrie window, loading TITLE if one is given: an executable, or an\n"
     "unpacked title (its directory or its AppxManifest.xml). Titles run in xvboot, which\n"
     "also has the commands that look at one: see xvboot --help.\n";
-} // namespace
 
-int wmain(int argc, wchar_t **argv) {
+int run_launcher(const std::vector<std::string> &args) {
     try {
-        if (const auto code = xv::app::session_log_helper(argc, argv))
+        if (const auto code = xv::app::session_log_helper(args))
             return *code;
         xv::host::use_parent_console();
-        const std::filesystem::path command =
-            argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path{};
-        if (argc == 2 && command == "--help") {
+        const std::string command_arg = args.size() > 1 ? args[1] : std::string{};
+        if (args.size() == 2 && command_arg == "--help") {
             std::cout << usage;
             return 0;
         }
-        if (argc == 2 && command == "--version") {
+        if (args.size() == 2 && command_arg == "--version") {
             std::cout << "XValkyrie " << xv::version << '\n';
             return 0;
         }
-        if (argc == 3 && command == "--apply-update") {
-            xv::apply_update(argv[2]);
+        if (args.size() == 3 && command_arg == "--apply-update") {
+            xv::apply_update(xv::utf8_path(args[2]));
             return 0;
         }
         xv::clear_replaced();
-        if (argc > 2 || (argc == 2 && (command.empty() || argv[1][0] == '-'))) {
+        if (args.size() > 2 ||
+            (args.size() == 2 && (command_arg.empty() || command_arg.front() == '-'))) {
             std::cerr << usage;
             return 2;
         }
@@ -81,16 +79,13 @@ int wmain(int argc, wchar_t **argv) {
                       << title.detail << std::endl;
             return title;
         };
-        // A title runs in a process and a window of its own: it can then be closed, and
-        // another opened, without this window going away, and neither can hold the other up.
         static std::atomic<void *> title_process{nullptr};
         hooks.run = [](const std::filesystem::path &path,
                        const std::function<void(std::string_view)> &output) {
             std::cerr << "[Launcher] starting " << text(xv::title_executable(path)) << std::endl;
-            // what the title's process prints: on the window, and where this one prints
             const auto code = xv::host::run_beside(
-                boot, {L"exec", path.wstring(), L"--allow-missing"}, title_process,
-                [&](std::string_view piece) {
+                xv::host::boot_executable_name(), {"exec", xv::path_utf8(path), "--allow-missing"},
+                title_process, [&](std::string_view piece) {
                     std::cerr.write(piece.data(), static_cast<std::streamsize>(piece.size()));
                     output(piece);
                 });
@@ -115,10 +110,18 @@ int wmain(int argc, wchar_t **argv) {
                       << xv::graphics::backend_name(xv::graphics::selected_backend())
                       << " backend, saved to " << text(xv::config_file()) << std::endl;
         };
-        // A title that could not start exits 1 even though its window was closed normally.
-        return xv::run_desktop(hooks, command);
+        const auto initial =
+            command_arg.empty() ? std::filesystem::path{} : xv::utf8_path(command_arg);
+        return xv::run_desktop(hooks, initial);
     } catch (const std::exception &e) {
         std::cerr << "[Launcher] " << e.what() << '\n';
         return 1;
     }
 }
+} // namespace
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t **argv) { return run_launcher(xv::app::collect_args(argc, argv)); }
+#else
+int main(int argc, char **argv) { return run_launcher(xv::app::collect_args(argc, argv)); }
+#endif

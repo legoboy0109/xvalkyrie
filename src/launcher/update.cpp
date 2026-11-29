@@ -2,17 +2,18 @@
 #include "host/files.hpp"
 #include <array>
 #include <cstdint>
-#include <cstdio>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <vector>
-#include <windows.h>
-
+#ifdef _WIN32
 #include <shellapi.h>
+#include <windows.h>
 #include <winhttp.h>
+#endif
 
 namespace xv {
+#ifdef _WIN32
 namespace {
 constexpr wchar_t releases_host[] = L"api.github.com";
 constexpr wchar_t latest_release[] = L"/repos/sammwyy/xvalkyrie/releases/latest";
@@ -70,7 +71,7 @@ std::vector<std::uint8_t> download(const std::wstring &address, std::size_t limi
     std::vector<std::uint8_t> body;
     for (;;) {
         DWORD available = 0, read = 0;
-        if (!WinHttpQueryDataAvailable(request.handle, &available))
+        if (!WinHttpQueryDataAvailable(request.handle, available ? &available : &available))
             throw std::runtime_error("the download broke off");
         if (!available)
             return body;
@@ -190,7 +191,6 @@ void install_update(const Update &update) try {
         if (!file)
             throw std::runtime_error("the update could not be saved");
     }
-    // tar.exe of System32 reads zip
     wchar_t system[MAX_PATH];
     GetSystemDirectoryW(system, MAX_PATH);
     if (run(std::filesystem::path(system) / L"tar.exe",
@@ -222,4 +222,15 @@ void clear_replaced() {
                                 ignored);
     }
 }
+#else
+UpdateCheck find_update(std::string_view) {
+    return {std::nullopt, "In-app updates are only enabled on Windows builds"};
+}
+void apply_update(const std::filesystem::path &) {}
+void install_update(const Update &) {
+    throw std::runtime_error("In-app updates are not supported on this platform");
+}
+void restart() {}
+void clear_replaced() {}
+#endif
 } // namespace xv

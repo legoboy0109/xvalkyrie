@@ -1,6 +1,12 @@
 #include "app/gui/file_dialog.hpp"
+#ifdef _WIN32
 #define GLFW_EXPOSE_NATIVE_WIN32
 #include <nfd_glfw3.h>
+#else
+#include <GLFW/glfw3.h>
+#include <nfd.h>
+#endif
+#include "core/settings.hpp"
 #include <stdexcept>
 #include <string>
 
@@ -17,14 +23,20 @@ struct Session {
     }
     ~Session() { NFD_Quit(); }
 };
+nfdwindowhandle_t native_window([[maybe_unused]] GLFWwindow *owner) {
+    nfdwindowhandle_t parent{};
+#ifdef _WIN32
+    if (owner)
+        NFD_GetNativeWindowFromGLFWWindow(owner, &parent);
+#endif
+    return parent;
+}
 } // namespace
 
 std::future<std::filesystem::path> pick_title_file(GLFWwindow *owner) {
-    nfdwindowhandle_t parent{};
-    NFD_GetNativeWindowFromGLFWWindow(owner, &parent);
+    const auto parent = native_window(owner);
     return std::async(std::launch::async, [parent] {
         Session session;
-        // The dialog adds its own "All files" entry. Packages are left out: they cannot be loaded.
         const nfdu8filteritem_t filters[] = {{"Title executables", "exe"}};
         nfdopendialogu8args_t args{};
         args.filterList = filters;
@@ -38,12 +50,11 @@ std::future<std::filesystem::path> pick_title_file(GLFWwindow *owner) {
             throw dialog_error();
         const std::string text = selected;
         NFD_FreePathU8(selected);
-        return std::filesystem::path(std::u8string(text.begin(), text.end()));
+        return utf8_path(text);
     });
 }
 std::future<std::filesystem::path> pick_title_folder(GLFWwindow *owner) {
-    nfdwindowhandle_t parent{};
-    NFD_GetNativeWindowFromGLFWWindow(owner, &parent);
+    const auto parent = native_window(owner);
     return std::async(std::launch::async, [parent] {
         Session session;
         nfdpickfolderu8args_t args{};
@@ -56,7 +67,7 @@ std::future<std::filesystem::path> pick_title_folder(GLFWwindow *owner) {
             throw dialog_error();
         const std::string text = selected;
         NFD_FreePathU8(selected);
-        return std::filesystem::path(std::u8string(text.begin(), text.end()));
+        return utf8_path(text);
     });
 }
 } // namespace xv

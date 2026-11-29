@@ -1,33 +1,24 @@
 #include "launcher/config.hpp"
 #include "backends/graphics/backend.hpp"
 #include "backends/input/input.hpp"
+#include "core/settings.hpp"
+#include "host/files.hpp"
 #include <algorithm>
 #include <cctype>
-#include <cstdlib>
-#include <fstream>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-
-#include <shellapi.h> // after windows.h
 
 namespace xv {
-std::filesystem::path config_directory() {
-    const auto *const base = _wgetenv(L"APPDATA");
-    const auto *const home = _wgetenv(L"USERPROFILE");
-    const auto folder = base && *base   ? std::filesystem::path(base)
-                        : home && *home ? std::filesystem::path(home)
-                                        : std::filesystem::current_path();
-    return folder / "xvalkyrie";
-}
+std::filesystem::path config_directory() { return host::user_config_directory(); }
 std::filesystem::path config_file() { return config_directory() / "config.ini"; }
-std::filesystem::path cache_directory() { return config_directory() / "cache"; }
+std::filesystem::path cache_directory() { return host::user_cache_directory(); }
 std::filesystem::path library_cache_file() { return cache_directory() / "library.json"; }
 std::filesystem::path profiles_directory() { return config_directory() / "profiles"; }
+
 bool valid_profile_name(const std::string &name) {
     return !name.empty() && name.size() <= 32 && name.front() != ' ' && name.back() != ' ' &&
            std::all_of(name.begin(), name.end(), [](char c) {
@@ -37,17 +28,6 @@ bool valid_profile_name(const std::string &name) {
 }
 
 namespace {
-std::string trim(std::string value) {
-    const auto first = value.find_first_not_of(" \t\r");
-    if (first == std::string::npos)
-        return {};
-    const auto last = value.find_last_not_of(" \t\r");
-    return value.substr(first, last - first + 1);
-}
-std::string utf8(const std::filesystem::path &path) {
-    const auto bytes = path.u8string();
-    return {bytes.begin(), bytes.end()};
-}
 struct Settings {
     input::Settings input = input::default_settings();
     LibrarySettings library;
@@ -55,42 +35,44 @@ struct Settings {
     graphics::Fullscreen fullscreen = graphics::Fullscreen::borderless;
     ConsoleSettings console;
 };
-std::optional<std::uint32_t> number(const std::string &value) {
+
+std::optional<std::uint32_t> number(std::string_view value) {
     if (value.empty() || value.size() > 10 ||
         !std::all_of(value.begin(), value.end(), [](char c) { return c >= '0' && c <= '9'; }))
         return std::nullopt;
     try {
+        const std::string s(value);
         std::size_t used = 0;
-        const auto parsed = std::stoul(value, &used);
-        if (used == value.size() && parsed <= 0xffffffffu)
+        const auto parsed = std::stoul(s, &used);
+        if (used == s.size() && parsed <= 0xffffffffu)
             return static_cast<std::uint32_t>(parsed);
     } catch (const std::exception &) {
     }
     return std::nullopt;
 }
-std::string json_string(const std::string &value) {
+
+std::string json_string(std::string_view value) {
     try {
         return nlohmann::json::parse(value).get<std::string>();
     } catch (const std::exception &) {
         return {};
     }
 }
+
 std::filesystem::path profile_file(const std::string &name) {
     return profiles_directory() / name / "profile.ini";
 }
+
 bool read_profile(const std::string &name, ConsoleSettings &console) {
-    std::ifstream file(profile_file(name));
-    if (!file)
+    const auto path = profile_file(name);
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(path, error))
         return false;
-    for (std::string line; std::getline(file, line);) {
-        const auto equal = line.find('=');
-        if (equal == std::string::npos)
-            continue;
-        const auto key = trim(line.substr(0, equal)), value = trim(line.substr(equal + 1));
+    parse_ini(path, [&](std::string_view, std::string_view key, std::string_view value) {
         if (key == "gamertag" && valid_gamertag(json_string(value)))
             console.gamertag = json_string(value);
-        else if (key == "xbox_user_id" && valid_xbox_user_id(value))
-            console.xbox_user_id = value;
+        else if (key == "xbox_user_id" && valid_xbox_user_id(std::string(value)))
+            console.xbox_user_id = std::string(value);
         else if (key == "gamerscore" && number(value))
             console.gamerscore = *number(value);
         else if (key == "age_group" && number(value) && *number(value) <= 3)
@@ -101,24 +83,21 @@ bool read_profile(const std::string &name, ConsoleSettings &console) {
             console.account_tier = *number(value);
         else if (key == "avatar_color" && number(value) && *number(value) <= 7)
             console.avatar_color = *number(value);
-    }
+    });
     console.profile = name;
     return true;
 }
+
 void write_profile(const ConsoleSettings &console) {
-    const auto path = profile_file(console.profile);
-    std::filesystem::create_directories(path.parent_path());
-    std::ofstream file(path, std::ios::trunc);
-    file << "gamertag = " << nlohmann::json(console.gamertag).dump()
-         << "\nxbox_user_id = " << console.xbox_user_id << "\ngamerscore = " << console.gamerscore
-         << "\nage_group = " << console.age_group << "\nreputation = " << console.reputation
-         << "\naccount_tier = " << console.account_tier
-         << "\navatar_color = " << console.avatar_color << '\n';
-    if (!file)
-        throw std::runtime_error("Cannot write " + path.string());
+    std::ostringstream out;
+    out << "gamertag = " << nlohmann::json(console.gamertag).dump()
+        << "\nxbox_user_id = " << console.xbox_user_id << "\ngamerscore = " << console.gamerscore
+        << "\nage_group = " << console.age_group << "\nreputation = " << console.reputation
+        << "\naccount_tier = " << console.account_tier
+        << "\navatar_color = " << console.avatar_color << '\n';
+    atomic_write_file(profile_file(console.profile), out.str());
 }
-// The profile config.ini names. If it is not there, the one named after the host user,
-// which is made if it is not there either.
+
 void adopt_profile(ConsoleSettings &console) {
     if (valid_profile_name(console.profile) && read_profile(console.profile, console))
         return;
@@ -130,26 +109,21 @@ void adopt_profile(ConsoleSettings &console) {
     console.xbox_user_id = new_xbox_user_id();
     console.gamerscore = 0;
     console.age_group = ConsoleSettings{}.age_group;
-    console.reputation = 0;
-    console.account_tier = 0;
-    console.avatar_color = 0;
     try {
         write_profile(console);
     } catch (const std::exception &) {
     }
 }
-// For xvboot started with settings of its own: config.ini and the profile are not read and
-// nothing is saved (ignoring), and the settings given take the place of the file's
+
 struct Override {
     std::string section, key, value;
 };
 bool ignoring = false;
 std::vector<Override> overrides;
-// One setting of config.ini into `result`; `plain` for a value as typed, which the file
-// writes quoted. False for a setting there is not or a value it does not take.
-bool apply(Settings &result, const std::string &section, const std::string &key,
-           const std::string &value, bool plain) {
-    const auto text = plain ? value : json_string(value);
+
+bool apply(Settings &result, std::string_view section, std::string_view key, std::string_view value,
+           bool plain) {
+    const auto text = plain ? std::string(value) : json_string(value);
     if (section == "input") {
         if (key == "capture" && (value == "direct" || value == "window"))
             result.input.capture =
@@ -186,7 +160,7 @@ bool apply(Settings &result, const std::string &section, const std::string &key,
         else if (key == "keyboard" && (value == "dialog" || value == "default_text"))
             console.keyboard_dialog = value != "default_text";
         else if (key == "system_storage")
-            console.system_storage = std::u8string(text.begin(), text.end());
+            console.system_storage = utf8_path(text);
         else if (key == "series_model" && model && model_target(*model) == Target::scarlett)
             console.series_model = *model;
         else if (key == "one_model" && model && model_target(*model) == Target::durango)
@@ -203,10 +177,11 @@ bool apply(Settings &result, const std::string &section, const std::string &key,
             return false;
     } else if (section == "profile" && plain) {
         auto &console = result.console;
-        if (key == "gamertag" && valid_gamertag(value))
-            console.gamertag = value;
-        else if (key == "xbox_user_id" && valid_xbox_user_id(value))
-            console.xbox_user_id = value;
+        const std::string val(value);
+        if (key == "gamertag" && valid_gamertag(val))
+            console.gamertag = val;
+        else if (key == "xbox_user_id" && valid_xbox_user_id(val))
+            console.xbox_user_id = val;
         else if (key == "gamerscore" && number(value))
             console.gamerscore = *number(value);
         else if (key == "age_group" && number(value) && *number(value) <= 3)
@@ -223,7 +198,7 @@ bool apply(Settings &result, const std::string &section, const std::string &key,
         if (key == "view")
             result.library.grid = value != "list";
         else if (key == "path" && !text.empty())
-            result.library.directories.emplace_back(std::u8string(text.begin(), text.end()));
+            result.library.directories.emplace_back(utf8_path(text));
         else
             return false;
     } else {
@@ -231,30 +206,19 @@ bool apply(Settings &result, const std::string &section, const std::string &key,
     }
     return true;
 }
-// config.ini and the profile it names, as saved
+
 Settings read_saved() {
     Settings result;
     if (ignoring)
         return result;
-    std::ifstream file(config_file());
-    std::string line, section;
-    while (file && std::getline(file, line)) {
-        line = trim(line);
-        if (line.empty() || line[0] == '#' || line[0] == ';')
-            continue;
-        if (line.front() == '[' && line.back() == ']') {
-            section = line.substr(1, line.size() - 2);
-            continue;
-        }
-        const auto equal = line.find('=');
-        if (equal != std::string::npos)
-            apply(result, section, trim(line.substr(0, equal)), trim(line.substr(equal + 1)),
-                  false);
-    }
+    parse_ini(config_file(),
+              [&](std::string_view section, std::string_view key, std::string_view value) {
+                  apply(result, section, key, value, false);
+              });
     adopt_profile(result.console);
     return result;
 }
-// what this process runs with: the saved settings with those given in their place
+
 Settings read() {
     if (overrides.empty())
         return read_saved();
@@ -263,7 +227,6 @@ Settings read() {
     for (const auto &[section, key, value] : overrides)
         if (section != "profile")
             apply(result, section, key, value, true);
-    // another profile is that profile, as it is saved
     if (result.console.profile != profile && !read_profile(result.console.profile, result.console))
         throw std::invalid_argument("There is no profile " + result.console.profile);
     for (const auto &[section, key, value] : overrides)
@@ -271,49 +234,49 @@ Settings read() {
             apply(result, section, key, value, true);
     return result;
 }
+
 void write(const Settings &settings) {
     if (ignoring)
         return;
-    const auto path = config_file();
-    std::filesystem::create_directories(path.parent_path());
-    const auto temp = path.string() + ".tmp";
-    {
-        std::ofstream file(temp, std::ios::trunc);
-        file << "[input]\ncapture = "
-             << (settings.input.capture == input::Capture::direct ? "direct" : "window")
-             << "\nhost_gamepad = " << (settings.input.host_gamepad ? "true" : "false") << '\n';
-        for (std::size_t i = 0; i < input::control_count; ++i)
-            file << input::control_id(static_cast<input::Control>(i)) << " = "
-                 << settings.input.keys[i] << '\n';
-        file << "\n[graphics]\n";
-        if (settings.backend)
-            file << "backend = " << graphics::backend_name(*settings.backend) << '\n';
-        file << "fullscreen = " << graphics::fullscreen_name(settings.fullscreen) << '\n';
-        const auto &console = settings.console;
-        file << "\n[console]\nprofile = " << nlohmann::json(console.profile).dump()
-             << "\nheadset = " << (console.headset ? "true" : "false")
-             << "\nkeyboard = " << (console.keyboard_dialog ? "dialog" : "default_text") << '\n';
-        if (!console.language.empty())
-            file << "language = " << nlohmann::json(console.language).dump() << '\n';
-        if (!console.system_storage.empty())
-            file << "system_storage = " << nlohmann::json(utf8(console.system_storage)).dump()
-                 << '\n';
-        file << "series_model = " << model_id(console.series_model)
-             << "\none_model = " << model_id(console.one_model)
-             << "\nnetwork_mode = " << network_mode_id(console.network_mode)
-             << "\nsandbox_id = " << nlohmann::json(console.sandbox_id).dump()
-             << "\nachievements = " << (console.achievements ? "true" : "false")
-             << "\nachievement_notifications = "
-             << (console.achievement_notifications ? "true" : "false") << '\n';
-        file << "\n[libraries]\nview = " << (settings.library.grid ? "grid" : "list") << '\n';
-        for (const auto &directory : settings.library.directories)
-            file << "path = " << nlohmann::json(utf8(directory)).dump() << '\n';
-        if (!file)
-            throw std::runtime_error("Cannot write " + temp);
-    }
-    if (!MoveFileExW(std::filesystem::path(temp).c_str(), path.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        throw std::runtime_error("Cannot replace " + path.string());
+    std::ostringstream out;
+    out << "[input]\ncapture = "
+        << (settings.input.capture == input::Capture::direct ? "direct" : "window")
+        << "\nhost_gamepad = " << (settings.input.host_gamepad ? "true" : "false") << '\n';
+    for (std::size_t i = 0; i < input::control_count; ++i)
+        out << input::control_id(static_cast<input::Control>(i)) << " = " << settings.input.keys[i]
+            << '\n';
+    out << "\n[graphics]\n";
+    if (settings.backend)
+        out << "backend = " << graphics::backend_name(*settings.backend) << '\n';
+    out << "fullscreen = " << graphics::fullscreen_name(settings.fullscreen) << '\n';
+    const auto &console = settings.console;
+    out << "\n[console]\nprofile = " << nlohmann::json(console.profile).dump()
+        << "\nheadset = " << (console.headset ? "true" : "false")
+        << "\nkeyboard = " << (console.keyboard_dialog ? "dialog" : "default_text") << '\n';
+    if (!console.language.empty())
+        out << "language = " << nlohmann::json(console.language).dump() << '\n';
+    if (!console.system_storage.empty())
+        out << "system_storage = " << nlohmann::json(path_utf8(console.system_storage)).dump()
+            << '\n';
+    out << "series_model = " << model_id(console.series_model)
+        << "\none_model = " << model_id(console.one_model)
+        << "\nnetwork_mode = " << network_mode_id(console.network_mode)
+        << "\nsandbox_id = " << nlohmann::json(console.sandbox_id).dump()
+        << "\nachievements = " << (console.achievements ? "true" : "false")
+        << "\nachievement_notifications = "
+        << (console.achievement_notifications ? "true" : "false") << '\n';
+    out << "\n[libraries]\nview = " << (settings.library.grid ? "grid" : "list") << '\n';
+    for (const auto &directory : settings.library.directories)
+        out << "path = " << nlohmann::json(path_utf8(directory)).dump() << '\n';
+    atomic_write_file(config_file(), out.str());
+}
+
+void check_new_name(const std::string &name) {
+    std::error_code error;
+    if (!valid_profile_name(name))
+        throw std::invalid_argument("A profile name has 1 to 32 letters, digits, spaces, - or _.");
+    if (std::filesystem::exists(profile_directory(name), error))
+        throw std::invalid_argument("There is a profile with that name.");
 }
 } // namespace
 
@@ -358,10 +321,13 @@ bool valid_xbox_user_id(const std::string &id) {
 }
 ConsoleSettings load_console_settings() { return read().console; }
 std::filesystem::path system_menu(const ConsoleSettings &settings) {
+    if (settings.system_storage.empty())
+        return {};
     std::error_code error;
-    const auto dashboard = settings.system_storage / "Xbox.Dashboard";
-    return !settings.system_storage.empty() &&
-                   std::filesystem::is_regular_file(dashboard / "AppxManifest.xml", error)
+    const auto dashboard = host::resolve_subpath(settings.system_storage, "Xbox.Dashboard");
+    const auto manifest = dashboard.empty() ? std::filesystem::path{}
+                                            : host::resolve_subpath(dashboard, "AppxManifest.xml");
+    return !manifest.empty() && std::filesystem::is_regular_file(manifest, error)
                ? dashboard
                : std::filesystem::path{};
 }
@@ -378,7 +344,7 @@ std::vector<std::string> profile_names() {
     std::vector<std::string> names;
     std::error_code error;
     for (const auto &entry : std::filesystem::directory_iterator(profiles_directory(), error)) {
-        const auto name = utf8(entry.path().filename());
+        const auto name = path_utf8(entry.path().filename());
         if (valid_profile_name(name) && std::filesystem::is_regular_file(profile_file(name), error))
             names.push_back(name);
     }
@@ -389,14 +355,7 @@ std::filesystem::path profile_directory(const std::string &name) {
     return profiles_directory() / name;
 }
 std::string default_profile_name() {
-    wchar_t user[257] = L"";
-    DWORD size = 257;
-    GetUserNameW(user, &size);
-    std::string name;
-    for (const wchar_t *c = user; *c && name.size() < 32; ++c)
-        if (*c < 0x80 && (std::isalnum(*c) || *c == ' ' || *c == '-' || *c == '_'))
-            name += static_cast<char>(*c);
-    name = trim(name);
+    const auto name = host::current_user_name();
     return valid_profile_name(name) ? name : ConsoleSettings{}.profile;
 }
 std::string new_xbox_user_id() {
@@ -407,15 +366,6 @@ std::string new_xbox_user_id() {
         id += static_cast<char>('0' + digit(device));
     return id;
 }
-namespace {
-void check_new_name(const std::string &name) {
-    std::error_code error;
-    if (!valid_profile_name(name))
-        throw std::invalid_argument("A profile name has 1 to 32 letters, digits, spaces, - or _.");
-    if (std::filesystem::exists(profile_directory(name), error))
-        throw std::invalid_argument("There is a profile with that name.");
-}
-} // namespace
 void create_profile(const ConsoleSettings &profile) {
     check_new_name(profile.profile);
     if (!valid_gamertag(profile.gamertag))
@@ -449,17 +399,13 @@ bool valid_language(const std::string &language) {
            });
 }
 std::string host_language() {
-    wchar_t wide[LOCALE_NAME_MAX_LENGTH] = L"";
-    GetUserDefaultLocaleName(wide, LOCALE_NAME_MAX_LENGTH);
-    std::string name;
-    for (const wchar_t *c = wide; *c; ++c)
-        name += static_cast<char>(*c);
+    const auto name = host::system_locale_name();
     return valid_language(name) ? name : "en-US";
 }
 void show_folder(const std::filesystem::path &folder) {
     std::error_code error;
     std::filesystem::create_directories(folder, error);
-    ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    host::show_in_file_manager(folder);
 }
 void delete_profile(const std::string &name) {
     std::error_code error;

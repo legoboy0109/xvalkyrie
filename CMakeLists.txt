@@ -1,19 +1,60 @@
 cmake_minimum_required(VERSION 3.25)
 project(XValkyrie VERSION 0.0.11 LANGUAGES C CXX)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
-  message(FATAL_ERROR "XValkyrie builds for 64-bit Windows with MSVC")
+
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+  message(FATAL_ERROR "XValkyrie requires a 64-bit target architecture")
 endif()
+
+option(XV_VULKAN "Build the headless Vulkan backend and pixel check (requires Vulkan SDK/loader)" OFF)
+option(XV_DXVK "Build Direct3D 11 on Vulkan for the vulkan backend (requires meson and glslang)" OFF)
+option(XV_PCH "Enable precompiled headers for heavy targets" ON)
+option(XV_CCACHE "Use sccache or ccache when available" ON)
+
+if(XV_CCACHE AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+  find_program(XV_COMPILER_LAUNCHER NAMES sccache ccache)
+  if(XV_COMPILER_LAUNCHER)
+    set(CMAKE_C_COMPILER_LAUNCHER "${XV_COMPILER_LAUNCHER}")
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${XV_COMPILER_LAUNCHER}")
+  endif()
+endif()
+
+if(WIN32)
+  set(xv_default_platform "windows")
+elseif(APPLE)
+  set(xv_default_platform "macos")
+elseif(UNIX)
+  set(xv_default_platform "linux")
+else()
+  string(TOLOWER "${CMAKE_SYSTEM_NAME}" xv_default_platform)
+endif()
+
+set(XV_OUTPUT_DIR "${PROJECT_SOURCE_DIR}/build/${xv_default_platform}"
+    CACHE PATH "Output directory for runnable XValkyrie binaries")
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${XV_OUTPUT_DIR}")
+foreach(cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${cfg} "${XV_OUTPUT_DIR}")
+endforeach()
+
 include(CTest)
 include(cmake/Dependencies.cmake)
 find_package(Threads REQUIRED)
-option(XV_VULKAN "Build the headless Vulkan backend and pixel check (requires Vulkan SDK/loader)" OFF)
-option(XV_DXVK "Build Direct3D 11 on Vulkan for the vulkan backend (requires meson and glslang)" OFF)
+
 add_library(xv_options INTERFACE)
-target_include_directories(xv_options INTERFACE src)
-target_compile_options(xv_options INTERFACE /W4 /permissive-)
+target_include_directories(xv_options INTERFACE "${PROJECT_SOURCE_DIR}/src")
+if(MSVC)
+  target_compile_options(xv_options INTERFACE /W4 /permissive- /utf-8)
+  target_compile_definitions(xv_options INTERFACE WIN32_LEAN_AND_MEAN NOMINMAX)
+else()
+  target_compile_options(xv_options INTERFACE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+  if(WIN32)
+    target_compile_definitions(xv_options INTERFACE WIN32_LEAN_AND_MEAN NOMINMAX)
+  endif()
+endif()
+
 set(xv_version_header "${PROJECT_BINARY_DIR}/generated/app/version.hpp")
 add_custom_target(xv_version_header
   COMMAND ${CMAKE_COMMAND} "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}" "-DOUTPUT=${xv_version_header}"
@@ -22,9 +63,11 @@ add_custom_target(xv_version_header
 add_library(xv_version INTERFACE)
 target_include_directories(xv_version INTERFACE "${PROJECT_BINARY_DIR}/generated")
 add_dependencies(xv_version xv_version_header)
-if(XV_DXVK)
+
+if(WIN32 AND XV_DXVK)
   include(cmake/Dxvk.cmake)
 endif()
+
 add_subdirectory(src)
 if(BUILD_TESTING)
   add_subdirectory(tests)

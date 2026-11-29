@@ -1,9 +1,14 @@
 #pragma once
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <string_view>
 
 namespace xv {
+// Exit codes produced by xvboot's runtime rather than by guest code.
+inline constexpr std::uint32_t exit_unimplemented_import = 0xE0585301;
+inline constexpr std::uint32_t exit_guest_fault = 0xE0585302;
+
 // Console generations by their Microsoft code names.
 enum class Target {
     durango, // Xbox One, One S, One X

@@ -142,7 +142,7 @@ otherwise, which takes minutes over the largest of them.
 build.cmd --test
 ```
 
-This leaves `xvalkyrie.exe` and `xvboot.exe` in `build\win\Release`.
+This leaves `xvalkyrie.exe` and `xvboot.exe` in `build\windows` (with intermediate CMake/object files under `tmp\windows`). On Linux, `./build.sh --test` builds the native `xvalkyrie` launcher and offline `xvboot` inspection/shader CLI into `build/linux` (intermediates under `tmp/linux`).
 
 | Argument        | Effect                                                                                  |
 | --------------- | --------------------------------------------------------------------------------------- |

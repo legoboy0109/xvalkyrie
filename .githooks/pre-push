@@ -30,10 +30,22 @@ if ! command -v clang-format >/dev/null 2>&1; then
 fi
 git ls-files -z 'src/*.c' 'src/*.cpp' 'src/*.hpp' 'tests/*.cpp' | xargs -0 clang-format --dry-run --Werror
 
-echo "[pre-push] Building Release and running tests on host GPU..."
-MSYS_NO_PATHCONV=1 cmd.exe /c "build.cmd Release --test"
-
-echo "[pre-push] Running D3D12/runtime tests on WARP (CI parity)..."
-XV_D3D_WARP=1 ctest --test-dir build/win -C Release --output-on-failure -R parsers
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        echo "[pre-push] Building Release and running tests on Windows..."
+        MSYS_NO_PATHCONV=1 cmd.exe /c "build.cmd Release --test"
+        if [ -d tmp/windows/release ]; then
+            TEST_DIR=tmp/windows/release
+        else
+            TEST_DIR=tmp/windows/msbuild
+        fi
+        echo "[pre-push] Running D3D12/runtime tests on WARP (CI parity)..."
+        XV_D3D_WARP=1 ctest --test-dir "$TEST_DIR" -C Release --output-on-failure -R parsers
+        ;;
+    *)
+        echo "[pre-push] Building Release and running tests..."
+        ./build.sh Release --test
+        ;;
+esac
 
 echo "[pre-push] All checks passed."

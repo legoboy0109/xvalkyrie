@@ -117,6 +117,8 @@ HeapLayout shader_heap_layout(std::span<const std::uint8_t> container);
 // Each console shader the running title has made for the host is noted in `folder`, one file
 // a shader, so that precompile_shaders makes the ones the shader cache lacks before a later
 // run of the title starts. Nothing is noted while it is empty.
+void set_shader_cache(std::filesystem::path folder);
+const std::filesystem::path &shader_cache();
 void set_shader_journal(std::filesystem::path folder);
 // How far precompile_shaders has got, read from any thread: how many of the journal's
 // entries it has looked at, then, once `scanned`, how many of those to make it has made

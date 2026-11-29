@@ -1,8 +1,8 @@
 #pragma once
 #include "app/gui/debug_options.hpp"
 #include "app/gui/theme.hpp"
-#include "runtime/modules/achievements.hpp"
-#include "runtime/modules/console_shader.hpp"
+#include "core/achievements.hpp"
+#include "shader/console_shader.hpp"
 #include <atomic>
 #include <filesystem>
 #include <future>
@@ -37,7 +37,7 @@ class Properties {
     void options(const Fonts &fonts, OptionGroups groups, const char *page);
     void achievements();
     void shaders();
-    void shader_details(const runtime::modules::JournalShader &shader);
+    void shader_details(const shader::JournalShader &shader);
     void save_title();
 
     bool open_ = false, raise_ = false;
@@ -49,12 +49,12 @@ class Properties {
     DebugFields fields_;
     std::string notice_;
     // its shaders, read when the tab is first shown
-    using Shader = runtime::modules::JournalShader;
+    using Shader = shader::JournalShader;
     std::future<std::vector<Shader>> reading_;
     std::filesystem::path reading_for_;
     std::vector<Shader> shaders_;
     bool shaders_read_ = false;
-    std::vector<runtime::modules::AchievementEntry> achievements_;
+    std::vector<achievements::AchievementEntry> achievements_;
     bool achievements_read_ = false;
     char shader_filter_[64] = "";
     int stage_shown_ = 0, state_shown_ = 0;

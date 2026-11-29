@@ -554,11 +554,9 @@ class Desktop {
             host::show_in_file_manager(title.path);
         // a shortcut that starts the title in xvboot, without this window
         if (ImGui::MenuItem("Create Desktop Shortcut")) {
-            const auto name =
-                std::filesystem::path(std::u8string(title.name.begin(), title.name.end()))
-                    .wstring();
-            const auto made = host::create_desktop_shortcut(
-                name, L"xvboot.exe", L"exec \"" + title.path.wstring() + L"\" --allow-missing");
+            const auto made =
+                host::create_desktop_shortcut(title.name, host::boot_executable_name(),
+                                              {"exec", utf8(title.path), "--allow-missing"});
             library_notice_ = made.empty() ? "The shortcut could not be made."
                                            : "Shortcut on the desktop: " + utf8(made.filename());
         }

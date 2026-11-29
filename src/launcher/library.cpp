@@ -1,10 +1,10 @@
 #include "launcher/library.hpp"
 #include "analysis/modules.hpp"
+#include "core/settings.hpp"
 #include "formats/pe/inspect.hpp"
 #include "formats/xvd/identify.hpp"
 #include "host/files.hpp"
 #include "launcher/launch.hpp"
-#include "runtime/common/runtime.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -17,30 +17,21 @@
 
 namespace xv {
 namespace {
-std::string utf8(const std::filesystem::path &path) {
-    const auto bytes = path.u8string();
-    return {bytes.begin(), bytes.end()};
-}
-std::filesystem::path asset(const std::filesystem::path &directory, std::string name) {
-    std::replace(name.begin(), name.end(), '\\', '/');
-    const auto path = std::filesystem::path(std::u8string(name.begin(), name.end()));
-    if (path.is_absolute() || name.find(':') != std::string::npos)
-        return {};
-    for (const auto &part : path)
-        if (part == "..")
-            return {};
-    const auto full = directory / path;
-    return std::filesystem::is_regular_file(full) && !std::filesystem::is_symlink(full)
+std::filesystem::path asset(const std::filesystem::path &directory, const std::string &name) {
+    const auto full = host::resolve_subpath(directory, name);
+    std::error_code error;
+    return !full.empty() && std::filesystem::is_regular_file(full, error) &&
+                   !std::filesystem::is_symlink(full, error)
                ? full
                : std::filesystem::path{};
 }
+
 std::filesystem::path logo_asset(const std::filesystem::path &directory, const std::string &name) {
     if (const auto path = asset(directory, name); !path.empty())
         return path;
     const auto dot = name.find_last_of('.');
     if (dot == std::string::npos)
         return {};
-    // the largest of the sizes it comes in
     for (const auto *scale :
          {".scale-400", ".scale-200", ".scale-150", ".scale-125", ".scale-100"}) {
         if (const auto path = asset(directory, name.substr(0, dot) + scale + name.substr(dot));
@@ -49,7 +40,7 @@ std::filesystem::path logo_asset(const std::filesystem::path &directory, const s
     }
     return {};
 }
-// width and height of a PNG, from its header; 0 for anything else
+
 std::pair<std::uint32_t, std::uint32_t> picture_size(const std::filesystem::path &path) {
     unsigned char header[24] = {};
     std::ifstream file(path, std::ios::binary);
@@ -63,19 +54,14 @@ std::pair<std::uint32_t, std::uint32_t> picture_size(const std::filesystem::path
     };
     return {number(16), number(20)};
 }
-// The pictures of a title, out of the ones its manifest names (`info` is what
-// title_manifest gives; they are files under `directory`). A manifest says what each is
-// for, not what it looks like, and packagers put anything anywhere, so the files decide:
-// the cover is the largest picture that is about square, the icon the smallest one of at
-// least 32 pixels. A picture whose size cannot be told counts as a small square. The
-// store's logo is neither, unless the title has nothing else.
+
 struct Pictures {
     std::filesystem::path cover, icon;
 };
 Pictures pictures(const std::filesystem::path &directory, const nlohmann::json &info) {
     struct Candidate {
         std::filesystem::path path;
-        std::uint32_t side; // the shorter one
+        std::uint32_t side;
         bool square;
     };
     std::vector<Candidate> found;
@@ -111,21 +97,27 @@ Pictures pictures(const std::filesystem::path &directory, const nlohmann::json &
     result.icon = icon ? icon->path : result.cover;
     return result;
 }
-// the file that describes the title in `directory`, empty if it has none
+
 std::filesystem::path manifest_file(const std::filesystem::path &directory) {
     std::error_code error;
-    for (const auto &folder : {directory, directory / "Mount"})
-        for (const auto *name : {"MicrosoftGame.config", "AppxManifest.xml"})
-            if (std::filesystem::is_regular_file(folder / name, error))
-                return folder / name;
+    for (const auto *sub : {"", "Mount"}) {
+        const auto folder = *sub ? host::resolve_subpath(directory, sub) : directory;
+        if (folder.empty())
+            continue;
+        for (const auto *name : {"MicrosoftGame.config", "AppxManifest.xml"}) {
+            const auto candidate = host::resolve_subpath(folder, name);
+            if (!candidate.empty() && std::filesystem::is_regular_file(candidate, error))
+                return candidate;
+        }
+    }
     return {};
 }
+
 bool manifest_name(const std::filesystem::path &path) {
-    auto name = path.filename().string();
-    std::transform(name.begin(), name.end(), name.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const auto name = lower_ascii(path_utf8(path.filename()));
     return name == "appxmanifest.xml" || name == "microsoftgame.config";
 }
+
 std::optional<LibraryTitle> inspect(const std::filesystem::path &path) {
     try {
         if (std::filesystem::is_directory(path)) {
@@ -144,11 +136,9 @@ std::optional<LibraryTitle> inspect(const std::filesystem::path &path) {
             title.name = info.at("display_name").is_string()
                              ? info.at("display_name").get<std::string>()
                              : title.identity;
-            // A name that is a reference into the package's resources cannot be read here:
-            // the name of the package, without its publisher, says more than the folder.
             if (title.name.empty() || title.name.starts_with("ms-resource:")) {
                 const auto dot = title.identity.find('.');
-                title.name = title.identity.empty()            ? utf8(path.filename())
+                title.name = title.identity.empty()            ? path_utf8(path.filename())
                              : dot + 1 < title.identity.size() ? title.identity.substr(dot + 1)
                                                                : title.identity;
             }
@@ -169,9 +159,7 @@ std::optional<LibraryTitle> inspect(const std::filesystem::path &path) {
         }
         if (!std::filesystem::is_regular_file(path))
             return {};
-        auto ext = utf8(path.extension());
-        std::transform(ext.begin(), ext.end(), ext.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const auto ext = lower_ascii(path_utf8(path.extension()));
         if (ext != ".xvd" && ext != ".xvc")
             return {};
         const auto prefix = host::read_prefix(path, xvd::header_size);
@@ -179,7 +167,7 @@ std::optional<LibraryTitle> inspect(const std::filesystem::path &path) {
         LibraryTitle title;
         title.path = path;
         title.package = true;
-        title.name = utf8(path.stem());
+        title.name = path_utf8(path.stem());
         title.identity = info.at("product_id_bytes").get<std::string>();
         const auto &platform = info.at("platform_mask");
         if (platform.at("gen9") == true && platform.at("gen8") == false)
@@ -188,13 +176,12 @@ std::optional<LibraryTitle> inspect(const std::filesystem::path &path) {
             title.target = Target::durango;
         return title;
     } catch (const std::exception &) {
-        return {}; // malformed titles must not hide the rest of the library
+        return {};
     }
 }
 
-// the cache: what a scan found, and the size and time of the files it was read from
 constexpr int cache_format = 4;
-using Stamp = std::array<std::int64_t, 4>; // manifest or package size and time, executable's
+using Stamp = std::array<std::int64_t, 4>;
 void stamp_file(const std::filesystem::path &path, std::int64_t *into) {
     std::error_code error;
     const auto size = std::filesystem::file_size(path, error);
@@ -202,21 +189,18 @@ void stamp_file(const std::filesystem::path &path, std::int64_t *into) {
     const auto time = std::filesystem::last_write_time(path, error);
     into[1] = error ? -1 : static_cast<std::int64_t>(time.time_since_epoch().count());
 }
-// What the title read from these files depends on, without reading them.
 Stamp stamp(const LibraryTitle &title) {
     Stamp result{-1, -1, -1, -1};
     if (title.package) {
         stamp_file(title.path, result.data());
         return result;
     }
-    std::error_code error;
     stamp_file(manifest_file(title.path), result.data());
     stamp_file(title.executable, result.data() + 2);
     return result;
 }
 std::filesystem::path path_of(const nlohmann::json &value) {
-    const auto &text = value.get_ref<const std::string &>();
-    return std::u8string(text.begin(), text.end());
+    return utf8_path(value.get_ref<const std::string &>());
 }
 struct Cached {
     LibraryTitle title;
@@ -250,12 +234,12 @@ Cache read_cache(const std::filesystem::path &file) {
                 title.target = Target::durango;
             else if (entry.at("target") == "scarlett")
                 title.target = Target::scarlett;
-            const auto stamp = entry.at("stamp").get<Stamp>();
+            const auto s = entry.at("stamp").get<Stamp>();
             auto key = title.path;
-            cache.insert_or_assign(std::move(key), Cached{std::move(title), stamp});
+            cache.insert_or_assign(std::move(key), Cached{std::move(title), s});
         }
     } catch (const std::exception &) {
-        cache.clear(); // a damaged cache is a cold one
+        cache.clear();
     }
     return cache;
 }
@@ -264,12 +248,12 @@ void write_cache(const std::filesystem::path &file, const std::vector<Cached> &t
         return;
     try {
         auto list = nlohmann::json::array();
-        for (const auto &[title, stamp] : titles)
-            list.push_back({{"path", utf8(title.path)},
-                            {"executable", utf8(title.executable)},
-                            {"logo", utf8(title.logo)},
-                            {"icon", utf8(title.icon)},
-                            {"splash", utf8(title.splash)},
+        for (const auto &[title, s] : titles)
+            list.push_back({{"path", path_utf8(title.path)},
+                            {"executable", path_utf8(title.executable)},
+                            {"logo", path_utf8(title.logo)},
+                            {"icon", path_utf8(title.icon)},
+                            {"splash", path_utf8(title.splash)},
                             {"name", title.name},
                             {"identity", title.identity},
                             {"title_id", title.title_id},
@@ -277,19 +261,9 @@ void write_cache(const std::filesystem::path &file, const std::vector<Cached> &t
                             {"package", title.package},
                             {"target", title.target ? nlohmann::json(target_id(*title.target))
                                                     : nlohmann::json(nullptr)},
-                            {"stamp", stamp}});
-        std::filesystem::create_directories(file.parent_path());
-        auto temporary = file;
-        temporary += ".tmp";
-        {
-            std::ofstream output(temporary, std::ios::trunc);
-            output << nlohmann::json{{"format", cache_format}, {"titles", list}}.dump();
-            if (!output)
-                return;
-        }
-        std::filesystem::rename(temporary, file);
+                            {"stamp", s}});
+        atomic_write_file(file, nlohmann::json{{"format", cache_format}, {"titles", list}}.dump());
     } catch (const std::exception &) {
-        // without a cache the next scan is only slower
     }
 }
 bool under(const std::filesystem::path &path, const std::filesystem::path &root) {
@@ -297,7 +271,7 @@ bool under(const std::filesystem::path &path, const std::filesystem::path &root)
     auto it = a.begin();
     for (const auto &part : b) {
         if (part.empty())
-            continue; // the trailing separator of "C:/games/"
+            continue;
         if (it == a.end() || *it != part)
             return false;
         ++it;
@@ -328,9 +302,8 @@ std::filesystem::path title_icon(const std::filesystem::path &path) {
     try {
         std::error_code error;
         auto directory = std::filesystem::is_directory(path, error) ? path : path.parent_path();
-        // an executable deep inside its package
         if (manifest_file(directory).empty())
-            directory = runtime::package_directory(directory);
+            directory = analysis::package_directory(directory);
         const auto manifest = manifest_file(directory);
         if (manifest.empty())
             return {};
@@ -354,8 +327,7 @@ std::vector<LibraryTitle> discover_library(const std::vector<std::filesystem::pa
                                            const std::filesystem::path &cache_file) {
     const auto cache = read_cache(cache_file);
     std::vector<Cached> found;
-    // a title is read again only if its files changed since it went into the cache
-    const auto inspect = [&](const std::filesystem::path &path) -> std::optional<Cached> {
+    const auto check_title = [&](const std::filesystem::path &path) -> std::optional<Cached> {
         if (const auto it = cache.find(path); it != cache.end()) {
             if (const auto now = stamp(it->second.title); now == it->second.stamp)
                 return it->second;
@@ -369,7 +341,7 @@ std::vector<LibraryTitle> discover_library(const std::vector<std::filesystem::pa
     std::set<std::filesystem::path> seen;
     for (const auto &root : roots) {
         std::error_code error;
-        if (const auto title = inspect(root)) {
+        if (const auto title = check_title(root)) {
             const auto canonical = std::filesystem::weakly_canonical(root, error);
             if (!error && seen.insert(canonical).second)
                 found.push_back(*title);
@@ -395,16 +367,14 @@ std::vector<LibraryTitle> discover_library(const std::vector<std::filesystem::pa
                 continue;
             }
             const auto path = it->path();
-            const auto candidate =
-                it->is_directory(error) || manifest_name(path) || path.filename() == "Mount";
+            const bool is_mount = iequals(path_utf8(path.filename()), "mount");
+            const auto candidate = it->is_directory(error) || manifest_name(path) || is_mount;
             if (error) {
                 error.clear();
                 continue;
             }
-            // A title directory is a unit; do not index its Mount tree a second time.
-            const auto title_path =
-                manifest_name(path) || path.filename() == "Mount" ? path.parent_path() : path;
-            if (const auto title = inspect(title_path)) {
+            const auto title_path = manifest_name(path) || is_mount ? path.parent_path() : path;
+            if (const auto title = check_title(title_path)) {
                 const auto canonical = std::filesystem::weakly_canonical(title_path, error);
                 if (!error && seen.insert(canonical).second)
                     found.push_back(*title);
@@ -412,7 +382,7 @@ std::vector<LibraryTitle> discover_library(const std::vector<std::filesystem::pa
                     it.disable_recursion_pending();
                 error.clear();
             } else if (!candidate) {
-                if (const auto package = inspect(path)) {
+                if (const auto package = check_title(path)) {
                     const auto canonical = std::filesystem::weakly_canonical(path, error);
                     if (!error && seen.insert(canonical).second)
                         found.push_back(*package);

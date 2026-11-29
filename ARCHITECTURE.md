@@ -17,6 +17,7 @@ src/
   formats/         pe, gdk (MicrosoftGame.config), appx (AppxManifest.xml), xvd
   analysis/        import classification, console target detection
   loader/          image mapping
+  shader/          standalone GCN/RDNA -> HLSL console shader translator & journal inspector
   backends/        what a title's output and input end up on, per host technology
     graphics/      backend selection; d3d11/, dxvk/ (Direct3D 11 on Vulkan), vulkan/
     audio/         wasapi/

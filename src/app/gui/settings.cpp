@@ -3,7 +3,8 @@
 #include "app/version.hpp"
 #include "backends/graphics/backend.hpp"
 #include "backends/input/input.hpp"
-#include "runtime/modules/achievements.hpp"
+#include "core/achievements.hpp"
+#include "host/files.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -116,8 +117,8 @@ void profile_card(const Fonts &fonts, const ConsoleSettings &profile) {
     list->AddRectFilled(min, {min.x + width, min.y + height}, IM_COL32(255, 255, 255, 14), 8);
     list->AddRect(min, {min.x + width, min.y + height}, IM_COL32(255, 255, 255, 26), 8);
     const ImVec2 center{min.x + 18 + radius, min.y + height / 2};
-    const auto pal = runtime::modules::avatar_palette[std::min<std::size_t>(
-        profile.avatar_color, runtime::modules::avatar_palette.size() - 1)];
+    const auto pal = achievements::avatar_palette[std::min<std::size_t>(
+        profile.avatar_color, achievements::avatar_palette.size() - 1)];
     list->AddCircleFilled(center, radius, IM_COL32(pal.r, pal.g, pal.b, 230), 48);
     // the first character of the gamertag, all the bytes of it
     std::size_t bytes = profile.gamertag.empty() ? 0 : 1;
@@ -132,7 +133,7 @@ void profile_card(const Fonts &fonts, const ConsoleSettings &profile) {
     list->AddText(heading, heading->FontSize, {center.x - letter.x / 2, center.y - letter.y / 2},
                   IM_COL32_WHITE, initial.c_str());
     const auto unlocked =
-        runtime::modules::total_unlocked_achievements(profile_directory(profile.profile));
+        achievements::total_unlocked_achievements(profile_directory(profile.profile));
     const auto score =
         "G  " + std::to_string(profile.gamerscore) +
         (unlocked ? "  \xc2\xb7  " + std::to_string(unlocked) + " unlocked" : std::string());
@@ -338,10 +339,14 @@ void Settings::graphics(const Fonts &fonts, const Host &host) {
             const auto picked = chosen ? graphics::Backend::vulkan : graphics::Backend::d3d11;
             graphics_notice_.clear();
             if (!graphics::backend_renders_titles(picked))
-                graphics_notice_ = std::string("Vulkan needs ") +
-                                   std::string(graphics::vulkan_d3d11_module) + " and " +
-                                   std::string(graphics::vulkan_dxgi_module) +
-                                   " next to xvalkyrie.exe. Build with -DXV_DXVK=ON.";
+                graphics_notice_ = picked == graphics::Backend::d3d11
+                                       ? "Direct3D 11 is only available on Windows hosts."
+                                       : std::string("Vulkan needs ") +
+                                             std::string(graphics::vulkan_d3d11_module) + " and " +
+                                             std::string(graphics::vulkan_dxgi_module) +
+                                             " next to " +
+                                             std::string(host::launcher_executable_name()) +
+                                             ". Build with -DXV_DXVK=ON.";
             else {
                 graphics::select_backend(picked);
                 try {
@@ -501,11 +506,11 @@ void Settings::profiles(const Fonts &fonts, const Host &host, ConsoleSettings &s
                 "Used for the profile badge and generated gamerpic PNG (or put avatar.png in the "
                 "profile folder).");
         ImGui::SetNextItemWidth(profile_field);
-        const auto cur_color = runtime::modules::avatar_palette[std::min<std::size_t>(
-            settings.avatar_color, runtime::modules::avatar_palette.size() - 1)];
+        const auto cur_color = achievements::avatar_palette[std::min<std::size_t>(
+            settings.avatar_color, achievements::avatar_palette.size() - 1)];
         if (ImGui::BeginCombo("##avatar_color", cur_color.name)) {
-            for (std::size_t i = 0; i < runtime::modules::avatar_palette.size(); ++i) {
-                const auto &entry = runtime::modules::avatar_palette[i];
+            for (std::size_t i = 0; i < achievements::avatar_palette.size(); ++i) {
+                const auto &entry = achievements::avatar_palette[i];
                 if (ImGui::Selectable(entry.name, settings.avatar_color == i) &&
                     settings.avatar_color != i) {
                     settings.avatar_color = static_cast<std::uint32_t>(i);
@@ -718,7 +723,7 @@ void Settings::console(const Fonts &fonts, const Host &host, ConsoleSettings &se
     if (begin_settings("language")) {
         setting(fonts, "Language and region",
                 "What titles are told the console's are, whatever this PC's are.");
-        const auto host_choice = "Windows (" + host_language() + ")";
+        const auto host_choice = std::string(host::os_name()) + " (" + host_language() + ")";
         const auto shown = [&](const std::string &tag) {
             for (const auto &entry : languages)
                 if (tag == entry.tag)

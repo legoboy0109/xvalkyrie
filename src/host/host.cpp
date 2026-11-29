@@ -1,3 +1,4 @@
+#include "core/settings.hpp"
 #include "host/files.hpp"
 #include "host/memory.hpp"
 #include "host/module.hpp"
@@ -5,6 +6,7 @@
 #include "host/usage.hpp"
 #include <algorithm>
 #include <bit>
+#include <cctype>
 #include <cstdlib>
 #include <limits>
 #include <mutex>
@@ -24,11 +26,28 @@
 
 namespace xv::host {
 namespace {
-[[noreturn]] void fail(const char *operation, DWORD error = GetLastError());
-// The busiest kind of the GPU's engines this process used since the last reading, as the
-// host's task manager tells it: the counters of each engine are summed by their kind
-// ("..._engtype_3D", "..._engtype_Copy"...). Counters with English names, whatever the
-// host's language.
+[[noreturn]] void fail(const char *operation, DWORD error = GetLastError()) {
+    throw std::system_error(static_cast<int>(error), std::system_category(), operation);
+}
+
+std::wstring wide_utf8(std::string_view text) {
+    if (text.empty())
+        return {};
+    const int count =
+        MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    if (count <= 0)
+        return {};
+    std::wstring out(static_cast<std::size_t>(count), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), count);
+    return out;
+}
+
+std::wstring quote_arg(const std::wstring &argument) {
+    const auto last = argument.find_last_not_of(L'\\');
+    const auto trailing = argument.size() - (last == std::wstring::npos ? 0 : last + 1);
+    return L"\"" + argument + std::wstring(trailing, L'\\') + L"\"";
+}
+
 double gpu_share() {
     static PDH_HQUERY query = nullptr;
     static PDH_HCOUNTER counter = nullptr;
@@ -70,7 +89,7 @@ double gpu_share() {
         busiest = std::max(busiest, percent);
     return std::min(busiest, 100.0) / 100;
 }
-// the video memory this process holds on the first adapter, and the adapter's own
+
 void video_memory(std::uint64_t &used, std::uint64_t &installed) {
     static IDXGIAdapter3 *adapter = nullptr;
     static bool tried = false;
@@ -95,6 +114,11 @@ void video_memory(std::uint64_t &used, std::uint64_t &installed) {
     installed = desc.DedicatedVideoMemory;
 }
 } // namespace
+
+std::string_view os_name() { return "Windows"; }
+std::string_view boot_executable_name() { return "xvboot.exe"; }
+std::string_view launcher_executable_name() { return "xvalkyrie.exe"; }
+
 ProcessUsage process_usage() {
     static std::mutex mutex;
     static std::uint64_t busy_before = 0, wall_before = 0;
@@ -127,24 +151,56 @@ ProcessUsage process_usage() {
     video_memory(usage.video_memory, usage.video_installed);
     return usage;
 }
+
 std::filesystem::path executable_directory() {
     std::wstring path(32768, L'\0');
     path.resize(GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size())));
     return std::filesystem::path(path).parent_path();
 }
-std::uint32_t run_beside(const std::wstring &name, const std::vector<std::wstring> &arguments,
+
+std::filesystem::path user_config_directory() {
+    const auto *const base = _wgetenv(L"APPDATA");
+    const auto *const home = _wgetenv(L"USERPROFILE");
+    const auto folder = base && *base   ? std::filesystem::path(base)
+                        : home && *home ? std::filesystem::path(home)
+                                        : std::filesystem::current_path();
+    return folder / "xvalkyrie";
+}
+
+std::filesystem::path user_cache_directory() { return user_config_directory() / "cache"; }
+
+std::string current_user_name() {
+    wchar_t user[257] = L"";
+    DWORD size = 257;
+    GetUserNameW(user, &size);
+    std::string name;
+    for (const wchar_t *c = user; *c && name.size() < 32; ++c)
+        if (*c < 0x80 && (std::isalnum(*c) || *c == ' ' || *c == '-' || *c == '_'))
+            name += static_cast<char>(*c);
+    return trim(name);
+}
+
+std::string system_locale_name() {
+    wchar_t wide[LOCALE_NAME_MAX_LENGTH] = L"";
+    GetUserDefaultLocaleName(wide, LOCALE_NAME_MAX_LENGTH);
+    std::string name;
+    for (const wchar_t *c = wide; *c; ++c)
+        name += static_cast<char>(*c);
+    return name;
+}
+
+bool set_environment_variable(const std::string &name, const std::string &value) {
+    return _putenv_s(name.c_str(), value.c_str()) == 0;
+}
+
+std::uint32_t run_beside(std::string_view name, const std::vector<std::string> &arguments,
                          std::atomic<void *> &process,
                          const std::function<void(std::string_view)> &output) {
-    const auto path = (executable_directory() / name).wstring();
+    const auto path = (executable_directory() / utf8_path(name)).wstring();
     auto command = L"\"" + path + L"\"";
-    for (const auto &argument : arguments) {
-        // backslashes right before the closing quote would escape it: doubled, they are
-        // backslashes again
-        const auto last = argument.find_last_not_of(L'\\');
-        const auto trailing = argument.size() - (last == std::wstring::npos ? 0 : last + 1);
-        command += L" \"" + argument + std::wstring(trailing, L'\\') + L"\"";
-    }
-    // a job that ends its processes when this one goes, however it goes
+    for (const auto &argument : arguments)
+        command += L" " + quote_arg(wide_utf8(argument));
+
     static const HANDLE job = [] {
         const auto handle = CreateJobObjectW(nullptr, nullptr);
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
@@ -157,10 +213,7 @@ std::uint32_t run_beside(const std::wstring &name, const std::vector<std::wstrin
     STARTUPINFOEXW startup{};
     startup.StartupInfo.cb = sizeof startup;
     PROCESS_INFORMATION child{};
-    // without a console here, a console program would open one of its own
     DWORD flags = CREATE_SUSPENDED | (GetConsoleWindow() ? 0 : CREATE_NO_WINDOW);
-    // The child's stdout and stderr are a pipe read here. It inherits the pipe and no other
-    // handle of this process.
     HANDLE read = nullptr, write = nullptr;
     std::vector<std::byte> attributes;
     if (output) {
@@ -192,7 +245,7 @@ std::uint32_t run_beside(const std::wstring &name, const std::vector<std::wstrin
         if (read)
             CloseHandle(read);
         throw std::system_error(static_cast<int>(error), std::system_category(),
-                                "Cannot start " + std::filesystem::path(name).string());
+                                "Cannot start " + std::string(name));
     }
     if (job)
         AssignProcessToJobObject(job, child.hProcess);
@@ -200,7 +253,6 @@ std::uint32_t run_beside(const std::wstring &name, const std::vector<std::wstrin
     CloseHandle(child.hThread);
     process = child.hProcess;
     if (output) {
-        // until the child and whatever it gave the pipe to are gone
         char buffer[8192];
         DWORD count = 0;
         while (ReadFile(read, buffer, sizeof buffer, &count, nullptr) && count)
@@ -214,16 +266,18 @@ std::uint32_t run_beside(const std::wstring &name, const std::vector<std::wstrin
     CloseHandle(child.hProcess);
     return code;
 }
+
 void end_process(void *process) {
     if (process)
         TerminateProcess(process, 0);
 }
+
 void end_now(std::uint32_t code) {
     TerminateProcess(GetCurrentProcess(), code);
-    std::abort(); // not reached
+    std::abort();
 }
+
 std::string status_text(std::uint32_t code) {
-    // the exceptions a title's code ends with, by the names the host's headers give them
     static constexpr std::pair<std::uint32_t, const char *> exceptions[] = {
         {EXCEPTION_ACCESS_VIOLATION, "Access violation"},
         {EXCEPTION_STACK_OVERFLOW, "Stack overflow"},
@@ -243,7 +297,6 @@ std::string status_text(std::uint32_t code) {
     for (const auto &[value, name] : exceptions)
         if (value == code)
             return name;
-    // any other status: the host's own message for it, if it has no blanks to fill in
     wchar_t message[512];
     const auto length = FormatMessageW(
         FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
@@ -251,7 +304,6 @@ std::string status_text(std::uint32_t code) {
     std::wstring text(message, length);
     if (code < 0x80000000u || text.empty() || text.find(L'%') != std::wstring::npos)
         return {};
-    // "{Title}" and line breaks
     if (text.front() == L'{')
         if (const auto end = text.find(L'}'); end != std::wstring::npos)
             text = text.substr(1, end - 1) + L". " + text.substr(end + 1);
@@ -263,9 +315,9 @@ std::string status_text(std::uint32_t code) {
             line += L' ';
     while (!line.empty() && line.back() == L' ')
         line.pop_back();
-    const auto utf8 = std::filesystem::path(line).u8string();
-    return {utf8.begin(), utf8.end()};
+    return path_utf8(std::filesystem::path(line));
 }
+
 bool show_in_file_manager(const std::filesystem::path &path) {
     std::error_code error;
     if (std::filesystem::is_directory(path, error))
@@ -275,12 +327,12 @@ bool show_in_file_manager(const std::filesystem::path &path) {
     return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", L"explorer.exe",
                                                    select.c_str(), nullptr, SW_SHOWNORMAL)) > 32;
 }
-std::filesystem::path create_desktop_shortcut(const std::wstring &name, const std::wstring &program,
-                                              const std::wstring &arguments) {
-    // what a file name may not have
-    auto file = name;
+
+std::filesystem::path create_desktop_shortcut(std::string_view name, std::string_view program,
+                                              const std::vector<std::string> &arguments) {
+    auto file = wide_utf8(name);
     for (auto &c : file)
-        if (c < 32 || std::wstring_view(L"<>:\"/\|?*").find(c) != std::wstring_view::npos)
+        if (c < 32 || std::wstring_view(L"<>:\"/\\|?*").find(c) != std::wstring_view::npos)
             c = L'_';
     if (file.empty())
         return {};
@@ -289,16 +341,24 @@ std::filesystem::path create_desktop_shortcut(const std::wstring &name, const st
         return {};
     const auto shortcut = std::filesystem::path(desktop) / (file + L".lnk");
     CoTaskMemFree(desktop);
-    const auto target = executable_directory() / program;
+
+    std::wstring args_line;
+    for (const auto &arg : arguments) {
+        if (!args_line.empty())
+            args_line += L' ';
+        args_line += quote_arg(wide_utf8(arg));
+    }
+    const auto wide_name = wide_utf8(name);
+    const auto target = executable_directory() / utf8_path(program);
     const bool initialized = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
     IShellLinkW *link = nullptr;
     IPersistFile *saved = nullptr;
     const bool made = SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
                                                  IID_PPV_ARGS(&link))) &&
                       SUCCEEDED(link->SetPath(target.c_str())) &&
-                      SUCCEEDED(link->SetArguments(arguments.c_str())) &&
+                      SUCCEEDED(link->SetArguments(args_line.c_str())) &&
                       SUCCEEDED(link->SetWorkingDirectory(target.parent_path().c_str())) &&
-                      SUCCEEDED(link->SetDescription(name.c_str())) &&
+                      SUCCEEDED(link->SetDescription(wide_name.c_str())) &&
                       SUCCEEDED(link->SetShowCmd(SW_SHOWMINNOACTIVE)) &&
                       SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&saved))) &&
                       SUCCEEDED(saved->Save(shortcut.c_str(), TRUE));
@@ -310,23 +370,24 @@ std::filesystem::path create_desktop_shortcut(const std::wstring &name, const st
         CoUninitialize();
     return made ? shortcut : std::filesystem::path{};
 }
+
 bool open_with_host(const std::filesystem::path &path) {
     return reinterpret_cast<INT_PTR>(
                ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
 }
+
 namespace {
 void check_path(const std::filesystem::path &path) {
     if (path.empty() || path.native().find('\0') != std::filesystem::path::string_type::npos)
         throw std::invalid_argument("Expected nonempty path without embedded NUL");
 }
+
 std::size_t checked_size(std::uintmax_t bytes, std::size_t limit) {
     if (bytes > limit)
         throw std::length_error("File exceeds configured byte limit");
     return static_cast<std::size_t>(bytes);
 }
-[[noreturn]] void fail(const char *operation, DWORD error) {
-    throw std::system_error(static_cast<int>(error), std::system_category(), operation);
-}
+
 class Handle {
   public:
     explicit Handle(HANDLE h, const char *operation) : value(h) {
@@ -338,12 +399,14 @@ class Handle {
     Handle &operator=(const Handle &) = delete;
     HANDLE value;
 };
+
 Handle open_input(const std::filesystem::path &path) {
     check_path(path);
     return Handle(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                               FILE_ATTRIBUTE_NORMAL, nullptr),
                   "CreateFileW");
 }
+
 std::size_t input_size(const Handle &file, std::size_t limit) {
     if (GetFileType(file.value) != FILE_TYPE_DISK)
         throw std::invalid_argument("Expected a regular host file");
@@ -354,6 +417,21 @@ std::size_t input_size(const Handle &file, std::size_t limit) {
         throw std::runtime_error("Invalid host file size");
     return checked_size(static_cast<std::uintmax_t>(size.QuadPart), limit);
 }
+
+std::vector<std::uint8_t> read_leading(const Handle &file, std::size_t count) {
+    std::vector<std::uint8_t> bytes(count);
+    std::size_t pos = 0;
+    while (pos < bytes.size()) {
+        DWORD got;
+        const auto chunk = static_cast<DWORD>(std::min<std::size_t>(bytes.size() - pos, 1 << 20));
+        if (!ReadFile(file.value, bytes.data() + pos, chunk, &got, nullptr))
+            fail("ReadFile");
+        if (!got)
+            throw std::runtime_error("Host file truncated during read");
+        pos += got;
+    }
+    return bytes;
+}
 } // namespace
 
 std::size_t page_size() {
@@ -361,6 +439,7 @@ std::size_t page_size() {
     GetSystemInfo(&info);
     return info.dwPageSize;
 }
+
 Reservation::Reservation(std::size_t bytes) : page_(page_size()) {
     if (!bytes || bytes > std::numeric_limits<std::size_t>::max() - (page_ - 1))
         throw std::invalid_argument("Invalid host reservation size");
@@ -369,7 +448,9 @@ Reservation::Reservation(std::size_t bytes) : page_(page_size()) {
     if (!address_)
         fail("VirtualAlloc reserve");
 }
+
 Reservation::~Reservation() { VirtualFree(address_, 0, MEM_RELEASE); }
+
 void Reservation::commit() {
     if (committed_)
         throw std::logic_error("Reservation is already committed");
@@ -377,6 +458,7 @@ void Reservation::commit() {
         fail("VirtualAlloc commit");
     committed_ = true;
 }
+
 void Reservation::protect(std::size_t offset, std::size_t length, Access access) {
     if (!committed_)
         throw std::logic_error("Reservation is not committed");
@@ -403,31 +485,17 @@ void Reservation::protect(std::size_t offset, std::size_t length, Access access)
         fail("VirtualProtect");
 }
 
-namespace {
-std::vector<std::uint8_t> read_leading(const Handle &file, std::size_t count) {
-    std::vector<std::uint8_t> bytes(count);
-    std::size_t pos = 0;
-    while (pos < bytes.size()) {
-        DWORD got;
-        const auto chunk = static_cast<DWORD>(std::min<std::size_t>(bytes.size() - pos, 1 << 20));
-        if (!ReadFile(file.value, bytes.data() + pos, chunk, &got, nullptr))
-            fail("ReadFile");
-        if (!got)
-            throw std::runtime_error("Host file truncated during read");
-        pos += got;
-    }
-    return bytes;
-}
-} // namespace
 std::vector<std::uint8_t> read_snapshot(const std::filesystem::path &path, std::size_t limit) {
     const auto file = open_input(path);
     return read_leading(file, input_size(file, limit));
 }
+
 Prefix read_prefix(const std::filesystem::path &path, std::size_t count) {
     const auto file = open_input(path);
     const auto size = input_size(file, std::numeric_limits<std::size_t>::max());
     return {read_leading(file, std::min(size, count)), size};
 }
+
 FileMapping::FileMapping(const std::filesystem::path &path, std::size_t limit) {
     const auto file = open_input(path);
     const auto size = input_size(file, limit);
@@ -440,6 +508,7 @@ FileMapping::FileMapping(const std::filesystem::path &path, std::size_t limit) {
         bytes_ = {static_cast<const std::uint8_t *>(address), size};
     }
 }
+
 FileMapping::~FileMapping() {
     if (!bytes_.empty())
         UnmapViewOfFile(bytes_.data());
@@ -449,49 +518,34 @@ ThreadSlot::ThreadSlot() : key_(TlsAlloc()) {
     if (key_ == TLS_OUT_OF_INDEXES)
         fail("TlsAlloc");
 }
-ThreadSlot::~ThreadSlot() { TlsFree(key_); }
+
+ThreadSlot::~ThreadSlot() { TlsFree(static_cast<DWORD>(key_)); }
+
 void ThreadSlot::set(void *value) {
-    if (!TlsSetValue(key_, value))
+    if (!TlsSetValue(static_cast<DWORD>(key_), value))
         fail("TlsSetValue");
 }
+
 void *ThreadSlot::get() const {
-    auto value = TlsGetValue(key_);
+    auto value = TlsGetValue(static_cast<DWORD>(key_));
     if (!value) {
         if (DWORD error = GetLastError())
             fail("TlsGetValue", error);
     }
     return value;
 }
-void ManualEvent::signal() {
-    {
-        std::lock_guard lock(mutex_);
-        signaled_ = true;
-    }
-    changed_.notify_all();
-}
-void ManualEvent::reset() {
-    std::lock_guard lock(mutex_);
-    signaled_ = false;
-}
-bool ManualEvent::wait(std::stop_token stop) {
-    std::unique_lock lock(mutex_);
-    return changed_.wait(lock, stop, [this] { return signaled_; });
-}
 
-// timeBeginPeriod and timeEndPeriod, and the process power throttling that would ignore the
-// request (SetProcessInformation, ProcessPowerThrottling), in Microsoft's Windows reference
 TimerResolution::TimerResolution(std::uint32_t milliseconds) {
     PROCESS_POWER_THROTTLING_STATE throttling{};
     throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
     throttling.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
-    throttling.StateMask = 0; // the request is always honoured
-    // fails on hosts before Windows 11, which do not ignore it
+    throttling.StateMask = 0;
     SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling,
                           sizeof throttling);
     if (timeBeginPeriod(milliseconds) == TIMERR_NOERROR)
         milliseconds_ = milliseconds;
 }
-// The throttling setting stays: it only concerns requests, and this one ends here.
+
 TimerResolution::~TimerResolution() {
     if (milliseconds_)
         timeEndPeriod(milliseconds_);
@@ -506,7 +560,9 @@ NativeModule::NativeModule(const std::filesystem::path &path) {
     if (!handle_)
         fail("LoadLibraryExW");
 }
+
 NativeModule::~NativeModule() { FreeLibrary(static_cast<HMODULE>(handle_)); }
+
 NativeModule::Function NativeModule::function(const char *name) const {
     if (!name || !*name)
         throw std::invalid_argument("Expected a host function name");

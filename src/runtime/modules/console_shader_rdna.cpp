@@ -1,4 +1,5 @@
 #include "runtime/modules/console_shader_rdna.hpp"
+#include "core/settings.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -196,7 +197,7 @@ struct Ins {
     enum class Form { plain, sub_dword, lanes } form = Form::plain;
     std::uint32_t modifier = 0;
 };
-bool is(const Ins &ins, std::string_view name) { return ins.name == name; }
+[[maybe_unused]] bool is(const Ins &ins, std::string_view name) { return ins.name == name; }
 bool starts(std::string_view text, std::string_view with) {
     return text.substr(0, with.size()) == with;
 }
@@ -373,7 +374,7 @@ class Translator {
         // reads from its streams
         if (shader_.streams && stage_ == Stage::vertex) {
             for (std::size_t i = 0; i < shader_.inputs.size(); ++i)
-                if (!_stricmp(shader_.inputs[i].name.c_str(), "SV_VertexID")) {
+                if (xv::iequals(shader_.inputs[i].name, "SV_VertexID")) {
                     line(v(0) + " = input.f" + std::to_string(i) + ";");
                     vertex_id_ = true;
                 }
@@ -1517,7 +1518,7 @@ class Translator {
             std::uint32_t reg = 2;
             for (std::size_t i = 0; i < shader_.inputs.size(); ++i) {
                 const auto &element = shader_.inputs[i];
-                if (_stricmp(element.name.c_str(), "SV_Position"))
+                if (!xv::iequals(element.name, "SV_Position"))
                     continue;
                 for (int c = 0; c < 4; ++c)
                     if (element.read >> c & 1)
@@ -2728,12 +2729,12 @@ class Translator {
         for (std::size_t i = 0; i < inputs.size(); ++i) {
             const auto &element = inputs[i];
             const auto field = "input.f" + std::to_string(i);
-            if (!_stricmp(element.name.c_str(), "SV_VertexID")) {
+            if (xv::iequals(element.name, "SV_VertexID")) {
                 line(v(0) + " = " + field + ";");
                 vertex_id_ = true;
                 continue;
             }
-            if (!_stricmp(element.name.c_str(), "SV_InstanceID")) {
+            if (xv::iequals(element.name, "SV_InstanceID")) {
                 line(v(3) + " = " + field + ";");
                 instance_id_ = true;
                 continue;
@@ -3463,7 +3464,7 @@ class Translator {
         if (!quad_) {
             std::size_t position = shader_.inputs.size();
             for (std::size_t i = 0; i < shader_.inputs.size(); ++i)
-                if (!_stricmp(shader_.inputs[i].name.c_str(), "SV_Position"))
+                if (xv::iequals(shader_.inputs[i].name, "SV_Position"))
                     position = i;
             if (position == shader_.inputs.size())
                 give_up("ds_swizzle_b32 in a shader without its position");
@@ -5169,7 +5170,7 @@ class Translator {
         }
         if (stage_ == Stage::mesh && target == 12) {
             for (std::size_t i = 0; i < outputs.size(); ++i)
-                if (!_stricmp(outputs[i].name.c_str(), "SV_Position"))
+                if (xv::iequals(outputs[i].name, "SV_Position"))
                     write(i, 0), written = true;
         } else if (stage_ == Stage::mesh && target >= 32) {
             // parameter n: the row the stage data gives it
@@ -5181,8 +5182,7 @@ class Translator {
                     write_packed(row, own), written = true;
                 else if (parameter == target - 32)
                     for (std::size_t i = 0; i < outputs.size(); ++i)
-                        if (outputs[i].reg == row &&
-                            _stricmp(outputs[i].name.c_str(), "SV_Position"))
+                        if (outputs[i].reg == row && !xv::iequals(outputs[i].name, "SV_Position"))
                             write(i,
                                   static_cast<std::uint32_t>(std::countr_zero(static_cast<unsigned>(
                                       outputs[i].mask ? outputs[i].mask : 1)))),
@@ -5196,7 +5196,7 @@ class Translator {
             return; // more of the position
         } else if (stage_ == Stage::vertex && target == 12) {
             for (std::size_t i = 0; i < outputs.size(); ++i)
-                if (!_stricmp(outputs[i].name.c_str(), "SV_Position"))
+                if (xv::iequals(outputs[i].name, "SV_Position"))
                     write(i, 0), written = true;
         } else if (stage_ == Stage::vertex && target >= 32) {
             // parameter n: the nth register that is not the position's, nor packed with a
@@ -5204,7 +5204,7 @@ class Translator {
             const auto after = packed_after(outputs, {});
             std::vector<std::uint32_t> registers;
             for (const auto &element : outputs)
-                if (_stricmp(element.name.c_str(), "SV_Position") && !after.count(element.reg) &&
+                if (!xv::iequals(element.name, "SV_Position") && !after.count(element.reg) &&
                     std::find(registers.begin(), registers.end(), element.reg) == registers.end())
                     registers.push_back(element.reg);
             std::sort(registers.begin(), registers.end());
@@ -5213,7 +5213,7 @@ class Translator {
             else if (target - 32 < registers.size())
                 for (std::size_t i = 0; i < outputs.size(); ++i)
                     if (outputs[i].reg == registers[target - 32] &&
-                        _stricmp(outputs[i].name.c_str(), "SV_Position"))
+                        !xv::iequals(outputs[i].name, "SV_Position"))
                         write(i, static_cast<std::uint32_t>(std::countr_zero(static_cast<unsigned>(
                                      outputs[i].mask ? outputs[i].mask : 1)))),
                             written = true;
@@ -5223,13 +5223,13 @@ class Translator {
             return; // more of the position (clip distances, point size) and the primitive's
         } else if (stage_ == Stage::pixel && target < 8) {
             for (std::size_t i = 0; i < outputs.size(); ++i)
-                if (!_stricmp(outputs[i].name.c_str(), "SV_Target") && outputs[i].index == target)
+                if (xv::iequals(outputs[i].name, "SV_Target") && outputs[i].index == target)
                     write(i, 0), written = true;
             if (!written)
                 return;
         } else if (stage_ == Stage::pixel && target == 8) {
             for (std::size_t i = 0; i < outputs.size(); ++i)
-                if (!_strnicmp(outputs[i].name.c_str(), "SV_Depth", 8))
+                if (xv::istarts_with(outputs[i].name, "SV_Depth"))
                     write(i, 0), written = true;
             if (!written)
                 return;
@@ -5251,7 +5251,7 @@ class Translator {
     static bool generated(const Element &element) {
         for (const auto *made : {"SV_VertexID", "SV_InstanceID", "SV_PrimitiveID", "SV_IsFrontFace",
                                  "SV_SampleIndex", "SV_Coverage"})
-            if (!_stricmp(element.name.c_str(), made))
+            if (xv::iequals(element.name, made))
                 return true;
         return false;
     }
@@ -5264,22 +5264,22 @@ class Translator {
                 if (generated(element) != last)
                     continue;
                 const bool integer = element.type == 1 || element.type == 2;
-                const bool named = !_strnicmp(element.name.c_str(), "SV_", 3);
+                const bool named = xv::istarts_with(element.name, "SV_");
                 text += "    ";
                 if (interpolated && integer && !named)
                     text += "nointerpolation ";
                 // a depth that only goes one way is taken with the position at the centroid
-                if (interpolated && !_stricmp(element.name.c_str(), "SV_Position"))
+                if (interpolated && xv::iequals(element.name, "SV_Position"))
                     for (const auto &output : shader_.outputs)
-                        if (!_stricmp(output.name.c_str(), "SV_DepthGreaterEqual") ||
-                            !_stricmp(output.name.c_str(), "SV_DepthLessEqual")) {
+                        if (xv::iequals(output.name, "SV_DepthGreaterEqual") ||
+                            xv::iequals(output.name, "SV_DepthLessEqual")) {
                             text += "linear noperspective centroid ";
                             break;
                         }
                 text += field_type(element) + " f" + std::to_string(field) + " : " + element.name;
-                if (!named || element.index || !_stricmp(element.name.c_str(), "SV_Target") ||
-                    !_stricmp(element.name.c_str(), "SV_ClipDistance") ||
-                    !_stricmp(element.name.c_str(), "SV_CullDistance"))
+                if (!named || element.index || xv::iequals(element.name, "SV_Target") ||
+                    xv::iequals(element.name, "SV_ClipDistance") ||
+                    xv::iequals(element.name, "SV_CullDistance"))
                     text += std::to_string(element.index);
                 text += ";\n";
             }

@@ -10,9 +10,8 @@
 #include <utility>
 
 namespace xv::runtime {
-// exit codes produced by the runtime, not by the guest
-inline constexpr std::uint32_t exit_unimplemented_import = 0xE0585301;
-inline constexpr std::uint32_t exit_guest_fault = 0xE0585302;
+using xv::exit_guest_fault;
+using xv::exit_unimplemented_import;
 
 // Our implementations of guest imports. Module names are case-insensitive,
 // symbols are "Name" or "#ordinal". Functions must use the MS x64 ABI.
