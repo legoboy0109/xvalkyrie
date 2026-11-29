@@ -18,9 +18,11 @@
 #include <xmmintrin.h>
 #endif
 #ifdef _WIN32
-#include <dxcapi.h>
-#include <objbase.h>
 #include <windows.h>
+
+#include <objbase.h>
+
+#include <dxcapi.h>
 #include <wrl/client.h>
 #else
 #include <dlfcn.h>
