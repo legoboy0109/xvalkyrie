@@ -7,6 +7,7 @@
 #include "app/gui/theme.hpp"
 #include "app/gui/widgets.hpp"
 #include "app/version.hpp"
+#include "backends/graphics/vulkan/context.hpp"
 #include "host/files.hpp"
 #include "launcher/launch.hpp"
 #include "launcher/library.hpp"
@@ -21,10 +22,9 @@
 #include <cstdio>
 #include <exception>
 #include <future>
-#include <glad/gl.h>
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
-#include <imgui_impl_opengl3.h>
+#include <imgui_impl_vulkan.h>
 #include <imgui_internal.h>
 #include <iterator>
 #include <memory>
@@ -41,23 +41,44 @@ namespace xv {
 namespace {
 struct Glfw {
     Glfw() {
+        if (!graphics::vulkan::ensure_loader())
+            throw std::runtime_error(
+                "Vulkan loader initialization failed; check your GPU driver installation");
+        glfwInitVulkanLoader(vkGetInstanceProcAddr);
         if (!glfwInit())
             throw std::runtime_error("GLFW initialization failed; check the display connection");
+        if (!glfwVulkanSupported()) {
+            glfwTerminate();
+            throw std::runtime_error("GLFW reports no Vulkan presentation support");
+        }
     }
     ~Glfw() { glfwTerminate(); }
 };
 struct Interface {
-    explicit Interface(GLFWwindow *window) {
+    Interface(GLFWwindow *window, const graphics::vulkan::Context &vk,
+              const ImGui_ImplVulkanH_Window &wd, std::uint32_t min_image_count) {
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
-        if (!ImGui_ImplGlfw_InitForOpenGL(window, true)) {
+        if (!ImGui_ImplGlfw_InitForVulkan(window, true)) {
             ImGui::DestroyContext();
-            throw std::runtime_error("ImGui window backend initialization failed");
+            throw std::runtime_error("ImGui GLFW Vulkan backend initialization failed");
         }
-        if (!ImGui_ImplOpenGL3_Init("#version 330 core")) {
+        ImGui_ImplVulkan_InitInfo init_info{};
+        init_info.ApiVersion = vk.api_version();
+        init_info.Instance = vk.instance();
+        init_info.PhysicalDevice = vk.physical_device();
+        init_info.Device = vk.device();
+        init_info.QueueFamily = vk.queue_family();
+        init_info.Queue = vk.queue();
+        init_info.RenderPass = wd.RenderPass;
+        init_info.MinImageCount = min_image_count;
+        init_info.ImageCount = wd.ImageCount;
+        init_info.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+        init_info.DescriptorPoolSize = 1024;
+        if (!ImGui_ImplVulkan_Init(&init_info)) {
             ImGui_ImplGlfw_Shutdown();
             ImGui::DestroyContext();
-            throw std::runtime_error("ImGui renderer initialization failed");
+            throw std::runtime_error("ImGui Vulkan renderer initialization failed");
         }
         auto &io = ImGui::GetIO();
         io.IniFilename = nullptr;
@@ -66,7 +87,7 @@ struct Interface {
         ui::apply_style();
     }
     ~Interface() {
-        ImGui_ImplOpenGL3_Shutdown();
+        ImGui_ImplVulkan_Shutdown();
         ImGui_ImplGlfw_Shutdown();
         ImGui::DestroyContext();
     }
@@ -94,9 +115,10 @@ std::string utf8(const std::filesystem::path &path) {
 
 class Desktop {
   public:
-    Desktop(GLFWwindow *window, const Interface &ui, const DesktopHooks &hooks)
+    Desktop(GLFWwindow *window, graphics::vulkan::Context &vk, const Interface &ui,
+            const DesktopHooks &hooks)
         : window_(window), ui_(ui), hooks_(hooks), libraries_(hooks.libraries),
-          console_(hooks.console) {
+          console_(hooks.console), logos_(&vk) {
         glfwSetWindowUserPointer(window, this);
         glfwSetDropCallback(window, [](GLFWwindow *target, int count, const char **paths) {
             if (count > 0) {
@@ -135,6 +157,7 @@ class Desktop {
         refresh_library();
     }
     ~Desktop() {
+        logos_.release_all();
         // A guest that is still running cannot be stopped; it ends with the process.
         if (guest_)
             guest_->thread.detach();
@@ -1071,59 +1094,173 @@ class Desktop {
 
 int run_desktop(const DesktopHooks &hooks, const std::filesystem::path &initial) {
     Glfw glfw;
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
-    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     std::unique_ptr<GLFWwindow, decltype(&glfwDestroyWindow)> window(
         glfwCreateWindow(1180, 740, "XValkyrie", nullptr, nullptr), glfwDestroyWindow);
     if (!window) {
         const char *message = nullptr;
         glfwGetError(&message);
-        throw std::runtime_error(message ? message : "OpenGL 3.3 window creation failed");
+        throw std::runtime_error(message ? message : "Vulkan window creation failed");
     }
     glfwSetWindowSizeLimits(window.get(), 640, 420, GLFW_DONT_CARE, GLFW_DONT_CARE);
-    glfwMakeContextCurrent(window.get());
-    if (!gladLoadGL(glfwGetProcAddress))
-        throw std::runtime_error("OpenGL function loading failed");
-    glfwSwapInterval(1);
+
+    std::uint32_t ext_count = 0;
+    const char **glfw_exts = glfwGetRequiredInstanceExtensions(&ext_count);
+    graphics::vulkan::ContextOptions vk_opts;
+    if (glfw_exts && ext_count)
+        vk_opts.instance_extensions.assign(glfw_exts, glfw_exts + ext_count);
+    vk_opts.create_surface = [&](VkInstance instance) {
+        VkSurfaceKHR surf = VK_NULL_HANDLE;
+        if (glfwCreateWindowSurface(instance, window.get(), nullptr, &surf) != VK_SUCCESS)
+            throw std::runtime_error("Failed to create Vulkan presentation surface");
+        return surf;
+    };
+    graphics::vulkan::Context vk(vk_opts);
+
+    ImGui_ImplVulkanH_Window wd{};
+    wd.Surface = vk.surface();
+    const VkFormat req_formats[] = {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM,
+                                    VK_FORMAT_B8G8R8_UNORM, VK_FORMAT_R8G8B8_UNORM};
+    wd.SurfaceFormat = ImGui_ImplVulkanH_SelectSurfaceFormat(
+        vk.physical_device(), wd.Surface, req_formats, static_cast<int>(std::size(req_formats)),
+        VK_COLORSPACE_SRGB_NONLINEAR_KHR);
+    const VkPresentModeKHR req_modes[] = {VK_PRESENT_MODE_FIFO_KHR};
+    wd.PresentMode = ImGui_ImplVulkanH_SelectPresentMode(
+        vk.physical_device(), wd.Surface, req_modes, static_cast<int>(std::size(req_modes)));
+    wd.ClearValue.color.float32[0] = .035f;
+    wd.ClearValue.color.float32[1] = .035f;
+    wd.ClearValue.color.float32[2] = .047f;
+    wd.ClearValue.color.float32[3] = 1.f;
+
+    const std::uint32_t min_image_count = 2;
+    int init_w = 1180, init_h = 740;
+    glfwGetFramebufferSize(window.get(), &init_w, &init_h);
+    ImGui_ImplVulkanH_CreateOrResizeWindow(vk.instance(), vk.physical_device(), vk.device(), &wd,
+                                           vk.queue_family(), nullptr, std::max(init_w, 1),
+                                           std::max(init_h, 1), min_image_count);
+
+    struct SwapchainGuard {
+        const graphics::vulkan::Context &vk;
+        ImGui_ImplVulkanH_Window &wd;
+        ~SwapchainGuard() {
+            vkDeviceWaitIdle(vk.device());
+            // Surface is owned and destroyed by graphics::vulkan::Context
+            wd.Surface = VK_NULL_HANDLE;
+            ImGui_ImplVulkanH_DestroyWindow(vk.instance(), vk.device(), &wd, nullptr);
+        }
+    } swapchain_guard{vk, wd};
+
     // Set before the interface installs its own callbacks, which then call these first.
     glfwSetKeyCallback(window.get(), [](GLFWwindow *target, int key, int, int action, int) {
         if (auto *const desktop = static_cast<Desktop *>(glfwGetWindowUserPointer(target));
             desktop && action != GLFW_REPEAT)
             desktop->key(key, action == GLFW_PRESS);
     });
-    Interface ui(window.get());
-    Desktop desktop(window.get(), ui, hooks);
-    if (!initial.empty())
-        desktop.open(initial);
-    for (;;) {
-        glfwPollEvents();
-        if (glfwWindowShouldClose(window.get())) {
-            if (!desktop.dialog_open())
-                break;
-            glfwSetWindowShouldClose(window.get(), false);
+
+    Interface ui(window.get(), vk, wd, min_image_count);
+    int exit_code = 0;
+    {
+        Desktop desktop(window.get(), vk, ui, hooks);
+        if (!initial.empty())
+            desktop.open(initial);
+        bool swapchain_rebuild = false;
+        for (;;) {
+            glfwPollEvents();
+            if (glfwWindowShouldClose(window.get())) {
+                if (!desktop.dialog_open())
+                    break;
+                glfwSetWindowShouldClose(window.get(), false);
+            }
+            int w = 0, h = 0;
+            glfwGetFramebufferSize(window.get(), &w, &h);
+            if (w <= 0 || h <= 0) {
+                glfwWaitEventsTimeout(.1);
+                continue;
+            }
+            if (swapchain_rebuild || w != wd.Width || h != wd.Height) {
+                vkDeviceWaitIdle(vk.device());
+                ImGui_ImplVulkan_SetMinImageCount(min_image_count);
+                ImGui_ImplVulkanH_CreateOrResizeWindow(vk.instance(), vk.physical_device(),
+                                                       vk.device(), &wd, vk.queue_family(), nullptr,
+                                                       w, h, min_image_count);
+                wd.FrameIndex = 0;
+                swapchain_rebuild = false;
+            }
+
+            ImGui_ImplVulkan_NewFrame();
+            ImGui_ImplGlfw_NewFrame();
+            ImGui::NewFrame();
+            desktop.frame();
+            ImGui::Render();
+
+            ImDrawData *draw_data = ImGui::GetDrawData();
+            VkSemaphore image_acquired =
+                wd.FrameSemaphores[wd.SemaphoreIndex].ImageAcquiredSemaphore;
+            VkSemaphore render_complete =
+                wd.FrameSemaphores[wd.SemaphoreIndex].RenderCompleteSemaphore;
+            const VkResult acquire =
+                vkAcquireNextImageKHR(vk.device(), wd.Swapchain, UINT64_MAX, image_acquired,
+                                      VK_NULL_HANDLE, &wd.FrameIndex);
+            if (acquire == VK_ERROR_OUT_OF_DATE_KHR || acquire == VK_SUBOPTIMAL_KHR) {
+                swapchain_rebuild = true;
+                if (acquire == VK_ERROR_OUT_OF_DATE_KHR)
+                    continue;
+            } else if (acquire != VK_SUCCESS) {
+                throw std::runtime_error("vkAcquireNextImageKHR failed");
+            }
+
+            ImGui_ImplVulkanH_Frame *fd = &wd.Frames[wd.FrameIndex];
+            vkWaitForFences(vk.device(), 1, &fd->Fence, VK_TRUE, UINT64_MAX);
+            vkResetFences(vk.device(), 1, &fd->Fence);
+            vkResetCommandPool(vk.device(), fd->CommandPool, 0);
+
+            VkCommandBufferBeginInfo begin_ci{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            begin_ci.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkBeginCommandBuffer(fd->CommandBuffer, &begin_ci);
+
+            VkRenderPassBeginInfo rp_ci{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+            rp_ci.renderPass = wd.RenderPass;
+            rp_ci.framebuffer = fd->Framebuffer;
+            rp_ci.renderArea.extent = {static_cast<std::uint32_t>(wd.Width),
+                                       static_cast<std::uint32_t>(wd.Height)};
+            rp_ci.clearValueCount = 1;
+            rp_ci.pClearValues = &wd.ClearValue;
+            vkCmdBeginRenderPass(fd->CommandBuffer, &rp_ci, VK_SUBPASS_CONTENTS_INLINE);
+            ImGui_ImplVulkan_RenderDrawData(draw_data, fd->CommandBuffer);
+            vkCmdEndRenderPass(fd->CommandBuffer);
+            vkEndCommandBuffer(fd->CommandBuffer);
+
+            const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            VkSubmitInfo submit_ci{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            submit_ci.waitSemaphoreCount = 1;
+            submit_ci.pWaitSemaphores = &image_acquired;
+            submit_ci.pWaitDstStageMask = &wait_stage;
+            submit_ci.commandBufferCount = 1;
+            submit_ci.pCommandBuffers = &fd->CommandBuffer;
+            submit_ci.signalSemaphoreCount = 1;
+            submit_ci.pSignalSemaphores = &render_complete;
+            vkQueueSubmit(vk.queue(), 1, &submit_ci, fd->Fence);
+
+            if (!swapchain_rebuild) {
+                VkPresentInfoKHR present_ci{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                present_ci.waitSemaphoreCount = 1;
+                present_ci.pWaitSemaphores = &render_complete;
+                present_ci.swapchainCount = 1;
+                present_ci.pSwapchains = &wd.Swapchain;
+                present_ci.pImageIndices = &wd.FrameIndex;
+                const VkResult pres = vkQueuePresentKHR(vk.queue(), &present_ci);
+                if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR)
+                    swapchain_rebuild = true;
+                wd.SemaphoreIndex = (wd.SemaphoreIndex + 1) % wd.SemaphoreCount;
+            }
+
+            if (!desktop.animating() && !glfwGetWindowAttrib(window.get(), GLFW_FOCUSED) &&
+                !glfwGetWindowAttrib(window.get(), GLFW_HOVERED))
+                glfwWaitEventsTimeout(.1);
         }
-        int w, h;
-        glfwGetFramebufferSize(window.get(), &w, &h);
-        if (w <= 0 || h <= 0) {
-            glfwWaitEventsTimeout(.1);
-            continue;
-        }
-        ImGui_ImplOpenGL3_NewFrame();
-        ImGui_ImplGlfw_NewFrame();
-        ImGui::NewFrame();
-        desktop.frame();
-        ImGui::Render();
-        glViewport(0, 0, w, h);
-        glClearColor(.035f, .035f, .047f, 1);
-        glClear(GL_COLOR_BUFFER_BIT);
-        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-        glfwSwapBuffers(window.get());
-        // redraw every vblank while in use so menus respond at once, otherwise idle
-        if (!desktop.animating() && !glfwGetWindowAttrib(window.get(), GLFW_FOCUSED) &&
-            !glfwGetWindowAttrib(window.get(), GLFW_HOVERED))
-            glfwWaitEventsTimeout(.1);
+        vkDeviceWaitIdle(vk.device());
+        exit_code = desktop.exit_code();
     }
-    return desktop.exit_code();
+    return exit_code;
 }
 } // namespace xv

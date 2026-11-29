@@ -1,26 +1,33 @@
 #pragma once
+#include <cstdint>
 #include <filesystem>
 #include <future>
 #include <map>
 #include <vector>
 
+namespace xv::graphics::vulkan {
+class Context;
+}
+
 namespace xv {
 struct LogoImage {
-    unsigned int texture = 0;
+    std::uint64_t texture = 0;
     int width = 0, height = 0;
 };
-// Pictures of the library as textures, read from their files once each. Files are decoded
-// off the window thread: get() is empty for a picture until it is ready.
+
+// Pictures of the library as Vulkan sampled textures, decoded off the window thread.
 class Logos {
   public:
-    Logos() = default;
+    explicit Logos(graphics::vulkan::Context *context = nullptr) : context_(context) {}
     ~Logos();
     Logos(const Logos &) = delete;
     Logos &operator=(const Logos &) = delete;
+
+    void attach(graphics::vulkan::Context *context) { context_ = context; }
+    void release_all();
+
     const LogoImage &get(const std::filesystem::path &path);
-    // lets go of a picture that was read, so that it is read again the next time
     void forget(const std::filesystem::path &path);
-    // some picture asked for is still being read
     bool loading() const { return !pending_.empty(); }
 
   private:
@@ -28,7 +35,17 @@ class Logos {
         std::vector<unsigned char> rgba;
         int width = 0, height = 0;
     };
-    std::map<std::filesystem::path, LogoImage> cache_;
+    struct GpuTexture {
+        LogoImage info;
+        void *image = nullptr;
+        void *memory = nullptr;
+        void *view = nullptr;
+    };
+    void destroy_entry(GpuTexture &entry);
+
+    graphics::vulkan::Context *context_ = nullptr;
+    void *sampler_ = nullptr;
+    std::map<std::filesystem::path, GpuTexture> cache_;
     std::map<std::filesystem::path, std::future<Pixels>> pending_;
 };
 } // namespace xv

@@ -3,7 +3,7 @@ setlocal
 set "CONFIG=Release"
 set "CONFIG_LOWER=release"
 set "RUN_TESTS=0"
-set "VULKAN=OFF"
+set "VULKAN=ON"
 set "DXVK=OFF"
 set "RECONFIGURE=0"
 set "TARGET="

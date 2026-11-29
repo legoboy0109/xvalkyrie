@@ -9,7 +9,7 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "XValkyrie requires a 64-bit target architecture")
 endif()
 
-option(XV_VULKAN "Build the headless Vulkan backend and pixel check (requires Vulkan SDK/loader)" OFF)
+option(XV_VULKAN "Build the Vulkan graphics backend and pixel check" ON)
 option(XV_DXVK "Build Direct3D 11 on Vulkan for the vulkan backend (requires meson and glslang)" OFF)
 option(XV_PCH "Enable precompiled headers for heavy targets" ON)
 option(XV_CCACHE "Use sccache or ccache when available" ON)

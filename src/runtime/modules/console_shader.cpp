@@ -3,6 +3,7 @@
 #include "host/files.hpp"
 #include "runtime/modules/console_shader_rdna.hpp"
 #include "runtime/modules/inflate.hpp"
+#include "shader/spirv.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -787,9 +788,16 @@ std::string console_shader_probe(std::span<const std::uint32_t> words, bool comp
     const auto source = rdna::translate(ShaderStage::compute, shader, &why);
     if (source && text)
         *text = *source;
-    if (source && compiled &&
-        compile_now(ShaderStage::compute, *source, false, &why, true, true, format).empty())
-        why = "the host's compiler: " + why;
+    if (source && compiled) {
+        if (format == BytecodeFormat::spirv && !shader::has_compiler(BytecodeFormat::spirv)) {
+            std::string spv_why;
+            if (shader::translate_rdna_compute_spirv(words, &spv_why).empty())
+                why = "native spirv: " + spv_why;
+        } else if (compile_now(ShaderStage::compute, *source, false, &why, true, true, format)
+                       .empty()) {
+            why = "the host's compiler: " + why;
+        }
+    }
     return why;
 }
 
@@ -1248,11 +1256,21 @@ std::span<const std::uint8_t> make_host_shader(ShaderStage stage, Bytes containe
         }
         const bool kept = !folder.empty() && !asking;
         const auto format = model_bytecode_format(model, needs_sm6);
-        if (source)
-            on_large_stack([&] {
-                shader =
-                    compile(stage, *source, kept ? folder / name : std::filesystem::path{}, format);
-            });
+        if (source) {
+            if (format == BytecodeFormat::spirv && !solid &&
+                !shader::has_compiler(BytecodeFormat::spirv)) {
+                if (auto direct = shader::translate_container_spirv(stage, container, &why))
+                    shader = std::move(*direct);
+            } else {
+                on_large_stack([&] {
+                    shader = compile(stage, *source, kept ? folder / name : std::filesystem::path{},
+                                     format);
+                });
+                if (shader.empty() && format == BytecodeFormat::spirv && !solid)
+                    if (auto direct = shader::translate_container_spirv(stage, container))
+                        shader = std::move(*direct);
+            }
+        }
         const bool done = !shader.empty();
         // a pipeline whose shaders read the heaps is of the newer model in every stage: a
         // stand-in for one of them is too
@@ -1275,6 +1293,8 @@ std::span<const std::uint8_t> make_host_shader(ShaderStage stage, Bytes containe
                                           ? BytecodeFormat::dxil
                                           : BytecodeFormat::dxbc;
             shader = compile(stage, text, {}, stand_in_fmt);
+            if (shader.empty() && stand_in_fmt == BytecodeFormat::spirv)
+                shader = shader::make_standin_spirv_bytes(stage);
         } else if (done && kept) {
             // only what was translated is kept: a stand-in is made again, in case the next
             // version translates the shader
@@ -1600,10 +1620,10 @@ std::span<const std::uint8_t> empty_compute_shader(BytecodeFormat format) {
     const std::lock_guard lock(m);
     if (const auto it = cached.find(format); it != cached.end())
         return it->second;
-    return cached
-        .emplace(format,
-                 compile(ShaderStage::compute, stand_in(ShaderStage::compute, {}), {}, format))
-        .first->second;
+    auto code = compile(ShaderStage::compute, stand_in(ShaderStage::compute, {}), {}, format);
+    if (code.empty() && format == BytecodeFormat::spirv)
+        code = shader::make_standin_spirv_bytes(ShaderStage::compute);
+    return cached.emplace(format, std::move(code)).first->second;
 }
 
 std::span<const std::uint8_t> empty_vertex_shader(BytecodeFormat format) {
@@ -1612,12 +1632,12 @@ std::span<const std::uint8_t> empty_vertex_shader(BytecodeFormat format) {
     const std::lock_guard lock(m);
     if (const auto it = cached.find(format); it != cached.end())
         return it->second;
-    return cached
-        .emplace(format,
-                 compile(ShaderStage::vertex,
-                         "float4 main() : SV_Position { return float4(0.0, 0.0, 0.0, 0.0); }", {},
-                         format))
-        .first->second;
+    auto code =
+        compile(ShaderStage::vertex,
+                "float4 main() : SV_Position { return float4(0.0, 0.0, 0.0, 0.0); }", {}, format);
+    if (code.empty() && format == BytecodeFormat::spirv)
+        code = shader::make_standin_spirv_bytes(ShaderStage::vertex);
+    return cached.emplace(format, std::move(code)).first->second;
 }
 
 std::span<const std::uint8_t> empty_pixel_shader(BytecodeFormat format) {
@@ -1626,8 +1646,10 @@ std::span<const std::uint8_t> empty_pixel_shader(BytecodeFormat format) {
     const std::lock_guard lock(m);
     if (const auto it = cached.find(format); it != cached.end())
         return it->second;
-    return cached.emplace(format, compile(ShaderStage::pixel, "void main() {}", {}, format))
-        .first->second;
+    auto code = compile(ShaderStage::pixel, "void main() {}", {}, format);
+    if (code.empty() && format == BytecodeFormat::spirv)
+        code = shader::make_standin_spirv_bytes(ShaderStage::pixel);
+    return cached.emplace(format, std::move(code)).first->second;
 }
 
 std::span<const std::uint8_t> host_shader(ShaderStage stage, Bytes container, HostShaderModel model,

@@ -39,12 +39,24 @@ FetchContent_Declare(stb
   SYSTEM)
 FetchContent_MakeAvailable(stb)
 
+# Vulkan-Headers + volk: dynamic Vulkan 1.3 loading with zero external SDK installation on Windows or Linux.
+xv_dependency(vulkan_headers KhronosGroup/Vulkan-Headers v1.3.296 e204e0b3c19f622d197df945737f5db913d6621830999b8578d34e80a7c90585 SOURCE_SUBDIR include)
+xv_dependency(volk zeux/volk vulkan-sdk-1.3.296.0 8ffd0e81e29688f4abaa39e598937160b098228f37503903b10d481d4862ab85 SOURCE_SUBDIR cmake)
+
+add_library(xv_volk STATIC "${volk_SOURCE_DIR}/volk.c")
+target_include_directories(xv_volk SYSTEM PUBLIC "${vulkan_headers_SOURCE_DIR}/include" "${volk_SOURCE_DIR}")
+target_compile_definitions(xv_volk PUBLIC VK_NO_PROTOTYPES)
+if(NOT WIN32)
+  target_link_libraries(xv_volk PUBLIC ${CMAKE_DL_LIBS})
+endif()
+
 add_library(xv_imgui STATIC
   ${imgui_SOURCE_DIR}/imgui.cpp ${imgui_SOURCE_DIR}/imgui_draw.cpp
   ${imgui_SOURCE_DIR}/imgui_tables.cpp ${imgui_SOURCE_DIR}/imgui_widgets.cpp
-  ${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp)
+  ${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp ${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp)
 target_include_directories(xv_imgui SYSTEM PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
-target_link_libraries(xv_imgui PRIVATE glfw)
+target_compile_definitions(xv_imgui PUBLIC IMGUI_IMPL_VULKAN_USE_VOLK VK_NO_PROTOTYPES)
+target_link_libraries(xv_imgui PUBLIC xv_volk PRIVATE glfw)
 
 if(BUILD_TESTING)
   xv_dependency(catch2 catchorg/Catch2 v2.13.10 d54a712b7b1d7708bc7a819a8e6e47b2fde9536f487b89ccbca295072a7d9943 SOURCE_SUBDIR single_include)

@@ -6,4 +6,5 @@
 /compile_commands.json
 /samples/*
 !/samples/.gitkeep
+/docs/plans/
 __pycache__/

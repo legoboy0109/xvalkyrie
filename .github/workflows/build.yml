@@ -21,8 +21,8 @@ jobs:
         with:
           arch: x64
       - run: cmake -S . -B tmp/windows-${{ matrix.config }} -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.config }} -DXV_OUTPUT_DIR="${{ github.workspace }}/build/windows-${{ matrix.config }}"
-      - run: cmake --build tmp/windows-${{ matrix.config }} --target xvalkyrie xvboot xv_tests --parallel 4
-      - run: ctest --test-dir tmp/windows-${{ matrix.config }} -C ${{ matrix.config }} --output-on-failure
+      - run: cmake --build tmp/windows-${{ matrix.config }} --target xvalkyrie xvboot xvalkyrie-vk-check xv_tests --parallel 4
+      - run: ctest --test-dir tmp/windows-${{ matrix.config }} -C ${{ matrix.config }} --output-on-failure -E vulkan_readback
 
   linux:
     strategy:
@@ -39,8 +39,8 @@ jobs:
             ninja-build pkg-config \
             libwayland-dev wayland-protocols libxkbcommon-dev \
             libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
-            libgl1-mesa-dev libdbus-1-dev libvulkan-dev
-      - run: cmake -S . -B tmp/linux-${{ matrix.config }} -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.config }} -DXV_VULKAN=ON -DXV_OUTPUT_DIR="${{ github.workspace }}/build/linux-${{ matrix.config }}"
+            libdbus-1-dev
+      - run: cmake -S . -B tmp/linux-${{ matrix.config }} -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.config }} -DXV_OUTPUT_DIR="${{ github.workspace }}/build/linux-${{ matrix.config }}"
       - run: cmake --build tmp/linux-${{ matrix.config }} --target xvalkyrie xvboot xvalkyrie-vk-check xv_tests --parallel 4
       - run: ctest --test-dir tmp/linux-${{ matrix.config }} --output-on-failure -E vulkan_readback
 

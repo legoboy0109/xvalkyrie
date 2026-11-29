@@ -4,6 +4,9 @@
 #include "core/target.hpp"
 #include "formats/pe/inspect.hpp"
 #include "shader/console_shader.hpp"
+#ifdef XV_HAS_VULKAN_BACKEND
+#include "backends/graphics/vulkan/context.hpp"
+#endif
 #include <catch2/catch.hpp>
 #ifdef _WIN32
 #include <windows.h>
@@ -160,4 +163,55 @@ TEST_CASE("modular shader bytecode compiler and spirv format") {
     CHECK(xv::shader::console_shader_errors(xv::shader::ShaderStage::pixel, "syntax_error",
                                             xv::shader::BytecodeFormat::spirv) ==
           "error: bad syntax");
+}
+
+TEST_CASE("native console RDNA to SPIR-V binary emitter and Vulkan GPU execution") {
+    // Stand-in SPIR-V modules emit valid SPIR-V 1.3 headers with zero external compiler.
+    for (const auto stage : {xv::shader::ShaderStage::vertex, xv::shader::ShaderStage::pixel,
+                             xv::shader::ShaderStage::compute}) {
+        const auto spv = xv::shader::make_standin_spirv(stage);
+        REQUIRE(spv.size() >= 10);
+        CHECK(spv[0] == 0x07230203u);
+        CHECK(spv[1] == 0x00010300u);
+    }
+
+    // RDNA compute program:
+    //   v_lshlrev_b32 v1, 2, v0          ; v1 = invocation_id * 4 (byte offset)
+    //   buffer_load_dword v2, v1, s[0:3], 0 offen
+    //   v_add_nc_u32 v2, 42, v2          ; v2 = loaded + 42
+    //   buffer_store_dword v2, v1, s[0:3], 0 offen
+    //   s_endpgm
+    const std::uint32_t rdna_prog[] = {
+        (26u << 25) | (1u << 17) | (0u << 9) | (128u + 2u),  // v_lshlrev_b32 v1, 2, v0
+        (0x38u << 26) | (16u << 18) | (1u << 12),            // buffer_load_dword offen
+        (2u << 8) | 1u,                                      // vdata=v2, vaddr=v1
+        (37u << 25) | (2u << 17) | (2u << 9) | (128u + 42u), // v_add_nc_u32 v2, 42, v2
+        (0x38u << 26) | (28u << 18) | (1u << 12),            // buffer_store_dword offen
+        (2u << 8) | 1u,                                      // vdata=v2, vaddr=v1
+        0xbf810000u,                                         // s_endpgm
+    };
+    std::string why;
+    const auto spirv = xv::shader::translate_rdna_compute_spirv(rdna_prog, &why, 4, 1, 1);
+    INFO(why);
+    REQUIRE(!spirv.empty());
+    CHECK(spirv[0] == 0x07230203u);
+
+#ifdef XV_HAS_VULKAN_BACKEND
+    if (xv::graphics::vulkan::ensure_loader()) {
+        std::optional<xv::graphics::vulkan::Context> ctx;
+        try {
+            ctx.emplace();
+        } catch (const std::exception &) {
+        }
+        if (ctx) {
+            const std::uint32_t input[4] = {10u, 20u, 30u, 100u};
+            const auto out = ctx->dispatch_compute_storage(spirv, input, 1, 1, 1);
+            REQUIRE(out.size() == 4);
+            CHECK(out[0] == 52u);
+            CHECK(out[1] == 62u);
+            CHECK(out[2] == 72u);
+            CHECK(out[3] == 142u);
+        }
+    }
+#endif
 }

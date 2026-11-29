@@ -4,7 +4,7 @@ set -euo pipefail
 CONFIG="Release"
 CONFIG_LOWER="release"
 RUN_TESTS=0
-VULKAN="OFF"
+VULKAN="ON"
 RECONFIGURE=0
 TARGET=""
 JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
