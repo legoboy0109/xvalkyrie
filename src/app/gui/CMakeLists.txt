@@ -17,3 +17,6 @@ target_link_libraries(xvalkyrie PRIVATE xv_gui xv_core xv_vulkan xv_graphics xv_
 if(MSVC)
   target_link_options(xvalkyrie PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:wmainCRTStartup)
 endif()
+if(WIN32)
+  add_dependencies(xvalkyrie xv_runtime_dlls)
+endif()

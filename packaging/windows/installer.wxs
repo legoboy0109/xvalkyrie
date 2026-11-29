@@ -10,6 +10,7 @@
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="XValkyrie">
         <Directory Id="D3D12FOLDER" Name="D3D12" />
+        <Directory Id="VULKANFOLDER" Name="vulkan" />
       </Directory>
     </StandardDirectory>
 
@@ -19,6 +20,12 @@
       </Component>
       <Component>
         <File Source="$(Source)\xvboot.exe" KeyPath="yes" />
+      </Component>
+      <Component>
+        <File Source="$(Source)\dxcompiler.dll" KeyPath="yes" />
+      </Component>
+      <Component>
+        <File Source="$(Source)\dxil.dll" KeyPath="yes" />
       </Component>
       <Component>
         <File Source="$(Source)\LICENSE" Name="LICENSE.txt" KeyPath="yes" />
@@ -32,6 +39,19 @@
       </Component>
       <Component Directory="D3D12FOLDER">
         <File Id="AgilityLicense" Source="$(Source)\D3D12\LICENSE.txt" KeyPath="yes" />
+      </Component>
+      <!-- Vulkan translation modules (DXVK + vkd3d-proton) -->
+      <Component Directory="VULKANFOLDER">
+        <File Id="VkDxgi" Source="$(Source)\vulkan\dxgi.dll" KeyPath="yes" />
+      </Component>
+      <Component Directory="VULKANFOLDER">
+        <File Id="VkD3d11" Source="$(Source)\vulkan\d3d11.dll" KeyPath="yes" />
+      </Component>
+      <Component Directory="VULKANFOLDER">
+        <File Id="VkD3d12" Source="$(Source)\vulkan\d3d12.dll" KeyPath="yes" />
+      </Component>
+      <Component Directory="VULKANFOLDER">
+        <File Id="VkD3d12Core" Source="$(Source)\vulkan\d3d12core.dll" KeyPath="yes" />
       </Component>
     </ComponentGroup>
 

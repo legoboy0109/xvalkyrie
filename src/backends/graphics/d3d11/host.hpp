@@ -10,6 +10,9 @@ namespace xv::graphics::d3d11 {
 HRESULT create_device(UINT flags, bool debug, const D3D_FEATURE_LEVEL *levels, UINT level_count,
                       ID3D11Device1 **device, D3D_FEATURE_LEVEL *level,
                       ID3D11DeviceContext **context, bool &debug_layer);
+HRESULT create_device_on_12(UINT flags, bool debug, const D3D_FEATURE_LEVEL *levels,
+                            UINT level_count, ID3D11Device1 **device, D3D_FEATURE_LEVEL *level,
+                            ID3D11DeviceContext **context, bool &debug_layer);
 // Call right before each Present of a title's swap chain. Counts the frames for the log and
 // does what XV_FRAME_DUMP asks for.
 void frame_presented(IDXGISwapChain *swap_chain);

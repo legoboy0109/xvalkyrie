@@ -5,20 +5,43 @@
 #include <string_view>
 
 namespace xv::graphics {
-// What a title's Direct3D calls end up on.
+// What a title's graphics calls end up on.
 enum class Backend {
-    d3d11, // the host's own Direct3D 11
-    vulkan // Direct3D 11 translated to Vulkan by xv_d3d11.dll and xv_dxgi.dll
+    d3d11, // the host's own Direct3D 11 (and Direct3D 12 for D3D12 titles)
+    d3d12, // the host's Direct3D 12 + Agility SDK (D3D11On12 for D3D11.X titles)
+    vulkan // Vulkan driver (vulkan/dxgi.dll, d3d11.dll, d3d12.dll, d3d12core.dll)
 };
-inline constexpr std::string_view vulkan_dxgi_module = "xv_dxgi.dll";
-inline constexpr std::string_view vulkan_d3d11_module = "xv_d3d11.dll";
+enum class Api {
+    automatic,
+    d3d11,
+    d3d12,
+    vulkan,
+};
+inline constexpr std::string_view vulkan_dxgi_module = "vulkan/dxgi.dll";
+inline constexpr std::string_view vulkan_d3d11_module = "vulkan/d3d11.dll";
+inline constexpr std::string_view vulkan_d3d12_module = "vulkan/d3d12.dll";
+inline constexpr std::string_view vulkan_d3d12_core_module = "vulkan/d3d12core.dll";
+inline constexpr std::string_view legacy_vulkan_dxgi_module = "xv_dxgi.dll";
+inline constexpr std::string_view legacy_vulkan_d3d11_module = "xv_d3d11.dll";
+
 std::string_view backend_name(Backend backend);
+std::string_view backend_label(Backend backend);
 std::optional<Backend> parse_backend(std::string_view name);
 // can show what a title draws
 bool backend_renders_titles(Backend backend);
-// The backend console runtimes use. Process-wide; starts as d3d11.
+// The backend console runtimes use. Process-wide; starts as d3d11 on Windows, vulkan elsewhere.
 Backend selected_backend();
 void select_backend(Backend backend);
+
+std::string_view api_name(Api api);
+std::string_view api_label(Api api);
+std::optional<Api> parse_api(std::string_view name);
+bool api_supported(Api api);
+Api selected_api();
+void select_api(Api api);
+
+// Effective backend after considering both selected_backend() and selected_api() override.
+Backend effective_backend();
 
 // How the title's window fills the screen (F11 in it).
 enum class Fullscreen {

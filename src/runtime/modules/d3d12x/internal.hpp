@@ -21,6 +21,7 @@ void count_mesh_draw();
 // the textures the title writes through memory of ours (scratch_memory), a reference each
 std::vector<ID3D12Resource *> written_textures();
 // ID3D12CommandQueue::PresentX on the host's queue
+HRESULT create_dxgi_factory(UINT flags, REFIID iid, void **factory);
 HRESULT present_x(ID3D12CommandQueue *queue, UINT planes, const void *plane_parameters,
                   const void *present_parameters);
 // ID3D12Device::SetFrameIntervalX, ScheduleFrameEventX, WaitFrameEventX, GetFrameStatisticsX

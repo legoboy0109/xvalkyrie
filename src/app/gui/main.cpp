@@ -113,9 +113,10 @@ int run_launcher(const std::vector<std::string> &args) {
         };
         hooks.graphics_changed = [] {
             xv::save_graphics_settings();
-            std::cerr << "[Launcher] graphics: "
+            std::cerr << "[Launcher] graphics: backend="
                       << xv::graphics::backend_name(xv::graphics::selected_backend())
-                      << " backend, saved to " << text(xv::config_file()) << std::endl;
+                      << " api=" << xv::graphics::api_name(xv::graphics::selected_api())
+                      << ", saved to " << text(xv::config_file()) << std::endl;
         };
         const auto initial =
             command_arg.empty() ? std::filesystem::path{} : xv::utf8_path(command_arg);

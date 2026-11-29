@@ -31,9 +31,11 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory stage | Out-Null
-          Copy-Item build/windows/xvalkyrie.exe, build/windows/xvboot.exe, LICENSE, THIRD-PARTY.md, README.md stage
+          Copy-Item build/windows/xvalkyrie.exe, build/windows/xvboot.exe, build/windows/dxcompiler.dll, build/windows/dxil.dll, LICENSE, THIRD-PARTY.md, README.md stage
           New-Item -ItemType Directory stage/D3D12 | Out-Null
           Copy-Item build/windows/D3D12/D3D12Core.dll, build/windows/D3D12/LICENSE.txt stage/D3D12
+          New-Item -ItemType Directory stage/vulkan | Out-Null
+          Copy-Item build/windows/vulkan/*.dll stage/vulkan
           Compress-Archive -Path stage/* -DestinationPath $env:PORTABLE
       - name: Installer
         shell: pwsh

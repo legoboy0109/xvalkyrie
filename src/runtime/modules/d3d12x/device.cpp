@@ -1,4 +1,5 @@
 #include "backends/graphics/backend.hpp"
+#include "host/files.hpp"
 #include "runtime/common/runtime.hpp"
 #include "runtime/modules/console_shader.hpp"
 #include "runtime/modules/d3d12x.hpp"
@@ -50,20 +51,71 @@ template <class... Interfaces> bool is_any(REFIID iid) {
 }
 // The title's first direct queue: the console presents for the device, the host for a queue
 std::atomic<ID3D12CommandQueue *> first_direct_queue{nullptr};
+std::atomic<bool> active_d3d12_vulkan{false};
+
+struct VulkanD3D12Modules {
+    HMODULE dxgi = nullptr;
+    HMODULE d3d12 = nullptr;
+};
+const VulkanD3D12Modules &vulkan_d3d12_modules() {
+    static const VulkanD3D12Modules loaded = [] {
+        VulkanD3D12Modules m{};
+        const auto base = host::executable_directory();
+        const DWORD search = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+        m.dxgi = LoadLibraryExW((base / graphics::vulkan_dxgi_module).c_str(), nullptr, search);
+        if (!m.dxgi)
+            m.dxgi = LoadLibraryExW((base / graphics::legacy_vulkan_dxgi_module).c_str(), nullptr,
+                                    search);
+        m.d3d12 = LoadLibraryExW((base / graphics::vulkan_d3d12_module).c_str(), nullptr, search);
+        return m;
+    }();
+    return loaded;
+}
+
+bool prefer_vulkan_d3d12() {
+    return active_d3d12_vulkan.load() || graphics::effective_backend() == graphics::Backend::vulkan;
+}
+
 // d3d12_x.dll: root signatures are the host's format as well; the device is not there yet
-template <class Function> Function host_d3d12(const char *name) {
+template <class Function> Function host_d3d12_from(const char *name, bool use_vulkan) {
+    if (use_vulkan) {
+        if (const auto vk_lib = vulkan_d3d12_modules().d3d12) {
+            if (auto *const fn = GetProcAddress(vk_lib, name))
+                return reinterpret_cast<Function>(fn);
+        }
+    }
     static const auto library = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     return library ? reinterpret_cast<Function>(GetProcAddress(library, name)) : nullptr;
 }
+template <class Function> Function host_d3d12(const char *name) {
+    return host_d3d12_from<Function>(name, prefer_vulkan_d3d12());
+}
+
+HRESULT create_dxgi_factory_for(bool use_vulkan, UINT flags, REFIID iid, void **factory) {
+    if (use_vulkan) {
+        if (const auto dxgi_lib = vulkan_d3d12_modules().dxgi) {
+            using Create2 = HRESULT(WINAPI *)(UINT, REFIID, void **);
+            if (const auto fn =
+                    reinterpret_cast<Create2>(GetProcAddress(dxgi_lib, "CreateDXGIFactory2")))
+                return fn(flags, iid, factory);
+            using Create1 = HRESULT(WINAPI *)(REFIID, void **);
+            if (const auto fn1 =
+                    reinterpret_cast<Create1>(GetProcAddress(dxgi_lib, "CreateDXGIFactory1")))
+                return fn1(iid, factory);
+        }
+    }
+    return CreateDXGIFactory2(flags, iid, factory);
+}
+
 HRESULT WINAPI serialize_root_signature(const void *desc, UINT version, void **blob,
                                         void **errors) {
     using Serialize = HRESULT(WINAPI *)(const void *, UINT, void **, void **);
-    static const auto serialize = host_d3d12<Serialize>("D3D12SerializeRootSignature");
+    const auto serialize = host_d3d12<Serialize>("D3D12SerializeRootSignature");
     return serialize ? serialize(desc, version, blob, errors) : E_NOTIMPL;
 }
 HRESULT WINAPI serialize_versioned_root_signature(const void *desc, void **blob, void **errors) {
     using Serialize = HRESULT(WINAPI *)(const void *, void **, void **);
-    static const auto serialize = host_d3d12<Serialize>("D3D12SerializeVersionedRootSignature");
+    const auto serialize = host_d3d12<Serialize>("D3D12SerializeVersionedRootSignature");
     // the console's own flags (0x1000000 and 0x2000000 seen), which the host turns down
     const auto *versioned = static_cast<const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *>(desc);
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC known{};
@@ -114,13 +166,13 @@ HRESULT WINAPI serialize_versioned_root_signature(const void *desc, void **blob,
 HRESULT WINAPI root_signature_deserializer(const void *blob, SIZE_T size, REFIID iid,
                                            void **reader) {
     using Create = HRESULT(WINAPI *)(const void *, SIZE_T, REFIID, void **);
-    static const auto create = host_d3d12<Create>("D3D12CreateRootSignatureDeserializer");
+    const auto create = host_d3d12<Create>("D3D12CreateRootSignatureDeserializer");
     return create ? create(blob, size, iid, reader) : E_NOTIMPL;
 }
 HRESULT WINAPI versioned_root_signature_deserializer(const void *blob, SIZE_T size, REFIID iid,
                                                      void **reader) {
     using Create = HRESULT(WINAPI *)(const void *, SIZE_T, REFIID, void **);
-    static const auto create = host_d3d12<Create>("D3D12CreateVersionedRootSignatureDeserializer");
+    const auto create = host_d3d12<Create>("D3D12CreateVersionedRootSignatureDeserializer");
     return create ? create(blob, size, iid, reader) : E_NOTIMPL;
 }
 HRESULT WINAPI create_device_12(void *adapter, UINT level, REFIID iid, void **device) {
@@ -299,7 +351,8 @@ class D3D12DxgiDevice final
             return E_POINTER;
         *adapter = nullptr;
         IDXGIFactory4 *factory = nullptr;
-        auto result = CreateDXGIFactory2(0, IID_PPV_ARGS(&factory));
+        auto result =
+            create_dxgi_factory_for(active_d3d12_vulkan.load(), 0, IID_PPV_ARGS(&factory));
         if (FAILED(result))
             return result;
         IDXGIAdapter *host = nullptr;
@@ -12020,12 +12073,13 @@ HRESULT WINAPI xbox_create_device(void *, const UINT *parameters, REFIID iid, vo
     }
     configure_lists();
     using Create = HRESULT(WINAPI *)(IUnknown *, D3D_FEATURE_LEVEL, REFIID, void **);
-    static const auto create = host_d3d12<Create>("D3D12CreateDevice");
+    bool use_vulkan = graphics::effective_backend() == graphics::Backend::vulkan &&
+                      vulkan_d3d12_modules().d3d12 != nullptr;
     // XV_D3D_DRED: what the GPU was doing when the host drops the device, without the debug
     // layer, which runs the queues one after the other and so hides what they do at once
-    if (std::getenv("XV_D3D_DEBUG") || std::getenv("XV_D3D_DRED")) {
+    if (!use_vulkan && (std::getenv("XV_D3D_DEBUG") || std::getenv("XV_D3D_DRED"))) {
         using GetDebug = HRESULT(WINAPI *)(REFIID, void **);
-        static const auto get_debug = host_d3d12<GetDebug>("D3D12GetDebugInterface");
+        const auto get_debug = host_d3d12_from<GetDebug>("D3D12GetDebugInterface", false);
         if (ID3D12Debug *debug = nullptr; std::getenv("XV_D3D_DEBUG") && get_debug &&
                                           SUCCEEDED(get_debug(IID_PPV_ARGS(&debug)))) {
             debug->EnableDebugLayer();
@@ -12059,15 +12113,18 @@ HRESULT WINAPI xbox_create_device(void *, const UINT *parameters, REFIID iid, vo
             dred->Release();
         }
     }
-    ID3D12Device *host = nullptr;
-    HRESULT result = E_NOTIMPL;
-    if (create) {
+
+    const auto make_host_device = [&](bool via_vulkan, ID3D12Device *&out_host) -> HRESULT {
+        const auto create = host_d3d12_from<Create>("D3D12CreateDevice", via_vulkan);
+        if (!create)
+            return E_NOTIMPL;
+        HRESULT hr = E_NOTIMPL;
         IDXGIFactory6 *factory = nullptr;
         IDXGIAdapter1 *chosen = nullptr;
         int best_score = -1;
-        if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))) && factory) {
-            if (const auto *const warp = std::getenv("XV_D3D_WARP");
-                warp && *warp && *warp != '0') {
+        if (SUCCEEDED(create_dxgi_factory_for(via_vulkan, 0, IID_PPV_ARGS(&factory))) && factory) {
+            if (!via_vulkan && std::getenv("XV_D3D_WARP") && *std::getenv("XV_D3D_WARP") &&
+                *std::getenv("XV_D3D_WARP") != '0') {
                 factory->EnumWarpAdapter(IID_PPV_ARGS(&chosen));
             } else {
                 IDXGIAdapter1 *candidate = nullptr;
@@ -12113,16 +12170,16 @@ HRESULT WINAPI xbox_create_device(void *, const UINT *parameters, REFIID iid, vo
         if (chosen) {
             DXGI_ADAPTER_DESC1 desc{};
             chosen->GetDesc1(&desc);
-            result = create(chosen, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&host));
-            if (SUCCEEDED(result) && host) {
+            hr = create(chosen, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&out_host));
+            if (SUCCEEDED(hr) && out_host) {
                 D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_6};
-                host->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof sm);
+                out_host->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof sm);
                 D3D12_FEATURE_DATA_D3D12_OPTIONS7 opt7{};
-                host->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &opt7, sizeof opt7);
+                out_host->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &opt7, sizeof opt7);
                 std::fprintf(stderr,
-                             "[Runtime] Direct3D 12 adapter: %ls (%llu MiB VRAM, SM %u.%u, mesh "
+                             "[Runtime] %s adapter: %ls (%llu MiB VRAM, SM %u.%u, mesh "
                              "tier %u)\n",
-                             desc.Description,
+                             via_vulkan ? "Vulkan (D3D12)" : "Direct3D 12", desc.Description,
                              static_cast<unsigned long long>(desc.DedicatedVideoMemory >> 20),
                              (static_cast<unsigned>(sm.HighestShaderModel) >> 4) & 0xf,
                              static_cast<unsigned>(sm.HighestShaderModel) & 0xf,
@@ -12130,17 +12187,30 @@ HRESULT WINAPI xbox_create_device(void *, const UINT *parameters, REFIID iid, vo
             }
             chosen->Release();
         }
-        if (FAILED(result))
-            result = create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&host));
+        if (FAILED(hr))
+            hr = create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&out_host));
+        return hr;
+    };
+
+    ID3D12Device *host = nullptr;
+    HRESULT result = make_host_device(use_vulkan, host);
+    if (use_vulkan && FAILED(result)) {
+        std::fprintf(
+            stderr, "[Runtime] Vulkan D3D12 device failed (0x%08lx), falling back to Direct3D 12\n",
+            static_cast<unsigned long>(result));
+        use_vulkan = false;
+        result = make_host_device(false, host);
     }
+    active_d3d12_vulkan = use_vulkan && SUCCEEDED(result);
     if (SUCCEEDED(result)) {
         d3d12_device = host;
-        graphics::drawing_with("Direct3D 12");
+        graphics::drawing_with(use_vulkan ? "Vulkan" : "Direct3D 12");
     }
     if (ID3D12InfoQueue *queue = nullptr;
         SUCCEEDED(result) && SUCCEEDED(host->QueryInterface(IID_PPV_ARGS(&queue))))
         debug_messages = queue;
-    std::fprintf(stderr, "[Runtime] Direct3D 12 device for an %s title on the host: 0x%08lx\n",
+    std::fprintf(stderr, "[Runtime] %s device for an %s title on the host: 0x%08lx\n",
+                 use_vulkan ? "Vulkan D3D12" : "Direct3D 12",
                  std::string(target_name(console)).c_str(), static_cast<unsigned long>(result));
     // which runtime the host's d3d12.dll took: the system's, or the newer one next to xvboot
     if (wchar_t path[MAX_PATH];
@@ -12449,6 +12519,9 @@ bool read_back(ID3D12Resource *resource, std::vector<std::uint8_t> &data, unsign
     return done;
 }
 ID3D12CommandQueue *direct_queue() { return first_direct_queue.load(); }
+HRESULT create_dxgi_factory(UINT flags, REFIID iid, void **factory) {
+    return create_dxgi_factory_for(active_d3d12_vulkan.load(), flags, iid, factory);
+}
 D3D12_RESOURCE_STATES tracked_state(ID3D12Resource *resource, D3D12_RESOURCE_STATES unknown) {
     const std::lock_guard lock(state_mutex);
     const auto found = target_states.find(resource);

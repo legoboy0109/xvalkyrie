@@ -14,6 +14,7 @@ std::atomic<Backend> selected{Backend::d3d11};
 #else
 std::atomic<Backend> selected{Backend::vulkan};
 #endif
+std::atomic<Api> chosen_api{Api::automatic};
 std::atomic<Fullscreen> fullscreen{Fullscreen::borderless};
 std::atomic<std::uint64_t> frames{0};
 // when the last frames were presented, by their number modulo the size
@@ -31,24 +32,102 @@ bool installed(std::string_view module) {
 } // namespace
 
 std::string_view backend_name(Backend backend) {
-    return backend == Backend::d3d11 ? "d3d11" : "vulkan";
+    switch (backend) {
+    case Backend::d3d11:
+        return "d3d11";
+    case Backend::d3d12:
+        return "d3d12";
+    case Backend::vulkan:
+        return "vulkan";
+    }
+    return "vulkan";
+}
+std::string_view backend_label(Backend backend) {
+    switch (backend) {
+    case Backend::d3d11:
+        return "Direct3D 11";
+    case Backend::d3d12:
+        return "Direct3D 12";
+    case Backend::vulkan:
+        return "Vulkan";
+    }
+    return "Vulkan";
 }
 std::optional<Backend> parse_backend(std::string_view name) {
-    for (const auto backend : {Backend::d3d11, Backend::vulkan})
+    for (const auto backend : {Backend::d3d11, Backend::d3d12, Backend::vulkan})
         if (name == backend_name(backend))
             return backend;
     return std::nullopt;
 }
 bool backend_renders_titles(Backend backend) {
 #ifdef _WIN32
-    return backend == Backend::d3d11 ||
-           (installed(vulkan_dxgi_module) && installed(vulkan_d3d11_module));
+    if (backend == Backend::d3d11 || backend == Backend::d3d12)
+        return true;
+    return (installed(vulkan_dxgi_module) && installed(vulkan_d3d11_module)) ||
+           (installed(legacy_vulkan_dxgi_module) && installed(legacy_vulkan_d3d11_module)) ||
+           installed(vulkan_d3d12_module);
 #else
     return backend == Backend::vulkan;
 #endif
 }
 Backend selected_backend() { return selected; }
 void select_backend(Backend backend) { selected = backend; }
+
+std::string_view api_name(Api api) {
+    switch (api) {
+    case Api::automatic:
+        return "auto";
+    case Api::d3d11:
+        return "d3d11";
+    case Api::d3d12:
+        return "d3d12";
+    case Api::vulkan:
+        return "vulkan";
+    }
+    return "auto";
+}
+std::string_view api_label(Api api) {
+    switch (api) {
+    case Api::automatic:
+        return "Automatic";
+    case Api::d3d11:
+        return "Direct3D 11";
+    case Api::d3d12:
+        return "Direct3D 12";
+    case Api::vulkan:
+        return "Vulkan";
+    }
+    return "Automatic";
+}
+std::optional<Api> parse_api(std::string_view name) {
+    for (const auto api : {Api::automatic, Api::d3d11, Api::d3d12, Api::vulkan})
+        if (name == api_name(api))
+            return api;
+    return std::nullopt;
+}
+bool api_supported(Api api) {
+    if (api == Api::automatic)
+        return true;
+    if (api == Api::vulkan)
+        return backend_renders_titles(Backend::vulkan);
+    return backend_renders_titles(api == Api::d3d12 ? Backend::d3d12 : Backend::d3d11);
+}
+Api selected_api() { return chosen_api; }
+void select_api(Api api) { chosen_api = api; }
+
+Backend effective_backend() {
+    switch (chosen_api.load()) {
+    case Api::d3d11:
+        return Backend::d3d11;
+    case Api::d3d12:
+        return Backend::d3d12;
+    case Api::vulkan:
+        return Backend::vulkan;
+    case Api::automatic:
+        break;
+    }
+    return selected.load();
+}
 std::string_view fullscreen_name(Fullscreen mode) {
     return mode == Fullscreen::native ? "native" : "borderless";
 }

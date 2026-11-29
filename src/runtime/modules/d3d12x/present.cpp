@@ -112,7 +112,7 @@ HRESULT prepare(ID3D12CommandQueue *queue, const D3D12_RESOURCE_DESC &desc) {
     IDXGISwapChain1 *chain = nullptr;
     auto result = queue->GetDevice(IID_PPV_ARGS(&device));
     if (SUCCEEDED(result))
-        result = CreateDXGIFactory2(0, IID_PPV_ARGS(&factory));
+        result = create_dxgi_factory(0, IID_PPV_ARGS(&factory));
     auto *const window = static_cast<HWND>(title_window().native());
     DXGI_SWAP_CHAIN_DESC1 chain_desc{};
     chain_desc.Width = width;

@@ -327,36 +327,75 @@ void Settings::input(const Fonts &fonts, const Host &host) {
 
 void Settings::graphics(const Fonts &fonts, const Host &host) {
     const auto backend = graphics::selected_backend();
+    const auto api = graphics::selected_api();
+    const auto save_graphics = [&] {
+        graphics_notice_.clear();
+        try {
+            if (host.graphics_saved)
+                host.graphics_saved();
+        } catch (const std::exception &e) {
+            graphics_notice_ = std::string("Not saved: ") + e.what();
+        }
+    };
     section(fonts, "Rendering");
     if (begin_settings("rendering")) {
         setting(fonts, "Backend",
                 backend == graphics::Backend::vulkan
-                    ? "Vulkan: Direct3D 11 translated to Vulkan, shipped with xvalkyrie."
-                    : "Direct3D 11: the host's own driver.");
-        static constexpr const char *backends[] = {"Direct3D 11", "Vulkan"};
-        int chosen = backend == graphics::Backend::vulkan ? 1 : 0;
+                    ? "Vulkan: renders Xbox One and Series X|S titles on the host's Vulkan driver."
+                : backend == graphics::Backend::d3d12
+                    ? "Direct3D 12: the host's Direct3D 12 Agility runtime (D3D11On12 for D3D11 "
+                      "titles)."
+                    : "Direct3D 11: the host's native Direct3D 11 / 12 drivers.");
+        static constexpr const char *backends[] = {"Direct3D 11", "Direct3D 12", "Vulkan"};
+        int chosen = backend == graphics::Backend::vulkan  ? 2
+                     : backend == graphics::Backend::d3d12 ? 1
+                                                           : 0;
         if (segmented("backend", backends, chosen)) {
-            const auto picked = chosen ? graphics::Backend::vulkan : graphics::Backend::d3d11;
-            graphics_notice_.clear();
-            if (!graphics::backend_renders_titles(picked))
-                graphics_notice_ = picked == graphics::Backend::d3d11
-                                       ? "Direct3D 11 is only available on Windows hosts."
-                                       : std::string("Vulkan needs ") +
-                                             std::string(graphics::vulkan_d3d11_module) + " and " +
-                                             std::string(graphics::vulkan_dxgi_module) +
-                                             " next to " +
-                                             std::string(host::launcher_executable_name()) +
-                                             ". Build with -DXV_DXVK=ON.";
-            else {
+            const auto picked = chosen == 2   ? graphics::Backend::vulkan
+                                : chosen == 1 ? graphics::Backend::d3d12
+                                              : graphics::Backend::d3d11;
+            if (!graphics::backend_renders_titles(picked)) {
+                graphics_notice_ = picked != graphics::Backend::vulkan
+                                       ? "Direct3D 11 and Direct3D 12 are only available on "
+                                         "Windows hosts."
+                                       : std::string("Vulkan runtime modules were not found next "
+                                                     "to ") +
+                                             std::string(host::launcher_executable_name()) + ".";
+            } else {
                 graphics::select_backend(picked);
-                try {
-                    if (host.graphics_saved)
-                        host.graphics_saved();
-                } catch (const std::exception &e) {
-                    graphics_notice_ = std::string("Not saved: ") + e.what();
-                }
+                save_graphics();
             }
         }
+
+        setting(
+            fonts, "Graphics API",
+            api == graphics::Api::vulkan
+                ? "Vulkan: forces Vulkan presentation and translation for all titles."
+            : api == graphics::Api::d3d12 ? "Direct3D 12: forces Direct3D 12 + Agility SDK."
+            : api == graphics::Api::d3d11
+                ? "Direct3D 11: uses Direct3D 11 where supported."
+                : "Automatic: follows the selected backend and the title's console generation.");
+        static constexpr const char *apis[] = {"Automatic", "Direct3D 11", "Direct3D 12", "Vulkan"};
+        int api_idx = api == graphics::Api::vulkan  ? 3
+                      : api == graphics::Api::d3d12 ? 2
+                      : api == graphics::Api::d3d11 ? 1
+                                                    : 0;
+        if (segmented("graphics_api", apis, api_idx)) {
+            const auto picked_api = api_idx == 3   ? graphics::Api::vulkan
+                                    : api_idx == 2 ? graphics::Api::d3d12
+                                    : api_idx == 1 ? graphics::Api::d3d11
+                                                   : graphics::Api::automatic;
+            if (!graphics::api_supported(picked_api)) {
+                graphics_notice_ =
+                    picked_api != graphics::Api::vulkan
+                        ? "Direct3D 11 and Direct3D 12 are only available on Windows hosts."
+                        : "Vulkan runtime modules were not found.";
+            } else {
+                graphics::select_api(picked_api);
+                save_graphics();
+            }
+        }
+
         const auto fullscreen = graphics::fullscreen_mode();
         setting(fonts, "Full screen",
                 fullscreen == graphics::Fullscreen::native
@@ -367,13 +406,7 @@ void Settings::graphics(const Fonts &fonts, const Host &host) {
         if (segmented("fullscreen", modes, mode)) {
             graphics::select_fullscreen_mode(mode ? graphics::Fullscreen::native
                                                   : graphics::Fullscreen::borderless);
-            graphics_notice_.clear();
-            try {
-                if (host.graphics_saved)
-                    host.graphics_saved();
-            } catch (const std::exception &e) {
-                graphics_notice_ = std::string("Not saved: ") + e.what();
-            }
+            save_graphics();
         }
         end_settings();
     }

@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <dxgi1_2.h>
 #include <exception>
+#include <filesystem>
 #include <wrl/client.h>
 
 namespace xv::graphics::dxvk {
@@ -12,13 +13,21 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using CreateFactory = HRESULT(WINAPI *)(REFIID, void **);
 
+std::filesystem::path resolve_module(std::string_view primary, std::string_view legacy) {
+    const auto base = host::executable_directory();
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(base / primary, ec))
+        return base / primary;
+    return base / legacy;
+}
+
 struct Modules {
     host::NativeModule dxgi, d3d11;
 };
 const Modules &modules() {
     static const Modules loaded{
-        host::NativeModule(host::executable_directory() / vulkan_dxgi_module),
-        host::NativeModule(host::executable_directory() / vulkan_d3d11_module)};
+        host::NativeModule(resolve_module(vulkan_dxgi_module, legacy_vulkan_dxgi_module)),
+        host::NativeModule(resolve_module(vulkan_d3d11_module, legacy_vulkan_d3d11_module))};
     return loaded;
 }
 } // namespace

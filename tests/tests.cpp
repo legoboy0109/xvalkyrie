@@ -1,8 +1,10 @@
 #define CATCH_CONFIG_MAIN
+#include "backends/graphics/backend.hpp"
 #include "core/achievements.hpp"
 #include "core/settings.hpp"
 #include "core/target.hpp"
 #include "formats/pe/inspect.hpp"
+#include "host/files.hpp"
 #include "shader/console_shader.hpp"
 #ifdef XV_HAS_VULKAN_BACKEND
 #include "backends/graphics/vulkan/context.hpp"
@@ -10,6 +12,8 @@
 #include <catch2/catch.hpp>
 #ifdef _WIN32
 #include <windows.h>
+
+#include "backends/graphics/dxvk/host.hpp"
 #endif
 
 #include <cstdio>
@@ -213,5 +217,60 @@ TEST_CASE("native console RDNA to SPIR-V binary emitter and Vulkan GPU execution
             CHECK(out[3] == 142u);
         }
     }
+#endif
+}
+
+TEST_CASE("graphics backend and API selection and deployed runtime DLLs") {
+    const auto prev_backend = xv::graphics::selected_backend();
+    const auto prev_api = xv::graphics::selected_api();
+
+    CHECK(xv::graphics::parse_backend("d3d11") == xv::graphics::Backend::d3d11);
+    CHECK(xv::graphics::parse_backend("d3d12") == xv::graphics::Backend::d3d12);
+    CHECK(xv::graphics::parse_backend("vulkan") == xv::graphics::Backend::vulkan);
+    CHECK(!xv::graphics::parse_backend("opengl").has_value());
+
+    CHECK(xv::graphics::parse_api("auto") == xv::graphics::Api::automatic);
+    CHECK(xv::graphics::parse_api("d3d11") == xv::graphics::Api::d3d11);
+    CHECK(xv::graphics::parse_api("d3d12") == xv::graphics::Api::d3d12);
+    CHECK(xv::graphics::parse_api("vulkan") == xv::graphics::Api::vulkan);
+
+    xv::graphics::select_backend(xv::graphics::Backend::d3d12);
+    xv::graphics::select_api(xv::graphics::Api::automatic);
+    CHECK(xv::graphics::effective_backend() == xv::graphics::Backend::d3d12);
+
+    xv::graphics::select_api(xv::graphics::Api::vulkan);
+    CHECK(xv::graphics::effective_backend() == xv::graphics::Backend::vulkan);
+    CHECK(xv::graphics::backend_renders_titles(xv::graphics::Backend::vulkan));
+
+    xv::graphics::select_backend(prev_backend);
+    xv::graphics::select_api(prev_api);
+
+#ifdef _WIN32
+    const auto exe_dir = xv::host::executable_directory();
+    CHECK(std::filesystem::is_regular_file(exe_dir / "dxcompiler.dll"));
+    CHECK(std::filesystem::is_regular_file(exe_dir / "dxil.dll"));
+    CHECK(std::filesystem::is_regular_file(exe_dir / "D3D12" / "D3D12Core.dll"));
+#ifdef XV_HAS_VULKAN_BACKEND
+    CHECK(std::filesystem::is_regular_file(exe_dir / "vulkan" / "dxgi.dll"));
+    CHECK(std::filesystem::is_regular_file(exe_dir / "vulkan" / "d3d11.dll"));
+    CHECK(std::filesystem::is_regular_file(exe_dir / "vulkan" / "d3d12.dll"));
+    CHECK(std::filesystem::is_regular_file(exe_dir / "vulkan" / "d3d12core.dll"));
+
+    if (xv::graphics::vulkan::ensure_loader()) {
+        ID3D11Device1 *vk_dev = nullptr;
+        ID3D11DeviceContext *vk_ctx = nullptr;
+        D3D_FEATURE_LEVEL fl{};
+        const auto hr = xv::graphics::dxvk::create_device(D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr,
+                                                          0, &vk_dev, &fl, &vk_ctx);
+        if (SUCCEEDED(hr)) {
+            CHECK(vk_dev != nullptr);
+            CHECK(vk_ctx != nullptr);
+            if (vk_ctx)
+                vk_ctx->Release();
+            if (vk_dev)
+                vk_dev->Release();
+        }
+    }
+#endif
 #endif
 }

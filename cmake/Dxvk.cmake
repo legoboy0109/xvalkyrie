@@ -26,7 +26,8 @@ ExternalProject_Add(xv_dxvk
 function(xv_deploy_dxvk target)
   add_dependencies(${target} xv_dxvk)
   add_custom_command(TARGET ${target} POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${xv_dxvk_build}/src/d3d11/d3d11.dll" "$<TARGET_FILE_DIR:${target}>/xv_d3d11.dll"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${xv_dxvk_build}/src/dxgi/dxgi.dll" "$<TARGET_FILE_DIR:${target}>/xv_dxgi.dll"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${target}>/vulkan"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${xv_dxvk_build}/src/d3d11/d3d11.dll" "$<TARGET_FILE_DIR:${target}>/vulkan/d3d11.dll"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${xv_dxvk_build}/src/dxgi/dxgi.dll" "$<TARGET_FILE_DIR:${target}>/vulkan/dxgi.dll"
     VERBATIM)
 endfunction()

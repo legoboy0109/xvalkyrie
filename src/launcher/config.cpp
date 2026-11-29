@@ -32,6 +32,7 @@ struct Settings {
     input::Settings input = input::default_settings();
     LibrarySettings library;
     std::optional<graphics::Backend> backend;
+    std::optional<graphics::Api> api;
     graphics::Fullscreen fullscreen = graphics::Fullscreen::borderless;
     ConsoleSettings console;
 };
@@ -144,6 +145,8 @@ bool apply(Settings &result, std::string_view section, std::string_view key, std
     } else if (section == "graphics") {
         if (key == "backend" && graphics::parse_backend(value))
             result.backend = graphics::parse_backend(value);
+        else if (key == "api" && graphics::parse_api(value))
+            result.api = graphics::parse_api(value);
         else if (key == "fullscreen" && graphics::parse_fullscreen(value))
             result.fullscreen = *graphics::parse_fullscreen(value);
         else
@@ -248,6 +251,8 @@ void write(const Settings &settings) {
     out << "\n[graphics]\n";
     if (settings.backend)
         out << "backend = " << graphics::backend_name(*settings.backend) << '\n';
+    if (settings.api)
+        out << "api = " << graphics::api_name(*settings.api) << '\n';
     out << "fullscreen = " << graphics::fullscreen_name(settings.fullscreen) << '\n';
     const auto &console = settings.console;
     out << "\n[console]\nprofile = " << nlohmann::json(console.profile).dump()
@@ -298,12 +303,15 @@ void load_graphics_settings() {
     const auto settings = read();
     if (settings.backend)
         graphics::select_backend(*settings.backend);
+    if (settings.api)
+        graphics::select_api(*settings.api);
     graphics::select_fullscreen_mode(settings.fullscreen);
 }
 void save_graphics_settings() {
     auto settings = read_saved();
     settings.input = input::settings();
     settings.backend = graphics::selected_backend();
+    settings.api = graphics::selected_api();
     settings.fullscreen = graphics::fullscreen_mode();
     write(settings);
 }

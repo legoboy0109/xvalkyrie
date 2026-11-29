@@ -22,16 +22,16 @@ __declspec(dllexport) extern const char *D3D12SDKPath = ".\\D3D12\\";
 
 namespace {
 void usage(std::ostream &out) {
-    out << "Usage: xvboot exec TITLE [--allow-missing] [--trace] [--mute] [--backend "
-           "d3d11|vulkan]\n"
+    out << "Usage: xvboot exec TITLE [--allow-missing] [--trace] [--mute]\n"
+           "                   [--backend d3d11|d3d12|vulkan] [--api auto|d3d11|d3d12|vulkan]\n"
            "                   [--no-config] [--profile NAME] [--console MODEL]\n"
            "                   [--language TAG] [--fullscreen MODE] [--set SECTION.KEY=VALUE]\n"
            "Targets: Xbox One (Durango), Xbox Series X|S (Scarlett)\n\n"
            "Runs TITLE in a window of its own. TITLE and every FILE below are an executable,\n"
            "or an unpacked title: its directory or its AppxManifest.xml. RUNS THE TITLE'S\n"
            "CODE regardless of its target, with no sandbox.\n"
-           "Backends: d3d11 uses the host's Direct3D 11; vulkan translates Direct3D 11 to Vulkan.\n"
-           "Without --backend, uses Options > Graphics in the xvalkyrie window.\n\n"
+           "Backends: d3d11, d3d12 or vulkan. Without --backend/--api, uses Options > Graphics\n"
+           "in the xvalkyrie window.\n\n"
            "Settings are those of the xvalkyrie window (config.ini and the profile). For this run\n"
            "alone, and saved nowhere:\n"
            "  --no-config            none of them is read: every setting is its default\n"
@@ -61,8 +61,13 @@ int exec_title(const std::vector<std::string> &args) {
         else if (flag == "--backend" && more) {
             const auto &backend = args[++i];
             if (!xv::graphics::parse_backend(backend))
-                throw std::invalid_argument("exec: --backend expects d3d11 or vulkan");
+                throw std::invalid_argument("exec: --backend expects d3d11, d3d12 or vulkan");
             xv::override_setting("graphics", "backend", backend);
+        } else if (flag == "--api" && more) {
+            const auto &api = args[++i];
+            if (!xv::graphics::parse_api(api))
+                throw std::invalid_argument("exec: --api expects auto, d3d11, d3d12 or vulkan");
+            xv::override_setting("graphics", "api", api);
         } else if (flag == "--profile" && more)
             xv::override_setting("console", "profile", args[++i]);
         else if ((flag == "--console" || flag == "--console-model") && more) {

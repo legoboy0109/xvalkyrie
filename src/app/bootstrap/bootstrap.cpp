@@ -66,8 +66,7 @@ struct Caption {
         const auto usage = host::process_usage();
         auto driver = graphics::video_driver();
         if (driver.empty())
-            driver = graphics::selected_backend() == graphics::Backend::vulkan ? "Vulkan"
-                                                                               : "Direct3D 11";
+            driver = std::string(graphics::backend_label(graphics::effective_backend()));
         const auto share = [](std::uint64_t part, std::uint64_t whole) {
             return whole ? 100.0 * static_cast<double>(part) / static_cast<double>(whole) : 0.0;
         };

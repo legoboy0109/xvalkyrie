@@ -280,11 +280,11 @@ HRESULT WINAPI create_device(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT flag
                                    : sdk < 0x1000b ? 1
                                                    : 0);
     modules::early_audio_processor(sdk < 0x20000);
-    const auto backend = graphics::selected_backend();
+    const auto backend = graphics::effective_backend();
     if (!graphics::backend_renders_titles(backend)) {
         std::fprintf(stderr,
-                     "[Runtime] the vulkan backend needs xv_d3d11.dll and xv_dxgi.dll next to "
-                     "xvalkyrie.exe\n");
+                     "[Runtime] the vulkan backend needs vulkan/d3d11.dll and vulkan/dxgi.dll next "
+                     "to xvboot.exe\n");
         std::fflush(stderr);
         return DXGI_ERROR_UNSUPPORTED;
     }
@@ -297,11 +297,15 @@ HRESULT WINAPI create_device(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT flag
     ID3D11Device1 *latest = nullptr;
     bool debug_layer = false;
     const bool vulkan = backend == graphics::Backend::vulkan;
-    const auto result = vulkan ? graphics::dxvk::create_device(host_flags, levels, level_count,
-                                                               &latest, level, context)
-                               : graphics::d3d11::create_device(
-                                     host_flags, std::getenv("XV_D3D_DEBUG") != nullptr, levels,
-                                     level_count, &latest, level, context, debug_layer);
+    const bool d3d12 = backend == graphics::Backend::d3d12;
+    const bool want_debug = std::getenv("XV_D3D_DEBUG") != nullptr;
+    const auto result =
+        vulkan  ? graphics::dxvk::create_device(host_flags, levels, level_count, &latest, level,
+                                                context)
+        : d3d12 ? graphics::d3d11::create_device_on_12(host_flags, want_debug, levels, level_count,
+                                                       &latest, level, context, debug_layer)
+                : graphics::d3d11::create_device(host_flags, want_debug, levels, level_count,
+                                                 &latest, level, context, debug_layer);
     if (SUCCEEDED(result) && latest) {
         if (ID3D10Multithread *mt = nullptr; SUCCEEDED(latest->QueryInterface(&mt))) {
             mt->SetMultithreadProtected(TRUE);
@@ -311,7 +315,8 @@ HRESULT WINAPI create_device(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT flag
     if (debug_layer)
         d3d11x::watch_debug_messages(latest);
     std::fprintf(stderr, "[Runtime] Direct3D 11 device on %s (flags 0x%x, sdk 0x%x): 0x%08lx\n",
-                 vulkan ? "Vulkan" : "the host", flags, sdk, static_cast<unsigned long>(result));
+                 vulkan ? "Vulkan" : (d3d12 ? "Direct3D 12" : "the host"), flags, sdk,
+                 static_cast<unsigned long>(result));
     std::fflush(stderr);
     if (FAILED(result)) {
         if (context && *context) {
@@ -320,7 +325,7 @@ HRESULT WINAPI create_device(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT flag
         }
         return result;
     }
-    graphics::drawing_with(vulkan ? "Vulkan" : "Direct3D 11");
+    graphics::drawing_with(graphics::backend_label(backend));
     if (context && *context)
         *context =
             static_cast<ID3D11DeviceContext *>(d3d11x::wrap(*context, d3d11x::Kind::context));

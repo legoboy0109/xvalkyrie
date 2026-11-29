@@ -85,25 +85,92 @@ if(WIN32)
     DOWNLOAD_NAME agility.zip)
   FetchContent_MakeAvailable(xv_agility)
 
-  function(xv_deploy_agility target)
-    cmake_parse_arguments(PARSE_ARGV 1 deploy "LAYERS" "" "")
-    target_compile_definitions(${target} PRIVATE XV_AGILITY_VERSION=${XV_AGILITY_VERSION})
-    if(deploy_LAYERS)
-      add_custom_command(TARGET ${target} POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${target}>/D3D12"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-          "${xv_agility_SOURCE_DIR}/build/native/bin/x64/d3d12SDKLayers.dll"
-          "$<TARGET_FILE_DIR:${target}>/D3D12/d3d12SDKLayers.dll"
-        VERBATIM)
+  # Official Microsoft DirectX Shader Compiler (dxcompiler.dll + dxil.dll) for SM6 / SPIR-V shaders.
+  FetchContent_Declare(xv_dxc
+    URL "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.dxc/1.8.2505.32/microsoft.direct3d.dxc.1.8.2505.32.nupkg"
+    URL_HASH "SHA256=c6e82b70c14552f1dd58e4a79c93eeab1567eeb0a9ee63a51564c410429bce3e"
+    DOWNLOAD_NAME dxc.zip)
+  FetchContent_MakeAvailable(xv_dxc)
+
+  if(XV_VULKAN)
+    if(NOT XV_DXVK)
+      FetchContent_Declare(xv_dxvk_bin
+        URL "https://github.com/doitsujin/dxvk/releases/download/v2.5.3/dxvk-2.5.3.tar.gz"
+        URL_HASH "SHA256=d8e6ef7d1168095165e1f8a98c7d5a4485b080467bb573d2a9ef3e3d79ea1eb8")
+      FetchContent_MakeAvailable(xv_dxvk_bin)
     endif()
-    add_custom_command(TARGET ${target} POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${target}>/D3D12"
+    FetchContent_Declare(xv_vkd3d_bin
+      URL "https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v2.14.1/vkd3d-proton-2.14.1.tar.zst"
+      URL_HASH "SHA256=ac70ccfe01d610b51ca67a0a44e4f24f5da29c665facc0c2faf47e0818d23168")
+    FetchContent_MakeAvailable(xv_vkd3d_bin)
+  endif()
+
+  function(xv_copy_runtime_dlls_to dest_dir target_name use_outputs)
+    set(outputs
+      "${dest_dir}/D3D12/D3D12Core.dll"
+      "${dest_dir}/D3D12/d3d12SDKLayers.dll"
+      "${dest_dir}/D3D12/LICENSE.txt"
+      "${dest_dir}/dxcompiler.dll"
+      "${dest_dir}/dxil.dll")
+    set(cmds
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${dest_dir}/D3D12"
       COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${xv_agility_SOURCE_DIR}/build/native/bin/x64/D3D12Core.dll"
-        "$<TARGET_FILE_DIR:${target}>/D3D12/D3D12Core.dll"
+        "${dest_dir}/D3D12/D3D12Core.dll"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${xv_agility_SOURCE_DIR}/build/native/bin/x64/d3d12SDKLayers.dll"
+        "${dest_dir}/D3D12/d3d12SDKLayers.dll"
       COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${xv_agility_SOURCE_DIR}/LICENSE.txt"
-        "$<TARGET_FILE_DIR:${target}>/D3D12/LICENSE.txt"
-      VERBATIM)
+        "${dest_dir}/D3D12/LICENSE.txt"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${xv_dxc_SOURCE_DIR}/build/native/bin/x64/dxcompiler.dll"
+        "${dest_dir}/dxcompiler.dll"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${xv_dxc_SOURCE_DIR}/build/native/bin/x64/dxil.dll"
+        "${dest_dir}/dxil.dll")
+    if(XV_VULKAN)
+      list(APPEND outputs
+        "${dest_dir}/vulkan/d3d12.dll"
+        "${dest_dir}/vulkan/d3d12core.dll")
+      list(APPEND cmds
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${dest_dir}/vulkan"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          "${xv_vkd3d_bin_SOURCE_DIR}/x64/d3d12.dll"
+          "${dest_dir}/vulkan/d3d12.dll"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          "${xv_vkd3d_bin_SOURCE_DIR}/x64/d3d12core.dll"
+          "${dest_dir}/vulkan/d3d12core.dll")
+      if(NOT XV_DXVK)
+        list(APPEND outputs
+          "${dest_dir}/vulkan/d3d11.dll"
+          "${dest_dir}/vulkan/dxgi.dll")
+        list(APPEND cmds
+          COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${xv_dxvk_bin_SOURCE_DIR}/x64/d3d11.dll"
+            "${dest_dir}/vulkan/d3d11.dll"
+          COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${xv_dxvk_bin_SOURCE_DIR}/x64/dxgi.dll"
+            "${dest_dir}/vulkan/dxgi.dll")
+      endif()
+    endif()
+    if(use_outputs)
+      add_custom_command(OUTPUT ${outputs} ${cmds} VERBATIM)
+      add_custom_target(${target_name} DEPENDS ${outputs})
+    else()
+      add_custom_target(${target_name} ${cmds} VERBATIM)
+    endif()
+  endfunction()
+
+  xv_copy_runtime_dlls_to("${XV_OUTPUT_DIR}" xv_runtime_dlls TRUE)
+
+  function(xv_deploy_agility target)
+    target_compile_definitions(${target} PRIVATE XV_AGILITY_VERSION=${XV_AGILITY_VERSION})
+    if(target STREQUAL "xvboot" OR target STREQUAL "xvalkyrie")
+      add_dependencies(${target} xv_runtime_dlls)
+    else()
+      xv_copy_runtime_dlls_to("$<TARGET_FILE_DIR:${target}>" "xv_dlls_${target}" FALSE)
+      add_dependencies(${target} "xv_dlls_${target}")
+    endif()
   endfunction()
 endif()

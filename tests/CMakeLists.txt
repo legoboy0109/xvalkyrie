@@ -38,14 +38,14 @@ set_target_properties(xv_tests PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL "${CMAKE_CURRENT_BINARY_DIR}")
 
 target_link_libraries(xv_tests PRIVATE xv_options xv_pe xv_core xv_catch xv_xvd xv_pri xv_loader
-  xv_shader xv_launcher)
+  xv_shader xv_launcher xv_graphics)
 if(XV_VULKAN)
   target_link_libraries(xv_tests PRIVATE xv_vulkan)
   target_compile_definitions(xv_tests PRIVATE XV_HAS_VULKAN_BACKEND=1)
 endif()
 
 if(WIN32)
-  target_link_libraries(xv_tests PRIVATE xv_runtime_common xv_runtime_modules opus d3dcompiler d3d12 dxgi)
+  target_link_libraries(xv_tests PRIVATE xv_runtime_common xv_runtime_modules xv_graphics_dxvk opus d3dcompiler d3d12 dxgi)
   target_compile_definitions(xv_tests PRIVATE CATCH_CONFIG_NO_WINDOWS_SEH)
   xv_deploy_agility(xv_tests LAYERS)
 endif()
