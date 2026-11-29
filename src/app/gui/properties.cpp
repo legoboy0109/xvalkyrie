@@ -597,7 +597,8 @@ void Properties::shaders() {
 void Properties::shader_details(const Shader &shader) {
     ImGui::BeginChild("shader", {0, 0}, ImGuiChildFlags_Borders);
     const auto key = shader_key(shader), file = shader.file.string();
-    const char *const model = shader.model == shader::HostShaderModel::sm6         ? "SM 6"
+    const char *const model = shader.model == shader::HostShaderModel::spirv       ? "SPIR-V"
+                              : shader.model == shader::HostShaderModel::sm6       ? "SM 6"
                               : shader.model == shader::HostShaderModel::automatic ? "SM 5 or 6"
                                                                                    : "SM 5";
     ImGui::Text("%s shader %s, %s, %ju bytes%s%s%s", stage_names[static_cast<int>(shader.stage)],

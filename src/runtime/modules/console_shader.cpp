@@ -25,14 +25,8 @@
 #include <string>
 #include <thread>
 #include <vector>
-#if defined(__x86_64__) || defined(_M_X64)
-#include <xmmintrin.h>
-#endif
 #ifdef _WIN32
-#include <dxcapi.h>
-#include <objbase.h>
 #include <windows.h>
-#include <wrl/client.h>
 #else
 #include <pthread.h>
 #include <unistd.h>
@@ -532,275 +526,49 @@ std::optional<std::string> translated_source(ShaderStage stage, Bytes container,
     return source;
 }
 
-#ifdef _WIN32
-using Compile = HRESULT(WINAPI *)(const void *, SIZE_T, const char *, const void *, void *,
-                                  const char *, const char *, UINT, UINT, IUnknown **, IUnknown **);
-struct Blob : IUnknown {
-    virtual void *STDMETHODCALLTYPE GetBufferPointer() = 0;
-    virtual SIZE_T STDMETHODCALLTYPE GetBufferSize() = 0;
-};
-DxcCreateInstanceProc fallback_dxc_compiler() {
-    static const auto create = []() -> DxcCreateInstanceProc {
-        auto library =
-            LoadLibraryExW((host::executable_directory() / "dxcompiler.dll").c_str(), nullptr,
-                           LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!library)
-            library = LoadLibraryExW(L"dxcompiler.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        return library ? reinterpret_cast<DxcCreateInstanceProc>(
-                             GetProcAddress(library, "DxcCreateInstance"))
-                       : nullptr;
-    }();
-    return create;
+void write_file(const std::filesystem::path &path, Bytes bytes);
+
+BytecodeFormat model_bytecode_format(HostShaderModel model, bool sm6_needed = false) {
+    if (model == HostShaderModel::spirv)
+        return BytecodeFormat::spirv;
+    if (model == HostShaderModel::sm6 || (model == HostShaderModel::automatic && sm6_needed))
+        return BytecodeFormat::dxil;
+    return BytecodeFormat::dxbc;
 }
-// The newer of the host's two compilers, which takes seconds over shaders the older one
-// takes minutes over. It is not part of Windows: it is used when dxcompiler.dll and the
-// dxil.dll that signs its shaders are next to xvalkyrie or in a Windows SDK. XV_SHADER_FXC
-// keeps to the older one.
-DxcCreateInstanceProc newer_compiler() {
-    static const auto create = []() -> DxcCreateInstanceProc {
-        if (std::getenv("XV_SHADER_FXC"))
-            return nullptr;
-        std::vector<std::filesystem::path> folders{host::executable_directory()};
-        wchar_t programs[MAX_PATH];
-        if (GetEnvironmentVariableW(L"ProgramFiles(x86)", programs, MAX_PATH)) {
-            std::error_code error;
-            std::vector<std::filesystem::path> kits;
-            for (const auto &entry : std::filesystem::directory_iterator(
-                     std::filesystem::path(programs) / "Windows Kits" / "10" / "bin", error))
-                kits.push_back(entry.path() / "x64");
-            std::sort(kits.rbegin(), kits.rend());
-            folders.insert(folders.end(), kits.begin(), kits.end());
-        }
-        for (const auto &folder : folders) {
-            std::error_code error;
-            if (!std::filesystem::exists(folder / "dxcompiler.dll", error) ||
-                !std::filesystem::exists(folder / "dxil.dll", error))
-                continue;
-            // the compiler asks for the signer by name: it has to be loaded already
-            if (!LoadLibraryExW((folder / "dxil.dll").c_str(), nullptr,
-                                LOAD_WITH_ALTERED_SEARCH_PATH))
-                continue;
-            const auto library = LoadLibraryExW((folder / "dxcompiler.dll").c_str(), nullptr,
-                                                LOAD_WITH_ALTERED_SEARCH_PATH);
-            if (!library)
-                continue;
-            if (const auto found = reinterpret_cast<DxcCreateInstanceProc>(
-                    GetProcAddress(library, "DxcCreateInstance")))
-                return found;
-        }
-        return nullptr;
-    }();
-    return create;
+
+const char *model_cache_extension(HostShaderModel model) {
+    return model == HostShaderModel::spirv ? ".spv" : ".dxbc";
 }
-std::vector<std::uint8_t> compile_newer(ShaderStage stage, const std::string &source,
-                                        std::string *message) {
-    IDxcCompiler3 *compiler = nullptr;
-    if (!newer_compiler() || FAILED(newer_compiler()(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))) ||
-        !compiler)
-        return {};
-    // The language as the older compiler has it, which the shaders are written in. The
-    // largest are not optimized here: that takes several times as long, and a title waits.
-    const wchar_t *arguments[] = {L"-E", L"main", L"-T",
-                                  // a shader that reads the heaps itself needs the model
-                                  // that has them
-                                  source.find("ResourceDescriptorHeap[") != std::string::npos
-                                      ? (stage == ShaderStage::vertex    ? L"vs_6_6"
-                                         : stage == ShaderStage::pixel   ? L"ps_6_6"
-                                         : stage == ShaderStage::compute ? L"cs_6_6"
-                                         : stage == ShaderStage::mesh    ? L"ms_6_6"
-                                                                         : L"gs_6_6")
-                                  : stage == ShaderStage::vertex  ? L"vs_6_0"
-                                  : stage == ShaderStage::pixel   ? L"ps_6_0"
-                                  : stage == ShaderStage::compute ? L"cs_6_0"
-                                  : stage == ShaderStage::mesh    ? L"ms_6_5"
-                                                                  : L"gs_6_0",
-                                  L"-HV", L"2018", source.size() > 200'000 ? L"-Od" : L"-O3"};
-    const DxcBuffer text{source.data(), source.size(), DXC_CP_UTF8};
-    IDxcResult *result = nullptr;
-    std::vector<std::uint8_t> bytes;
-    HRESULT status = E_FAIL;
-    if (SUCCEEDED(compiler->Compile(&text, arguments, static_cast<UINT32>(std::size(arguments)),
-                                    nullptr, IID_PPV_ARGS(&result))) &&
-        result && SUCCEEDED(result->GetStatus(&status)) && SUCCEEDED(status)) {
-        IDxcBlob *code = nullptr;
-        if (SUCCEEDED(result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&code), nullptr)) && code) {
-            const auto *const data = static_cast<const std::uint8_t *>(code->GetBufferPointer());
-            bytes.assign(data, data + code->GetBufferSize());
-            code->Release();
-        }
-    } else if (message) {
-        IDxcBlobUtf8 *errors = nullptr;
-        if (result &&
-            SUCCEEDED(result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&errors), nullptr)) &&
-            errors) {
-            message->assign(errors->GetStringPointer(), errors->GetStringLength());
-            errors->Release();
-        }
-        if (message->empty())
-            *message = "no message";
-    }
-    if (result)
-        result->Release();
-    compiler->Release();
-    return bytes;
-}
-// `older`: whether the older compiler is asked when the newer one is not there or turns the
-// shader down. `newer`: whether the newer one is asked at all. The shaders of one pipeline
-// are all made by the same compiler: the host turns down a pipeline of both kinds.
+
 std::vector<std::uint8_t> compile_now(ShaderStage stage, const std::string &source, bool report,
                                       std::string *message = nullptr, bool older = true,
-                                      bool newer = true) {
-    if (source.empty())
-        return {};
-    if (newer && newer_compiler()) {
-        const auto title_state = _mm_getcsr();
-        _mm_setcsr(0x1f80);
-        std::string said;
-        auto bytes = compile_newer(stage, source, &said);
-        _mm_setcsr(title_state);
-        if (!bytes.empty())
-            return bytes;
-        if (!older) {
-            if (message)
-                *message = said;
-            return {};
-        }
-        if (static std::atomic<int> shown{0}; report && shown++ < 4)
-            std::fprintf(stderr,
-                         "[Runtime] the newer compiler turned a host shader down, and the older "
-                         "one is asked: %s\n",
-                         said.c_str());
-    }
-    static const auto function = [] {
-        const auto library =
-            LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        return library ? reinterpret_cast<Compile>(GetProcAddress(library, "D3DCompile")) : nullptr;
-    }();
-    if (!function)
-        return {};
-    const char *const target = stage == ShaderStage::vertex    ? "vs_5_1"
-                               : stage == ShaderStage::pixel   ? "ps_5_1"
-                               : stage == ShaderStage::compute ? "cs_5_1"
-                                                               : "gs_5_1";
-    constexpr UINT unbounded_tables = 1u << 20; // D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES
-    IUnknown *code = nullptr, *errors = nullptr;
-    // the compiler is run with the floating point state a host program has, not the
-    // title's thread's
-    const auto title_state = _mm_getcsr();
-    _mm_setcsr(0x1f80);
-    const auto result = function(source.data(), source.size(), "console shader", nullptr, nullptr,
-                                 "main", target, unbounded_tables, 0, &code, &errors);
-    _mm_setcsr(title_state);
-    std::vector<std::uint8_t> bytes;
-    if (SUCCEEDED(result) && code) {
-        auto *const blob = static_cast<Blob *>(code);
-        const auto *const data = static_cast<const std::uint8_t *>(blob->GetBufferPointer());
-        bytes.assign(data, data + blob->GetBufferSize());
-    } else if (message) {
-        *message = errors
-                       ? static_cast<const char *>(static_cast<Blob *>(errors)->GetBufferPointer())
-                       : "no message";
-    } else if (static std::atomic<int> shown{0}; report && shown++ < 4) {
-        std::fprintf(
-            stderr, "[Runtime] a host shader for a console one did not compile: %s\n%s\n",
-            errors ? static_cast<const char *>(static_cast<Blob *>(errors)->GetBufferPointer())
-                   : "no message",
-            source.c_str());
-        std::fflush(stderr);
-    }
-    if (code)
-        code->Release();
-    if (errors)
-        errors->Release();
-    return bytes;
+                                      bool newer = true,
+                                      BytecodeFormat format = BytecodeFormat::dxbc) {
+    shader::CompileRequest req{};
+    req.stage = stage;
+    req.source = source;
+    req.format = format;
+    req.allow_fxc_fallback = older;
+    req.allow_dxc_for_dxbc = newer;
+    req.log_errors = report && !message;
+    auto res = shader::compile_hlsl(req);
+    if (!res && message)
+        *message = res.error.empty() ? "no message" : res.error;
+    return std::move(res.bytecode);
 }
-std::vector<std::uint8_t> compile_sm6(ShaderStage stage, const std::string &source) {
-    using Microsoft::WRL::ComPtr;
-    ComPtr<IDxcCompiler3> compiler;
-    // the newer one of a Windows SDK where there is one: the system's may not know the
-    // models of mesh shaders and of the heaps
-    if ((!newer_compiler() ||
-         FAILED(newer_compiler()(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler)))) &&
-        (!fallback_dxc_compiler() ||
-         FAILED(fallback_dxc_compiler()(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler)))))
-        return {};
-    const bool heaps = source.find("DescriptorHeap[") != std::string::npos;
-    const wchar_t *const profile = stage == ShaderStage::vertex    ? (heaps ? L"vs_6_6" : L"vs_6_0")
-                                   : stage == ShaderStage::compute ? (heaps ? L"cs_6_6" : L"cs_6_0")
-                                   : stage == ShaderStage::mesh    ? (heaps ? L"ms_6_6" : L"ms_6_5")
-                                   : stage == ShaderStage::pixel   ? L"ps_6_6"
-                                                                   : L"gs_6_6";
-    // as compile_newer: the largest are not optimized, which takes several times as long
-    const wchar_t *args[] = {
-        L"-E", L"main", L"-T", profile, L"-HV", L"2018", source.size() > 100'000 ? L"-Od" : L"-O3"};
-    const DxcBuffer input{source.data(), source.size(), DXC_CP_UTF8};
-    ComPtr<IDxcResult> result;
-    if (FAILED(compiler->Compile(&input, args, static_cast<UINT32>(std::size(args)), nullptr,
-                                 IID_PPV_ARGS(&result))))
-        return {};
-    HRESULT status = E_FAIL;
-    ComPtr<IDxcBlob> code;
-    if (FAILED(result->GetStatus(&status)) || FAILED(status) ||
-        FAILED(result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&code), nullptr)) || !code) {
-        ComPtr<IDxcBlobUtf8> errors;
-        if (static std::atomic<int> shown{0};
-            shown++ < 4 &&
-            SUCCEEDED(result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&errors), nullptr)) && errors)
-            std::fprintf(stderr, "[Runtime] a Shader Model 6 console shader did not compile: %s\n",
-                         errors->GetStringPointer());
-        return {};
-    }
-    const auto *bytes = static_cast<const std::uint8_t *>(code->GetBufferPointer());
-    return {bytes, bytes + code->GetBufferSize()};
-}
-#else
-std::vector<std::uint8_t> compile_now(ShaderStage, const std::string &, bool,
-                                      std::string *message = nullptr, bool = true, bool = true) {
-    if (message)
-        *message = "no host HLSL bytecode compiler available";
-    return {};
-}
-std::vector<std::uint8_t> compile_sm6(ShaderStage, const std::string &) { return {}; }
-#endif
 
-void write_file(const std::filesystem::path &path, Bytes bytes);
-// The host's compiler takes minutes over some of the largest shaders, and the title waits
-// for each of its shaders. So it is given `seconds`: a shader that takes longer is left to
-// finish on its own and goes to `keep`, the shader cache, for the next run; this run gets
-// nothing for it. XV_SHADER_SECONDS changes how long that is.
 std::vector<std::uint8_t> compile(ShaderStage stage, const std::string &source,
-                                  const std::filesystem::path &keep = {}, bool sm6 = false) {
-    static const int seconds = [] {
-        const auto *const text = std::getenv("XV_SHADER_SECONDS");
-        return text ? std::max(std::atoi(text), 1) : 20;
-    }();
-    struct Job {
-        std::mutex mutex;
-        std::condition_variable finished;
-        bool done = false, abandoned = false;
-        std::vector<std::uint8_t> bytes;
-    };
-    const auto job = std::make_shared<Job>();
-    std::thread([job, stage, source, keep, sm6] {
-        auto bytes = sm6 ? compile_sm6(stage, source) : compile_now(stage, source, true);
-        const std::lock_guard lock(job->mutex);
-        if (job->abandoned && !bytes.empty() && !keep.empty())
-            write_file(keep, bytes);
-        job->bytes = std::move(bytes);
-        job->done = true;
-        job->finished.notify_all();
-    }).detach();
-    std::unique_lock lock(job->mutex);
-    if (job->finished.wait_for(lock, std::chrono::seconds(seconds), [&] { return job->done; }))
-        return std::move(job->bytes);
-    job->abandoned = true;
-    static std::atomic<int> shown{0};
-    if (shown++ < 4)
-        std::fprintf(stderr,
-                     "[Runtime] the host's compiler has had %d s for a console shader of %zu "
-                     "characters: it draws nothing in this run%s\n",
-                     seconds, source.size(), keep.empty() ? "" : ", and is kept for the next");
-    return {};
+                                  const std::filesystem::path &keep = {},
+                                  BytecodeFormat format = BytecodeFormat::dxbc) {
+    shader::CompileRequest req{};
+    req.stage = stage;
+    req.source = source;
+    req.format = format;
+    req.log_errors = true;
+    std::function<void(std::span<const std::uint8_t>)> late;
+    if (!keep.empty())
+        late = [keep](std::span<const std::uint8_t> bytes) { write_file(keep, bytes); };
+    return shader::compile_hlsl_timed(req, late);
 }
 
 std::string hash_name(Bytes bytes) {
@@ -857,7 +625,7 @@ std::map<std::string, std::string> notes;
 bool inflate_zlib(Bytes stream, std::vector<std::uint8_t> &out) { return Inflate(stream).run(out); }
 
 bool console_only_shader(Bytes container);
-std::span<const std::uint8_t> rectangle_shader(Bytes vertex, bool sm50) {
+std::span<const std::uint8_t> rectangle_shader(Bytes vertex, bool sm50, BytecodeFormat format) {
     auto outputs = signature(vertex, "OSG1");
     if (outputs.empty())
         outputs = signature(vertex, "OSGN");
@@ -900,49 +668,26 @@ std::span<const std::uint8_t> rectangle_shader(Bytes vertex, bool sm50) {
     static std::mutex rectangles_mutex;
     static std::map<std::string, std::vector<std::uint8_t>> rectangles; // by source; never erased
     const std::lock_guard lock(rectangles_mutex);
-    // by the compiler that made the vertex shader it goes with
-    const bool newer = !sm50 && !part(vertex, "DXIL").empty();
-    const auto key = (sm50 ? "50" : newer ? "6" : "5") + source;
-    const auto found = rectangles.find(key);
-    if (found != rectangles.end())
+    const bool newer = format != BytecodeFormat::dxbc || (!sm50 && !part(vertex, "DXIL").empty());
+    const auto key = std::string(shader::bytecode_format_id(format)) + ":" +
+                     (sm50    ? "50"
+                      : newer ? "6"
+                              : "5") +
+                     source;
+    if (const auto found = rectangles.find(key); found != rectangles.end())
         return found->second;
-    if (sm50) {
-#ifdef _WIN32
-        static const auto fn = [] {
-            const auto lib =
-                LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-            return lib ? reinterpret_cast<Compile>(GetProcAddress(lib, "D3DCompile")) : nullptr;
-        }();
-        std::vector<std::uint8_t> bytes;
-        IUnknown *code = nullptr, *errors = nullptr;
-        if (fn) {
-            const auto st = _mm_getcsr();
-            _mm_setcsr(0x1f80);
-            const auto hr = fn(source.data(), source.size(), "rect_gs", nullptr, nullptr, "main",
-                               "gs_5_0", 0, 0, &code, &errors);
-            _mm_setcsr(st);
-            if (SUCCEEDED(hr) && code) {
-                auto *const blob = static_cast<Blob *>(code);
-                const auto *const p = static_cast<const std::uint8_t *>(blob->GetBufferPointer());
-                bytes.assign(p, p + blob->GetBufferSize());
-            }
-            if (code)
-                code->Release();
-            if (errors)
-                errors->Release();
-        }
-        return rectangles.emplace(key, std::move(bytes)).first->second;
-#else
-        return rectangles.emplace(key, std::vector<std::uint8_t>{}).first->second;
-#endif
-    }
-    return rectangles
-        .emplace(key,
-                 compile_now(ShaderStage::geometry_triangles, source, true, nullptr, true, newer))
-        .first->second;
+    shader::CompileRequest req{};
+    req.stage = ShaderStage::geometry_triangles;
+    req.source = source;
+    req.format = format;
+    req.sm50_strict = sm50 && format == BytecodeFormat::dxbc;
+    req.allow_dxc_for_dxbc = newer;
+    req.log_errors = !sm50;
+    req.source_name = "rect_gs";
+    return rectangles.emplace(key, shader::compile_hlsl(req).bytecode).first->second;
 }
 
-std::span<const std::uint8_t> quad_shader(Bytes vertex, bool sm50) {
+std::span<const std::uint8_t> quad_shader(Bytes vertex, bool sm50, BytecodeFormat format) {
     auto outputs = signature(vertex, "OSG1");
     if (outputs.empty())
         outputs = signature(vertex, "OSGN");
@@ -956,43 +701,23 @@ std::span<const std::uint8_t> quad_shader(Bytes vertex, bool sm50) {
     static std::mutex quads_mutex;
     static std::map<std::string, std::vector<std::uint8_t>> quads;
     const std::lock_guard lock(quads_mutex);
-    const bool newer = !sm50 && !part(vertex, "DXIL").empty();
-    const auto key = (sm50 ? "50" : newer ? "6" : "5") + source;
+    const bool newer = format != BytecodeFormat::dxbc || (!sm50 && !part(vertex, "DXIL").empty());
+    const auto key = std::string(shader::bytecode_format_id(format)) + ":" +
+                     (sm50    ? "50"
+                      : newer ? "6"
+                              : "5") +
+                     source;
     if (const auto found = quads.find(key); found != quads.end())
         return found->second;
-    if (sm50) {
-#ifdef _WIN32
-        static const auto fn = [] {
-            const auto lib =
-                LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-            return lib ? reinterpret_cast<Compile>(GetProcAddress(lib, "D3DCompile")) : nullptr;
-        }();
-        std::vector<std::uint8_t> bytes;
-        IUnknown *code = nullptr, *errors = nullptr;
-        if (fn) {
-            const auto st = _mm_getcsr();
-            _mm_setcsr(0x1f80);
-            const auto hr = fn(source.data(), source.size(), "quad_gs", nullptr, nullptr, "main",
-                               "gs_5_0", 0, 0, &code, &errors);
-            _mm_setcsr(st);
-            if (SUCCEEDED(hr) && code) {
-                auto *const blob = static_cast<Blob *>(code);
-                const auto *const p = static_cast<const std::uint8_t *>(blob->GetBufferPointer());
-                bytes.assign(p, p + blob->GetBufferSize());
-            }
-            if (code)
-                code->Release();
-            if (errors)
-                errors->Release();
-        }
-        return quads.emplace(key, std::move(bytes)).first->second;
-#else
-        return quads.emplace(key, std::vector<std::uint8_t>{}).first->second;
-#endif
-    }
-    return quads
-        .emplace(key, compile_now(ShaderStage::geometry_lines, source, true, nullptr, true, newer))
-        .first->second;
+    shader::CompileRequest req{};
+    req.stage = ShaderStage::geometry_lines;
+    req.source = source;
+    req.format = format;
+    req.sm50_strict = sm50 && format == BytecodeFormat::dxbc;
+    req.allow_dxc_for_dxbc = newer;
+    req.log_errors = !sm50;
+    req.source_name = "quad_gs";
+    return quads.emplace(key, shader::compile_hlsl(req).bytecode).first->second;
 }
 
 std::string shader_signature(Bytes container) {
@@ -1013,13 +738,15 @@ std::optional<std::string> console_shader_source(ShaderStage stage, Bytes contai
     return translated_source(stage, container, why, at, nullptr, 0, root_signature);
 }
 
-std::string console_shader_errors(ShaderStage stage, const std::string &source) {
+std::string console_shader_errors(ShaderStage stage, const std::string &source,
+                                  BytecodeFormat format) {
     std::string message;
-    return compile_now(stage, source, false, &message, false).empty() ? message : std::string();
+    return compile_now(stage, source, false, &message, false, true, format).empty() ? message
+                                                                                    : std::string();
 }
 
 std::string console_shader_probe(std::span<const std::uint32_t> words, bool compiled,
-                                 std::string *text) {
+                                 std::string *text, BytecodeFormat format) {
     // Before the words, what gives them something to work on: a descriptor of the first
     // table in s[12:19] and a sampler of the second in s[24:27].
     static constexpr std::uint32_t before[] = {
@@ -1060,7 +787,8 @@ std::string console_shader_probe(std::span<const std::uint32_t> words, bool comp
     const auto source = rdna::translate(ShaderStage::compute, shader, &why);
     if (source && text)
         *text = *source;
-    if (source && compiled && compile_now(ShaderStage::compute, *source, false, &why).empty())
+    if (source && compiled &&
+        compile_now(ShaderStage::compute, *source, false, &why, true, true, format).empty())
         why = "the host's compiler: " + why;
     return why;
 }
@@ -1206,7 +934,8 @@ std::optional<std::string> console_program_source(ShaderStage stage,
 std::vector<std::uint8_t> console_program_shader(ShaderStage stage,
                                                  std::span<const std::uint32_t> words,
                                                  Bytes root_signature, Bytes layout,
-                                                 std::string *why, Bytes records) {
+                                                 std::string *why, Bytes records,
+                                                 BytecodeFormat format) {
     std::string said;
     auto source = console_program_source(stage, words, root_signature, &said, layout, records);
     // XV_PSO_SOLID: every pixel program of a cached pipeline writes one colour to its first
@@ -1221,10 +950,11 @@ std::vector<std::uint8_t> console_program_shader(ShaderStage stage,
     std::vector<std::uint8_t> shader;
     std::filesystem::path kept;
     if (source && !cache_folder.empty()) {
+        const auto ext = format == BytecodeFormat::spirv ? ".spv" : ".dxil";
         kept =
             cache_folder /
             (hash_name({reinterpret_cast<const std::uint8_t *>(source->data()), source->size()}) +
-             (stage == ShaderStage::vertex ? "-cv.dxil" : "-cp.dxil"));
+             (stage == ShaderStage::vertex ? "-cv" : "-cp") + ext);
         shader = read_file(kept);
     }
     // XV_SHADER_CODE=<folder>: the translation, under the name it is kept by
@@ -1232,7 +962,7 @@ std::vector<std::uint8_t> console_program_shader(ShaderStage stage,
         write_file(std::filesystem::path(dump) / (kept.stem().string() + ".hlsl"),
                    {reinterpret_cast<const std::uint8_t *>(source->data()), source->size()});
     if (source && shader.empty()) {
-        shader = compile_now(stage, *source, false, &said);
+        shader = compile_now(stage, *source, false, &said, true, true, format);
         if (!shader.empty() && !kept.empty())
             write_file(kept, shader);
     }
@@ -1343,7 +1073,8 @@ std::string cache_name(ShaderStage stage, const std::string &container, HostShad
                        std::uint32_t signed_inputs, const std::string &root, bool heaps,
                        std::string_view more = {}) {
     const char letter = "vpc123m"[static_cast<int>(stage)];
-    const char *const model_name = model == HostShaderModel::sm6         ? "-sm6"
+    const char *const model_name = model == HostShaderModel::spirv       ? "-spirv"
+                                   : model == HostShaderModel::sm6       ? "-sm6"
                                    : model == HostShaderModel::automatic ? "-auto"
                                                                          : "";
     return container + "-" + letter + "-v" + std::to_string(translator_version) + model_name +
@@ -1434,7 +1165,7 @@ std::span<const std::uint8_t> make_host_shader(ShaderStage stage, Bytes containe
     const auto name = cache_name(stage, container, model, signed_inputs, root_signature,
                                  heap_shaders, stand_ins_only ? "-stand-in" : "") +
                       (solid ? std::string("-solid") + std::getenv("XV_SHADER_SOLID") : "") +
-                      ".dxbc";
+                      model_cache_extension(model);
     // one thread makes a shader, and the others that want the same one wait for it: titles
     // make their pipelines on many threads, and the host's compiler is slow
     {
@@ -1480,8 +1211,8 @@ std::span<const std::uint8_t> make_host_shader(ShaderStage stage, Bytes containe
                 source = translated_source(stage, container, &why, nullptr, &needs_sm6,
                                            signed_inputs, root_signature);
             });
-        const bool sm6 =
-            model == HostShaderModel::sm6 || (model == HostShaderModel::automatic && needs_sm6);
+        const bool sm6 = model == HostShaderModel::spirv || model == HostShaderModel::sm6 ||
+                         (model == HostShaderModel::automatic && needs_sm6);
         if (needs_sm6 && !sm6) {
             source.reset();
             why = "the pipeline needs Shader Model 5 shaders";
@@ -1516,16 +1247,17 @@ std::span<const std::uint8_t> make_host_shader(ShaderStage stage, Bytes containe
                        {reinterpret_cast<const std::uint8_t *>(source->data()), source->size()});
         }
         const bool kept = !folder.empty() && !asking;
+        const auto format = model_bytecode_format(model, needs_sm6);
         if (source)
             on_large_stack([&] {
                 shader =
-                    compile(stage, *source, kept ? folder / name : std::filesystem::path{}, sm6);
+                    compile(stage, *source, kept ? folder / name : std::filesystem::path{}, format);
             });
         const bool done = !shader.empty();
         // a pipeline whose shaders read the heaps is of the newer model in every stage: a
         // stand-in for one of them is too
-        const bool stands_in =
-            model != HostShaderModel::sm6 || heap_shaders || stage == ShaderStage::mesh;
+        const bool stands_in = model != HostShaderModel::sm6 || heap_shaders ||
+                               stage == ShaderStage::mesh || model == HostShaderModel::spirv;
         if (done || stands_in)
             ++(done ? translated : stood_in);
         const std::lock_guard lock(mutex);
@@ -1538,7 +1270,11 @@ std::span<const std::uint8_t> make_host_shader(ShaderStage stage, Bytes containe
             if (const auto *const dump = std::getenv("XV_SHADER_CODE"))
                 write_file(std::filesystem::path(dump) / (hash + "-" + letter + ".stand-in.hlsl"),
                            {reinterpret_cast<const std::uint8_t *>(text.data()), text.size()});
-            shader = compile(stage, text, {}, heap_shaders || stage == ShaderStage::mesh);
+            const auto stand_in_fmt = model == HostShaderModel::spirv ? BytecodeFormat::spirv
+                                      : (heap_shaders || stage == ShaderStage::mesh)
+                                          ? BytecodeFormat::dxil
+                                          : BytecodeFormat::dxbc;
+            shader = compile(stage, text, {}, stand_in_fmt);
         } else if (done && kept) {
             // only what was translated is kept: a stand-in is made again, in case the next
             // version translates the shader
@@ -1589,7 +1325,7 @@ std::optional<std::array<std::uint32_t, 8>> journal_header(Bytes bytes) {
         return std::nullopt;
     std::memcpy(header.data(), bytes.data(), sizeof header);
     if (header[0] != 0x4a535658u || header[1] != journal_version || header[2] > 6 ||
-        header[3] > 2 || sizeof header + std::uint64_t{header[6]} + header[7] != bytes.size())
+        header[3] > 3 || sizeof header + std::uint64_t{header[6]} + header[7] != bytes.size())
         return std::nullopt;
     return header;
 }
@@ -1607,7 +1343,7 @@ std::map<std::string, Noted> read_index(const std::filesystem::path &folder) {
         int settled = 0;
         if (std::sscanf(line.c_str(), "%32s %u %u %u %u %32s %32s %d", stem, &stage, &model, &heaps,
                         &signed_inputs, container, root, &settled) != 8 ||
-            stage > 6 || model > 2)
+            stage > 6 || model > 3)
             continue;
         index[stem] = {static_cast<ShaderStage>(stage),
                        static_cast<HostShaderModel>(model),
@@ -1685,7 +1421,7 @@ std::shared_ptr<Precompile> precompile_shaders(const std::filesystem::path &cach
             if (noted.settled != translator_version) {
                 auto name = cache_name(noted.stage, noted.container, noted.model,
                                        noted.signed_inputs, noted.root, noted.heaps) +
-                            ".dxbc";
+                            model_cache_extension(noted.model);
                 // made already, or not made by this version of the translator
                 if (std::filesystem::exists(cache / name, error) ||
                     std::filesystem::exists(cache / (name + ".none"), error)) {
@@ -1739,14 +1475,15 @@ std::shared_ptr<Precompile> precompile_shaders(const std::filesystem::path &cach
                             auto source = translated_source(stage, all.subspan(32, (*header)[6]),
                                                             &why, nullptr, &needs_sm6, (*header)[5],
                                                             all.subspan(32 + (*header)[6]));
-                            const bool sm6 = model == HostShaderModel::sm6 ||
+                            const bool sm6 = model == HostShaderModel::spirv ||
+                                             model == HostShaderModel::sm6 ||
                                              (model == HostShaderModel::automatic && needs_sm6);
                             if (source && needs_sm6 && !sm6) {
                                 why = "the pipeline needs Shader Model 5 shaders";
                             } else if (source) {
                                 why = "the host's compiler";
-                                shader = sm6 ? compile_sm6(stage, *source)
-                                             : compile_now(stage, *source, false, &why);
+                                shader = compile_now(stage, *source, false, &why, true, true,
+                                                     model_bytecode_format(model, needs_sm6));
                             }
                         });
                         // what the host's compiler turns down as well: it is given the same
@@ -1813,7 +1550,7 @@ std::vector<JournalShader> journal_shaders(const std::filesystem::path &cache,
         }
         const auto name = cache_name(shader.stage, shader.hash, shader.model, shader.signed_inputs,
                                      shader.root, shader.heaps) +
-                          ".dxbc";
+                          model_cache_extension(shader.model);
         if (std::filesystem::exists(cache / name, error)) {
             shader.state = JournalShader::State::made;
         } else if (std::filesystem::exists(cache / (name + ".none"), error)) {
@@ -1857,33 +1594,54 @@ std::string host_shader_note(ShaderStage stage, Bytes container, bool heaps) {
            (found == notes.end() ? "not made" : found->second);
 }
 
-std::span<const std::uint8_t> empty_compute_shader() {
-    static const auto shader = compile(ShaderStage::compute, stand_in(ShaderStage::compute, {}));
-    return shader;
+std::span<const std::uint8_t> empty_compute_shader(BytecodeFormat format) {
+    static std::mutex m;
+    static std::map<BytecodeFormat, std::vector<std::uint8_t>> cached;
+    const std::lock_guard lock(m);
+    if (const auto it = cached.find(format); it != cached.end())
+        return it->second;
+    return cached
+        .emplace(format,
+                 compile(ShaderStage::compute, stand_in(ShaderStage::compute, {}), {}, format))
+        .first->second;
 }
 
-std::span<const std::uint8_t> empty_vertex_shader() {
-    static const auto shader = compile(
-        ShaderStage::vertex, "float4 main() : SV_Position { return float4(0.0, 0.0, 0.0, 0.0); }");
-    return shader;
+std::span<const std::uint8_t> empty_vertex_shader(BytecodeFormat format) {
+    static std::mutex m;
+    static std::map<BytecodeFormat, std::vector<std::uint8_t>> cached;
+    const std::lock_guard lock(m);
+    if (const auto it = cached.find(format); it != cached.end())
+        return it->second;
+    return cached
+        .emplace(format,
+                 compile(ShaderStage::vertex,
+                         "float4 main() : SV_Position { return float4(0.0, 0.0, 0.0, 0.0); }", {},
+                         format))
+        .first->second;
 }
-std::span<const std::uint8_t> empty_pixel_shader() {
-    static const auto shader = compile(ShaderStage::pixel, "void main() {}");
-    return shader;
+
+std::span<const std::uint8_t> empty_pixel_shader(BytecodeFormat format) {
+    static std::mutex m;
+    static std::map<BytecodeFormat, std::vector<std::uint8_t>> cached;
+    const std::lock_guard lock(m);
+    if (const auto it = cached.find(format); it != cached.end())
+        return it->second;
+    return cached.emplace(format, compile(ShaderStage::pixel, "void main() {}", {}, format))
+        .first->second;
 }
 
 std::span<const std::uint8_t> host_shader(ShaderStage stage, Bytes container, HostShaderModel model,
                                           std::span<const PackedInput> packed,
                                           Bytes root_signature) {
-    if (model != HostShaderModel::sm5 && stage != ShaderStage::vertex &&
-        stage != ShaderStage::pixel && stage != ShaderStage::mesh)
+    if (model != HostShaderModel::sm5 && model != HostShaderModel::spirv &&
+        stage != ShaderStage::vertex && stage != ShaderStage::pixel && stage != ShaderStage::mesh)
         return {};
-    // a mesh shader is of the model that has them
-    if (stage == ShaderStage::mesh)
-        model = HostShaderModel::sm6;
-    // a shader that reads the heaps is of the model that has them, whatever is asked
-    if (heap_shaders)
-        model = HostShaderModel::sm6;
+    if (model != HostShaderModel::spirv) {
+        if (stage == ShaderStage::mesh)
+            model = HostShaderModel::sm6;
+        if (heap_shaders)
+            model = HostShaderModel::sm6;
+    }
     return make_host_shader(stage, container, model, packed, root_signature);
 }
 } // namespace xv::runtime::modules

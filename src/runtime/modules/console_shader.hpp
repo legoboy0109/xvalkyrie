@@ -1,4 +1,5 @@
 #pragma once
+#include "shader/compiler.hpp"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +14,7 @@
 // machine code for the console's GPU instead (see docs/research/console-shaders.md). A host
 // shader is made for each one and kept in the shader cache, by the hash of the original.
 namespace xv::runtime::modules {
+using xv::shader::BytecodeFormat;
 // geometry_points, _lines and _triangles: a geometry shader, by what it is given
 enum class ShaderStage {
     vertex,
@@ -38,13 +40,15 @@ std::optional<std::string> console_shader_source(ShaderStage stage,
                                                  std::uint32_t *at = nullptr,
                                                  std::span<const std::uint8_t> root_signature = {});
 // what the host's compiler says against such HLSL, or nothing if it takes it
-std::string console_shader_errors(ShaderStage stage, const std::string &source);
+std::string console_shader_errors(ShaderStage stage, const std::string &source,
+                                  BytecodeFormat format = BytecodeFormat::dxbc);
 // What stops the translation of a compute shader made of these words of machine code and
 // nothing else, or nothing if it is translated. For tools: which instructions are handled.
 // With `compiled`, what is translated is given to the host's compiler too, and what that
 // says against it is the answer. `source` gets the translation.
 std::string console_shader_probe(std::span<const std::uint32_t> words, bool compiled = false,
-                                 std::string *source = nullptr);
+                                 std::string *source = nullptr,
+                                 BytecodeFormat format = BytecodeFormat::dxbc);
 // The HLSL for a vertex or pixel program of a pipeline of the console's cache, which is the
 // machine code alone; `why` says what stops it.
 std::optional<std::string> console_program_source(ShaderStage stage,
@@ -60,19 +64,22 @@ std::vector<std::uint8_t> console_program_shader(ShaderStage stage,
                                                  std::span<const std::uint8_t> root_signature,
                                                  std::span<const std::uint8_t> layout = {},
                                                  std::string *why = nullptr,
-                                                 std::span<const std::uint8_t> records = {});
+                                                 std::span<const std::uint8_t> records = {},
+                                                 BytecodeFormat format = BytecodeFormat::dxbc);
 // A geometry shader that makes the rectangles of a rectangle list: it is given the three
 // corners the title draws as a triangle, and adds the fourth, opposite the first, as the
 // console's GPU does. `vertex` is the pipeline's vertex shader as the host has it, whose
 // outputs it passes on. Empty if none could be made.
 std::span<const std::uint8_t> rectangle_shader(std::span<const std::uint8_t> vertex,
-                                               bool sm50 = false);
-std::span<const std::uint8_t> quad_shader(std::span<const std::uint8_t> vertex, bool sm50 = false);
+                                               bool sm50 = false,
+                                               BytecodeFormat format = BytecodeFormat::dxbc);
+std::span<const std::uint8_t> quad_shader(std::span<const std::uint8_t> vertex, bool sm50 = false,
+                                          BytecodeFormat format = BytecodeFormat::dxbc);
 // the inputs and outputs of a shader, by semantic, for a line of a log
 std::string shader_signature(std::span<const std::uint8_t> container);
 // The host's shader for it, from the cache or made now. It stays where it is for as long
 // as the process runs. Empty if none could be made.
-enum class HostShaderModel { sm5, sm6, automatic };
+enum class HostShaderModel { sm5, sm6, automatic, spirv };
 // An input of a vertex shader that the title's input layout has in the Xbox One's
 // R10G10B10_SNORM_A2_UNORM, by semantic. The host reads those bits unsigned, and the shader
 // made for such a layout makes the three signed again.
@@ -156,9 +163,9 @@ std::optional<std::string> journal_shader_source(const JournalShader &shader, st
 int shader_translator_version();
 // A compute shader that does nothing, for a pipeline whose own shader the host's driver
 // cannot make. Empty if the host's compiler gives none.
-std::span<const std::uint8_t> empty_compute_shader();
+std::span<const std::uint8_t> empty_compute_shader(BytecodeFormat format = BytecodeFormat::dxbc);
 // A vertex shader that puts every vertex at the origin and a pixel shader that writes
 // nothing: a pipeline of the two exists and draws nothing.
-std::span<const std::uint8_t> empty_vertex_shader();
-std::span<const std::uint8_t> empty_pixel_shader();
+std::span<const std::uint8_t> empty_vertex_shader(BytecodeFormat format = BytecodeFormat::dxbc);
+std::span<const std::uint8_t> empty_pixel_shader(BytecodeFormat format = BytecodeFormat::dxbc);
 } // namespace xv::runtime::modules

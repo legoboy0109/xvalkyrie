@@ -40,6 +40,6 @@ class TimerResolution {
     TimerResolution &operator=(const TimerResolution &) = delete;
 
   private:
-    std::uint32_t milliseconds_ = 0;
+    [[maybe_unused]] std::uint32_t milliseconds_ = 0;
 };
 } // namespace xv::host

@@ -118,3 +118,46 @@ TEST_CASE("portable console models and shader probe") {
     CHECK(reason.empty());
     CHECK(hlsl.find("numthreads") != std::string::npos);
 }
+
+TEST_CASE("modular shader bytecode compiler and spirv format") {
+    CHECK(xv::shader::parse_bytecode_format("dxbc") == xv::shader::BytecodeFormat::dxbc);
+    CHECK(xv::shader::parse_bytecode_format("dxil") == xv::shader::BytecodeFormat::dxil);
+    CHECK(xv::shader::parse_bytecode_format("spirv") == xv::shader::BytecodeFormat::spirv);
+    CHECK(xv::shader::parse_bytecode_format("spv") == xv::shader::BytecodeFormat::spirv);
+    CHECK_FALSE(xv::shader::parse_bytecode_format("glsl"));
+    CHECK(xv::shader::bytecode_extension(xv::shader::BytecodeFormat::spirv) == ".spv");
+
+    struct RestoreCompiler {
+        ~RestoreCompiler() { xv::shader::set_compiler_override({}); }
+    } restore;
+
+    xv::shader::BytecodeFormat seen_format = xv::shader::BytecodeFormat::dxbc;
+    xv::shader::ShaderStage seen_stage = xv::shader::ShaderStage::pixel;
+    xv::shader::set_compiler_override(
+        [&](const xv::shader::CompileRequest &req) -> xv::shader::CompileResult {
+            seen_format = req.format;
+            seen_stage = req.stage;
+            if (req.source.find("syntax_error") != std::string_view::npos)
+                return {{}, "error: bad syntax"};
+            // Emit synthetic SPIR-V magic word (0x07230203) when spirv is requested
+            if (req.format == xv::shader::BytecodeFormat::spirv)
+                return {{0x03, 0x02, 0x23, 0x07, 0x00, 0x03, 0x01, 0x00}, {}};
+            return {{'D', 'X', 'B', 'C'}, {}};
+        });
+
+    CHECK(xv::shader::has_compiler(xv::shader::BytecodeFormat::spirv));
+    const std::uint32_t words[] = {0xbf810000u};
+    CHECK(xv::shader::console_shader_probe(words, true, nullptr, xv::shader::BytecodeFormat::spirv)
+              .empty());
+    CHECK(seen_format == xv::shader::BytecodeFormat::spirv);
+    CHECK(seen_stage == xv::shader::ShaderStage::compute);
+
+    const auto spv_standin = xv::shader::empty_vertex_shader(xv::shader::BytecodeFormat::spirv);
+    REQUIRE(spv_standin.size() == 8);
+    CHECK(spv_standin[0] == 0x03);
+    CHECK(spv_standin[3] == 0x07);
+
+    CHECK(xv::shader::console_shader_errors(xv::shader::ShaderStage::pixel, "syntax_error",
+                                            xv::shader::BytecodeFormat::spirv) ==
+          "error: bad syntax");
+}

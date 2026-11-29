@@ -71,10 +71,11 @@ const std::string_view commands =
     "  xvboot bind FILE                 show where each import would bind; never runs it\n"
     "  xvboot properties FILE           all of that in one report, as the window shows it\n"
     "  xvboot modules durango|scarlett  the console modules and functions implemented here\n"
-    "  xvboot shader-probe              what stops the translation of the shader code on each\n"
+    "  xvboot shader-probe [--compile] [--spirv]\n"
+    "                                   what stops the translation of the shader code on each\n"
     "                                   line of the input, as hexadecimal words\n"
     "  xvboot shader-source FILE        the HLSL made for one of the shaders of such a folder\n"
-    "  xvboot shader-corpus FOLDER [--compile]\n"
+    "  xvboot shader-corpus FOLDER [--compile] [--spirv]\n"
     "                                   how many of the shaders a run left there with\n"
     "                                   XV_SHADER_CODE are translated, and what stops the rest;\n"
     "                                   with --compile, the host's compiler is asked as well\n"
@@ -188,7 +189,17 @@ std::optional<int> run(const std::vector<std::string> &args) {
         }
         return source ? 0 : 1;
     }
-    if ((argc == 2 || (argc == 3 && args[2] == "--compile")) && command == "shader-probe") {
+    if (command == "shader-probe" && argc >= 2 && argc <= 4) {
+        bool compile_flag = false;
+        auto format = shader::BytecodeFormat::dxbc;
+        for (std::size_t i = 2; i < argc; ++i) {
+            if (args[i] == "--compile")
+                compile_flag = true;
+            else if (args[i] == "--spirv")
+                format = shader::BytecodeFormat::spirv;
+            else
+                return std::nullopt;
+        }
         auto report = nlohmann::json::array();
         for (std::string line; std::getline(std::cin, line);) {
             std::vector<std::uint32_t> words;
@@ -199,12 +210,22 @@ std::optional<int> run(const std::vector<std::string> &args) {
                     break;
                 words.push_back(static_cast<std::uint32_t>(std::stoul(line.substr(at), &used, 16)));
             }
-            report.push_back(shader::console_shader_probe(words, argc == 3));
+            report.push_back(shader::console_shader_probe(words, compile_flag, nullptr, format));
         }
         std::cout << report.dump() << '\n';
         return 0;
     }
-    if ((argc == 3 || (argc == 4 && args[3] == "--compile")) && command == "shader-corpus") {
+    if (command == "shader-corpus" && argc >= 3 && argc <= 5) {
+        bool compile_flag = false;
+        auto format = shader::BytecodeFormat::dxbc;
+        for (std::size_t i = 3; i < argc; ++i) {
+            if (args[i] == "--compile")
+                compile_flag = true;
+            else if (args[i] == "--spirv")
+                format = shader::BytecodeFormat::spirv;
+            else
+                return std::nullopt;
+        }
         std::map<std::string, std::vector<std::string>> stopped;
         std::map<std::string, std::uint32_t> where;
         std::size_t translated = 0, shaders = 0;
@@ -225,8 +246,8 @@ std::optional<int> run(const std::vector<std::string> &args) {
             const auto bytes = host::read_snapshot(entry.path(), 64 * 1024 * 1024);
             const auto source = shader::console_shader_source(
                 stage, bytes, &why, &at, pipeline_root_signature(entry.path()));
-            if (source && argc == 4) {
-                why = shader::console_shader_errors(stage, *source);
+            if (source && compile_flag) {
+                why = shader::console_shader_errors(stage, *source, format);
                 if (const auto error = why.find("error"); error != std::string::npos)
                     why = why.substr(error);
                 why = why.substr(0, why.find('\n'));
@@ -314,17 +335,18 @@ std::optional<int> run(const std::vector<std::string> &args) {
         throw std::runtime_error("pipeline-warm requires the Windows Direct3D 12 runtime");
 #endif
     }
-    if (argc == 3 && command == "shader-host") {
+    if ((argc == 3 || (argc == 4 && args[3] == "--spirv")) && command == "shader-host") {
         const auto file = utf8_path(args[2]);
         const auto name = path_utf8(file.stem());
         const auto stage = name.ends_with('v')   ? shader::ShaderStage::vertex
                            : name.ends_with('p') ? shader::ShaderStage::pixel
                            : name.ends_with('m') ? shader::ShaderStage::mesh
                                                  : shader::ShaderStage::compute;
+        const auto model = argc == 4                            ? shader::HostShaderModel::spirv
+                           : stage == shader::ShaderStage::mesh ? shader::HostShaderModel::sm6
+                                                                : shader::HostShaderModel::sm5;
         const auto made =
-            shader::host_shader(stage, host::read_snapshot(file, 64 * 1024 * 1024),
-                                stage == shader::ShaderStage::mesh ? shader::HostShaderModel::sm6
-                                                                   : shader::HostShaderModel::sm5);
+            shader::host_shader(stage, host::read_snapshot(file, 64 * 1024 * 1024), model);
         std::cout << made.size() << " bytes, "
                   << shader::host_shader_note(stage, host::read_snapshot(file, 64 << 20)) << '\n';
         return made.empty() ? 1 : 0;
