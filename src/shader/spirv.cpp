@@ -1,5 +1,5 @@
 #include "shader/spirv.hpp"
-#include "runtime/modules/console_shader.hpp"
+#include "shader/console_shader.hpp"
 #include <array>
 #include <bit>
 #include <cstring>

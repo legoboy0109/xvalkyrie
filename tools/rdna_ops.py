@@ -6,7 +6,7 @@ handed to LLVM's disassembler for the console GPU's instruction set; what it
 names goes into the table. Needs `llvm-mc` (LLVM 14 or later, with the AMDGPU
 target).
 
-    python tools/rdna_ops.py > src/runtime/modules/console_shader_rdna_ops.inc
+    python tools/rdna_ops.py > src/shader/console_shader_rdna_ops.inc
     python tools/rdna_ops.py --llvm-mc "wsl llvm-mc-18" --check
 """
 import argparse
@@ -17,7 +17,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-TABLE = ROOT / "src/runtime/modules/console_shader_rdna_ops.inc"
+TABLE = ROOT / "src/shader/console_shader_rdna_ops.inc"
 CPU = "gfx1013"
 
 V1, V2, V3, S1, S2, S3 = 0x101, 0x102, 0x103, 1, 2, 3

@@ -3,8 +3,8 @@
 add_library(xv_shader STATIC
   compiler.cpp
   spirv.cpp
-  ${PROJECT_SOURCE_DIR}/src/runtime/modules/console_shader.cpp
-  ${PROJECT_SOURCE_DIR}/src/runtime/modules/console_shader_rdna.cpp)
+  console_shader.cpp
+  console_shader_rdna.cpp)
 target_include_directories(xv_shader PUBLIC ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(xv_shader PRIVATE xv_options xv_core xv_host ${CMAKE_DL_LIBS} Threads::Threads)
 if(XV_PCH)

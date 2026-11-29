@@ -1,6 +1,6 @@
 #include "core/target.hpp"
 #include "runtime/common/runtime.hpp"
-#include "runtime/modules/kernel.hpp"
+#include "runtime/libs/kernelx/kernelx.hpp"
 #include <catch2/catch.hpp>
 #include <windows.h>
 

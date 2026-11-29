@@ -8,7 +8,15 @@
 #include <vector>
 
 namespace xv::runtime::modules {
-enum class ShaderStage;
+enum class ShaderStage {
+    vertex,
+    pixel,
+    compute,
+    geometry_points,
+    geometry_lines,
+    geometry_triangles,
+    mesh
+};
 }
 
 namespace xv::shader {

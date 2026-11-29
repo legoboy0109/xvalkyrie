@@ -11,9 +11,9 @@
 #include "launcher/launch.hpp"
 #include "launcher/library.hpp"
 #include "runtime/console.hpp"
-#include "runtime/modules/achievements.hpp"
-#include "runtime/modules/console_shader.hpp"
-#include "runtime/modules/watchdog.hpp"
+#include "runtime/libs/kernelx/kernelx_watchdog.hpp"
+#include "runtime/libs/winhttp/winhttp_achievements.hpp"
+#include "shader/console_shader.hpp"
 #include <algorithm>
 #include <cctype>
 #include <chrono>

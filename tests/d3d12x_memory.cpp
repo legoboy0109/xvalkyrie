@@ -1,5 +1,5 @@
 #include "d3d12x_title.hpp"
-#include "runtime/modules/memory.hpp"
+#include "runtime/libs/xmem/xmem.hpp"
 
 #include <array>
 #include <cstddef>

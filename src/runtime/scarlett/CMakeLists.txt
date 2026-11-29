@@ -1,2 +1,2 @@
 add_library(xv_runtime_scarlett runtime.cpp)
-target_link_libraries(xv_runtime_scarlett PRIVATE xv_options xv_runtime_common xv_runtime_modules)
+target_link_libraries(xv_runtime_scarlett PRIVATE xv_options xv_runtime_common xv_runtime_libs)

@@ -1,7 +1,7 @@
 #define NOMINMAX
-#include "runtime/modules/xg.hpp"
 #include "runtime/common/runtime.hpp"
-#include "runtime/modules/texture_layout.hpp"
+#include "runtime/libs/xg_x/xg_x.hpp"
+#include "runtime/libs/xg_x/xg_x_layout.hpp"
 #include <catch2/catch.hpp>
 #include <cstdint>
 #include <cstdlib>

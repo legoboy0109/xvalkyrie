@@ -1,6 +1,6 @@
 #include "host/threading.hpp"
 #include "runtime/common/runtime.hpp"
-#include "runtime/modules/kernel.hpp"
+#include "runtime/libs/kernelx/kernelx.hpp"
 #include <algorithm>
 #include <array>
 #include <catch2/catch.hpp>

@@ -1,5 +1,5 @@
-#include "runtime/modules/console_shader.hpp"
-#include "runtime/modules/console_shader_rdna.hpp"
+#include "shader/console_shader.hpp"
+#include "shader/console_shader_rdna.hpp"
 #include <catch2/catch.hpp>
 #include <cctype>
 #include <chrono>

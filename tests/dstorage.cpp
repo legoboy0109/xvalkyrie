@@ -1,7 +1,7 @@
-#include "runtime/modules/dstorage.hpp"
 #include "runtime/common/runtime.hpp"
-#include "runtime/modules/bcpack.hpp"
-#include "runtime/modules/memory.hpp"
+#include "runtime/libs/dstorage_xs/dstorage_xs.hpp"
+#include "runtime/libs/xg_x/xg_x_bcpack.hpp"
+#include "runtime/libs/xmem/xmem.hpp"
 #include <algorithm>
 #include <catch2/catch.hpp>
 #include <cstdint>

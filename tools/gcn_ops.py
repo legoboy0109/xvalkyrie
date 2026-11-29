@@ -6,7 +6,7 @@ instruction the Series table names is written out as LLVM prints it for the Seri
 assembled for the Xbox One's, and what comes out says which opcode it has there. Needs
 `llvm-mc` (LLVM 14 or later, with the AMDGPU target).
 
-    python tools/gcn_ops.py --llvm-mc "wsl llvm-mc-18" > src/runtime/modules/console_shader_gcn_ops.inc
+    python tools/gcn_ops.py --llvm-mc "wsl llvm-mc-18" > src/shader/console_shader_gcn_ops.inc
 """
 import argparse
 import re

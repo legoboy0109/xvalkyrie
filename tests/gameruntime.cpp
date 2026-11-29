@@ -1,7 +1,7 @@
-#include "runtime/modules/gameruntime.hpp"
 #include "runtime/common/runtime.hpp"
-#include "runtime/modules/achievements.hpp"
-#include "runtime/modules/gameruntime/gameruntime.hpp"
+#include "runtime/libs/winhttp/winhttp_achievements.hpp"
+#include "runtime/libs/xgameruntime/xgameruntime.hpp"
+#include "runtime/libs/xgameruntime/xgameruntime_internal.hpp"
 #include <catch2/catch.hpp>
 #include <cstring>
 #include <ctime>

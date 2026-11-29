@@ -1,8 +1,8 @@
 // Catch2's listener interfaces, for DebugLayer
 #define CATCH_CONFIG_EXTERNAL_INTERFACES
-#include "runtime/modules/d3d12x.hpp"
 #include "runtime/common/runtime.hpp"
-#include "runtime/modules/d3d12x/internal.hpp"
+#include "runtime/libs/d3d12_x/d3d12_x.hpp"
+#include "runtime/libs/d3d12_x/d3d12_x_internal.hpp"
 #include <catch2/catch.hpp>
 #include <windows.h>
 

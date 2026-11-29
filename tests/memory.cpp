@@ -1,5 +1,5 @@
-#include "runtime/modules/memory.hpp"
 #include "runtime/common/runtime.hpp"
+#include "runtime/libs/xmem/xmem.hpp"
 #include <catch2/catch.hpp>
 #include <windows.h>
 

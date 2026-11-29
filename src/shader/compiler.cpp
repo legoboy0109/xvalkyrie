@@ -1,7 +1,7 @@
 #include "shader/compiler.hpp"
 #include "core/settings.hpp"
 #include "host/files.hpp"
-#include "runtime/modules/console_shader.hpp"
+#include "shader/console_shader.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>

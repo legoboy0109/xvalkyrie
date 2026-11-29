@@ -4,7 +4,7 @@
 #include "formats/pe/inspect.hpp"
 #include "host/files.hpp"
 #include "loader/image.hpp"
-#include "runtime/modules/console_shader.hpp"
+#include "shader/console_shader.hpp"
 #include <algorithm>
 #include <map>
 #include <nlohmann/json.hpp>

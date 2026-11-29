@@ -1,4 +1,4 @@
-#include "runtime/modules/placement.hpp"
+#include "runtime/libs/xmem/xmem_placement.hpp"
 #include <atomic>
 #include <catch2/catch.hpp>
 #include <cstddef>

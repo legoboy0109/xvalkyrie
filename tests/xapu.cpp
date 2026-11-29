@@ -1,5 +1,5 @@
 #include "runtime/common/runtime.hpp"
-#include "runtime/modules/acphal.hpp"
+#include "runtime/libs/acphal/acphal.hpp"
 #include <algorithm>
 #include <catch2/catch.hpp>
 #include <cmath>
