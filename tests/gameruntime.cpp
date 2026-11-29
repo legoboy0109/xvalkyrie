@@ -417,6 +417,30 @@ TEST_CASE("every chunk of the package is installed") {
     REQUIRE(call<HRESULT, const char *, std::uint32_t *>("XPackage", "XPackageGetPackageKind",
                                                          "package", &kind) == S_OK);
     CHECK(kind == 0);
+
+    char pkg_id[33];
+    std::memset(pkg_id, 'x', sizeof pkg_id);
+    REQUIRE(call<HRESULT, std::size_t, char *>("XPackage",
+                                               "XPackageGetCurrentProcessPackageIdentifier",
+                                               sizeof pkg_id, pkg_id) == S_OK);
+    CHECK(std::strlen(pkg_id) <= 32);
+
+    void *mount = nullptr;
+    REQUIRE(call<HRESULT, const char *, void **>("XPackage", "XPackageMount", pkg_id, &mount) ==
+            S_OK);
+    char mounted_id[33] = {};
+    REQUIRE(call<HRESULT, void *, std::size_t, char *>("XPackage", "XPackageGetIdentifier", mount,
+                                                       sizeof mounted_id, mounted_id) == S_OK);
+    CHECK(std::string_view(mounted_id) == pkg_id);
+    call<void, void *>("XPackage", "XPackageCloseMountHandle", mount);
+
+    std::uint64_t space[4] = {9, 9, 9, 9};
+    REQUIRE(call<HRESULT, std::uint64_t *>("XPersistentLocalStorage",
+                                           "XPersistentLocalStorageGetSpaceInfo", space) == S_OK);
+    CHECK(space[0] > 0);
+    CHECK(space[1] == space[0]);
+    CHECK(space[2] == 0);
+    CHECK(space[3] == space[0]);
 }
 
 TEST_CASE("a networking limit is what the title set it to") {

@@ -16,7 +16,8 @@
 namespace xv::runtime::modules {
 namespace {
 using Slot = void *;
-constexpr std::uint32_t kind_gamepad = 0x00040000, kind_controller = 0x0000000e,
+constexpr std::uint32_t kind_controller = 0x0000000e, kind_keyboard = 0x00000010,
+                        kind_mouse = 0x00000020, kind_gamepad = 0x00040000,
                         kind_ui_navigation = 0x01000000;
 constexpr HRESULT reading_not_found = static_cast<HRESULT>(0x838A0003),
                   device_not_found = static_cast<HRESULT>(0x838A0002);
@@ -49,9 +50,9 @@ HRESULT WINAPI query(Object *self, const GUID *, void **object) {
 ULONG WINAPI reference(Object *) { return 1; }
 
 constexpr char device_name[] = "IGameInputDevice", reading_name[] = "IGameInputReading",
-               input_name[] = "IGameInput";
-Slot device_vtable[24], reading_vtable[32], input_vtable[32];
-Object device{device_vtable}, input{input_vtable};
+               input_name[] = "IGameInput", dispatcher_name[] = "IGameInputDispatcher";
+Slot device_vtable[24], reading_vtable[32], input_vtable[32], dispatcher_vtable[8];
+Object device{device_vtable}, input{input_vtable}, dispatcher{dispatcher_vtable};
 
 // GameInputDeviceInfo, as far as a title looks to tell a gamepad: an Xbox controller of the
 // Xbox One family that reads as a gamepad and has the four rumble motors. The rest (reports,
@@ -87,7 +88,24 @@ DeviceInfo device_info{sizeof(DeviceInfo),
                        {}};
 const void *WINAPI get_device_info(Object *) { return &device_info; }
 std::uint32_t WINAPI get_device_status(Object *) { return device_connected; }
-void WINAPI set_rumble(Object *, const void *) {}
+struct BatteryState {
+    float charge_rate, max_charge_rate, remaining_capacity, full_charge_capacity;
+    std::int32_t status;
+};
+static_assert(sizeof(BatteryState) == 20);
+void WINAPI get_battery_state(Object *, BatteryState *state) {
+    if (state)
+        *state = {0.f, 0.f, 1.f, 1.f, 2};
+}
+struct RumbleParams {
+    float low_frequency, high_frequency, left_trigger, right_trigger;
+};
+void WINAPI set_rumble(Object *, const RumbleParams *params) {
+    if (params)
+        input::set_rumble(params->low_frequency, params->high_frequency);
+    else
+        input::set_rumble(0.f, 0.f);
+}
 
 // One reading: the state at the moment it was asked for
 struct Reading {
@@ -110,7 +128,7 @@ ULONG WINAPI reading_release(Reading *self) {
         delete self;
     return left;
 }
-std::uint32_t WINAPI reading_kind(Reading *) { return kind_gamepad; }
+std::uint32_t WINAPI reading_kind(Reading *) { return kind_gamepad | kind_ui_navigation; }
 std::uint64_t WINAPI reading_sequence(Reading *self, std::uint32_t) { return self->sequence; }
 std::uint64_t WINAPI reading_timestamp(Reading *self) { return self->timestamp; }
 void WINAPI reading_device(Reading *, Object **out) {
@@ -118,6 +136,7 @@ void WINAPI reading_device(Reading *, Object **out) {
         *out = &device;
 }
 std::uint32_t WINAPI no_count(Reading *) { return 0; }
+std::uint32_t WINAPI no_array_state(Reading *, std::uint32_t, void *) { return 0; }
 // GameInputGamepadState: the buttons two bits lower than the emulated gamepad has them
 struct GamepadState {
     std::uint32_t buttons;
@@ -131,6 +150,59 @@ bool WINAPI reading_gamepad(Reading *self, GamepadState *state) {
               read.left_y,       read.right_x,      read.right_y};
     return true;
 }
+bool WINAPI reading_ui_navigation(Reading *self, std::uint32_t *buttons_out) {
+    if (!buttons_out)
+        return false;
+    const auto &read = self->state;
+    std::uint32_t nav = 0;
+    if (read.buttons & input::menu)
+        nav |= 0x00000001;
+    if (read.buttons & input::view)
+        nav |= 0x00000002;
+    if (read.buttons & input::a)
+        nav |= 0x00000004;
+    if (read.buttons & input::b)
+        nav |= 0x00000008;
+    if ((read.buttons & input::dpad_up) || read.left_y > 0.5f)
+        nav |= 0x00000010;
+    if ((read.buttons & input::dpad_down) || read.left_y < -0.5f)
+        nav |= 0x00000020;
+    if ((read.buttons & input::dpad_left) || read.left_x < -0.5f)
+        nav |= 0x00000040;
+    if ((read.buttons & input::dpad_right) || read.left_x > 0.5f)
+        nav |= 0x00000080;
+    if (read.buttons & input::x)
+        nav |= 0x00000100;
+    if (read.buttons & input::y)
+        nav |= 0x00000200;
+    if (read.left_trigger > 0.5f)
+        nav |= 0x00001000;
+    if (read.right_trigger > 0.5f)
+        nav |= 0x00002000;
+    if (read.buttons & input::left_shoulder)
+        nav |= 0x00004000;
+    if (read.buttons & input::right_shoulder)
+        nav |= 0x00008000;
+    if (read.right_y > 0.5f)
+        nav |= 0x00010000;
+    if (read.right_y < -0.5f)
+        nav |= 0x00020000;
+    if (read.right_x < -0.5f)
+        nav |= 0x00040000;
+    if (read.right_x > 0.5f)
+        nav |= 0x00080000;
+    *buttons_out = nav;
+    return true;
+}
+struct MouseState {
+    std::uint32_t buttons;
+    std::int64_t x, y, wheel_x, wheel_y;
+};
+bool WINAPI reading_mouse(Reading *, MouseState *state) {
+    if (state)
+        *state = {};
+    return false;
+}
 bool WINAPI no_state(Reading *, void *) { return false; }
 
 std::atomic<std::uint64_t> sequence{0};
@@ -138,7 +210,8 @@ HRESULT WINAPI current_reading(Object *, std::uint32_t kind, Object *wanted, Rea
     if (!reading)
         return E_POINTER;
     *reading = nullptr;
-    if (!(kind & (kind_gamepad | kind_controller)) || (wanted && wanted != &device))
+    if (!(kind & (kind_gamepad | kind_controller | kind_ui_navigation)) ||
+        (wanted && wanted != &device))
         return reading_not_found;
     *reading = new Reading{reading_vtable, 1, input::poll(), ++sequence, now()};
     return S_OK;
@@ -186,6 +259,28 @@ HRESULT WINAPI register_other_callback(Object *, Object *, void *, void *, std::
 void WINAPI stop_callback(Object *, std::uint64_t) {}
 bool WINAPI unregister_callback(Object *, std::uint64_t, std::uint64_t) { return true; }
 void WINAPI set_focus_policy(Object *, std::uint32_t) {}
+void WINAPI sync_noop(Object *) {}
+void WINAPI sync_state_noop(Object *, bool) {}
+bool WINAPI dispatcher_dispatch(Object *, std::uint64_t) { return false; }
+HRESULT WINAPI dispatcher_open_wait_handle(Object *, HANDLE *handle) {
+    if (!handle)
+        return E_POINTER;
+    *handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    return *handle ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+}
+HRESULT WINAPI create_dispatcher(Object *, Object **out) {
+    if (!out)
+        return E_POINTER;
+    *out = &dispatcher;
+    return S_OK;
+}
+HRESULT WINAPI create_aggregate_device(Object *, std::uint32_t kind, Object **out) {
+    if (!out)
+        return E_POINTER;
+    const bool supported = (kind & (kind_gamepad | kind_controller | kind_ui_navigation)) != 0;
+    *out = supported ? &device : nullptr;
+    return supported ? S_OK : device_not_found;
+}
 HRESULT WINAPI find_device_from_id(Object *, const std::uint8_t *id, Object **out) {
     if (!id || !out)
         return E_POINTER;
@@ -201,13 +296,19 @@ void build() {
     fill<device_name>(device_vtable, std::make_index_sequence<24>{});
     fill<reading_name>(reading_vtable, std::make_index_sequence<32>{});
     fill<input_name>(input_vtable, std::make_index_sequence<32>{});
-    for (auto *vtable : {device_vtable, input_vtable}) {
+    fill<dispatcher_name>(dispatcher_vtable, std::make_index_sequence<8>{});
+    for (auto *vtable : {device_vtable, input_vtable, dispatcher_vtable}) {
         vtable[0] = slot(&query);
         vtable[1] = vtable[2] = slot(&reference);
     }
     device_vtable[3] = slot(&get_device_info);
     device_vtable[4] = slot(&get_device_status);
+    device_vtable[5] = slot(&get_battery_state);
     device_vtable[10] = slot(&set_rumble);
+    device_vtable[11] = slot(&sync_state_noop);
+    device_vtable[12] = slot(&sync_noop);
+    dispatcher_vtable[3] = slot(&dispatcher_dispatch);
+    dispatcher_vtable[4] = slot(&dispatcher_open_wait_handle);
     reading_vtable[0] = slot(&query);
     reading_vtable[1] = slot(&reading_add_ref);
     reading_vtable[2] = slot(&reading_release);
@@ -217,9 +318,13 @@ void build() {
     reading_vtable[6] = slot(&reading_device);
     for (const std::size_t count : {8, 10, 12, 14, 17})
         reading_vtable[count] = slot(&no_count);
-    for (const std::size_t state : {16, 19, 20, 21, 23, 24})
+    for (const std::size_t array_state : {9, 11, 13, 15, 18})
+        reading_vtable[array_state] = slot(&no_array_state);
+    reading_vtable[16] = slot(&reading_mouse);
+    for (const std::size_t state : {19, 20, 21, 23})
         reading_vtable[state] = slot(&no_state);
     reading_vtable[22] = slot(&reading_gamepad);
+    reading_vtable[24] = slot(&reading_ui_navigation);
     input_vtable[3] = slot(&current_timestamp);
     input_vtable[4] = slot(&current_reading);
     input_vtable[5] = input_vtable[6] = slot(&other_reading);
@@ -228,6 +333,8 @@ void build() {
     input_vtable[10] = input_vtable[11] = slot(&register_other_callback);
     input_vtable[12] = slot(&stop_callback);
     input_vtable[13] = slot(&unregister_callback);
+    input_vtable[14] = slot(&create_dispatcher);
+    input_vtable[15] = slot(&create_aggregate_device);
     input_vtable[16] = slot(&find_device_from_id);
     input_vtable[21] = slot(&set_focus_policy);
 }

@@ -558,3 +558,87 @@ TEST_CASE("xg_xs.dll picks a texture's mode where its description names none") {
     CHECK(bytes(0) == bytes(0x100 | gfx10::sw_4kb_s));
     CHECK(bytes(1) == bytes(0x100 | gfx10::sw_linear));
 }
+
+TEST_CASE("xg_x.dll and xg_xs.dll linear fallback align vtable slots and CopyFromSubresource ABI") {
+    xv::runtime::Registry durango_reg, scarlett_reg;
+    install_xg(durango_reg, "xg_x.dll");
+    install_xg(scarlett_reg, "xg_xs.dll");
+
+    using OptimalTileMode = UINT(WINAPI *)(UINT, UINT, UINT, UINT, UINT, UINT, UINT, UINT);
+    auto *const optimal =
+        reinterpret_cast<OptimalTileMode>(durango_reg.find("xg_x.dll", "XGComputeOptimalTileMode"));
+    REQUIRE(optimal != nullptr);
+    CHECK(optimal(3, DXGI_FORMAT_R8G8B8A8_UNORM, 256, 256, 1, 1, 8, 0) == 8);
+
+    using CreateComputer = std::int32_t(WINAPI *)(const D3D12_RESOURCE_DESC *, void **);
+    auto *const create_gen8 =
+        reinterpret_cast<CreateComputer>(durango_reg.find("xg_x.dll", "XGCreateTextureComputer"));
+    auto *const create_gen9 =
+        reinterpret_cast<CreateComputer>(scarlett_reg.find("xg_xs.dll", "XGCreateTextureComputer"));
+    REQUIRE((create_gen8 && create_gen9));
+
+    // R32G32B32_FLOAT hits the linear fallback computer on xg_xs.dll too
+    const auto d = resource(16, 8, 2, DXGI_FORMAT_R32G32B32_FLOAT, 0x105);
+    void *c8 = nullptr, *c9 = nullptr;
+    REQUIRE(create_gen8(&d, &c8) == 0);
+    REQUIRE(create_gen9(&d, &c9) == 0);
+
+    using SizeFn = std::uint64_t(WINAPI *)(void *);
+    using MipFn = std::uint64_t(WINAPI *)(void *, UINT, UINT);
+    using CoordFn = std::int32_t(WINAPI *)(void *, std::uint64_t, UINT *, UINT *, std::uint64_t *,
+                                           UINT *, UINT *, UINT *);
+    using IntoFn = std::int32_t(WINAPI *)(void *, void *, UINT, UINT, const void *, UINT, UINT);
+    using FromGen8Fn = std::int32_t(WINAPI *)(void *, void *, UINT, UINT, const void *, UINT, UINT);
+    using FromGen9Fn =
+        std::int32_t(WINAPI *)(void *, void *, UINT, UINT, UINT, const void *, UINT, UINT);
+    using IsTiledFn = bool(WINAPI *)(void *);
+
+    CHECK(slot<SizeFn>(c8, 4)(c8) == 0x10000);
+    CHECK(slot<SizeFn>(c9, 4)(c9) == 0x10000);
+    CHECK(slot<MipFn>(c8, 5)(c8, 0, 1) == 16 * 8 * 12);
+    CHECK(slot<MipFn>(c9, 5)(c9, 0, 1) == 16 * 8 * 12);
+    CHECK_FALSE(slot<IsTiledFn>(c8, 12)(c8));
+    CHECK_FALSE(slot<IsTiledFn>(c9, 12)(c9));
+
+    UINT plane = 9, mip_idx = 9, y = 9, slice = 9, sample = 9;
+    std::uint64_t x = 9;
+    REQUIRE(slot<CoordFn>(c8, 7)(c8, 16 * 12 + 3 * 12, &plane, &mip_idx, &x, &y, &slice, &sample) ==
+            0);
+    CHECK(plane == 0);
+    CHECK(mip_idx == 0);
+    CHECK(x == 3);
+    CHECK(y == 1);
+
+    std::vector<std::uint8_t> src(16 * 8 * 12), res(8192), dst8(src.size()), dst9(src.size());
+    for (std::size_t i = 0; i < src.size(); ++i)
+        src[i] = static_cast<std::uint8_t>(i * 3 + 1);
+    REQUIRE(slot<IntoFn>(c8, 8)(c8, res.data(), 0, 0, src.data(), 16 * 12, 0) == 0);
+    REQUIRE(slot<FromGen8Fn>(c8, 9)(c8, dst8.data(), 0, 0, res.data(), 16 * 12, 0) == 0);
+    REQUIRE(slot<FromGen9Fn>(c9, 9)(c9, dst9.data(), 0, 0, 0, res.data(), 16 * 12, 0) == 0);
+    CHECK(dst8 == src);
+    CHECK(dst9 == src);
+
+    CHECK(slot<Release>(c8, 1)(c8) == 0);
+    CHECK(slot<Release>(c9, 1)(c9) == 0);
+
+    using InitFn = HRESULT(__cdecl *)();
+    auto *const init_lib =
+        reinterpret_cast<InitFn>(scarlett_reg.find("xg_xs.dll", "XGInitializeLibrary"));
+    auto *const term_lib =
+        reinterpret_cast<InitFn>(scarlett_reg.find("xg_xs.dll", "XGTerminateLibrary"));
+    REQUIRE((init_lib && term_lib));
+    term_lib();
+    CHECK(init_lib() == S_OK);
+    CHECK(init_lib() == S_FALSE);
+    CHECK(term_lib() == S_OK);
+    CHECK(term_lib() == S_FALSE);
+
+    using CreateBvhFn = HRESULT(__cdecl *)(void **);
+    auto *const create_bvh =
+        reinterpret_cast<CreateBvhFn>(scarlett_reg.find("xg_xs.dll", "XGCreateBVHComputer"));
+    REQUIRE(create_bvh != nullptr);
+    void *bvh = nullptr;
+    REQUIRE(create_bvh(&bvh) == S_OK);
+    REQUIRE(bvh != nullptr);
+    CHECK(slot<Release>(bvh, 2)(bvh) == 0);
+}

@@ -779,6 +779,24 @@ HRESULT STDMETHODCALLTYPE create_placed_resource_x_layout(ID3D12Device *self, st
                                                           UINT layout,
                                                           const D3D12_CLEAR_VALUE *clear,
                                                           REFIID iid, void **resource);
+HRESULT STDMETHODCALLTYPE create_placed_resource_2(ID3D12Device *self, ID3D12Heap *heap,
+                                                   UINT64 offset, const D3D12_RESOURCE_DESC *desc,
+                                                   UINT layout, const D3D12_CLEAR_VALUE *clear,
+                                                   UINT, const DXGI_FORMAT *, REFIID iid,
+                                                   void **resource);
+HRESULT STDMETHODCALLTYPE create_reserved_resource_2(ID3D12Device *self,
+                                                     const D3D12_RESOURCE_DESC *desc, UINT layout,
+                                                     const D3D12_CLEAR_VALUE *clear, void *, UINT,
+                                                     const DXGI_FORMAT *, REFIID iid,
+                                                     void **resource);
+HRESULT STDMETHODCALLTYPE create_component_placed_resource_x2(
+    ID3D12Device *self, const std::uint64_t *addresses, const D3D12_RESOURCE_DESC *desc,
+    UINT layout, const D3D12_CLEAR_VALUE *clear, REFIID iid, void **resource);
+void STDMETHODCALLTYPE create_sampler_2(ID3D12Device *self, const D3D12_SAMPLER_DESC *desc,
+                                        Handle handle);
+HRESULT STDMETHODCALLTYPE create_command_queue_1(ID3D12Device *self,
+                                                 const D3D12_COMMAND_QUEUE_DESC *desc, REFIID,
+                                                 REFIID iid, void **queue);
 HRESULT STDMETHODCALLTYPE create_committed_resource_layout(
     ID3D12Device *self, const D3D12_HEAP_PROPERTIES *heap, D3D12_HEAP_FLAGS flags,
     const D3D12_RESOURCE_DESC *desc, UINT layout, const D3D12_CLEAR_VALUE *clear, void *, UINT,
@@ -1102,9 +1120,10 @@ struct ListProxy {
     std::atomic<ULONG> references;
     ID3D12Resource *target = nullptr; // bound last, for XV_D3D_PROBE's draw counts
     const void *graphics_root = nullptr, *compute_root = nullptr;
-    ID3D12DescriptorHeap *heaps[2]{};        // the host's, as bound: views, then samplers
-    UINT topology = 0;                       // as the title set it, the console's own included
-    D3D12_INDEX_BUFFER_VIEW indices{};       // the title's, to put back after a quad draw
+    ID3D12DescriptorHeap *heaps[2]{};  // the host's, as bound: views, then samplers
+    UINT topology = 0;                 // as the title set it, the console's own included
+    D3D12_INDEX_BUFFER_VIEW indices{}; // the title's, to put back after a quad draw
+    std::uint64_t title_index_address = 0;
     ID3D12PipelineState *pipeline = nullptr; // set last, the host's
     // the title's pipeline set last has none of the host's: what it draws or computes is left out
     bool no_pipeline = false;
@@ -1125,6 +1144,11 @@ struct ListProxy {
     UINT vertex_calls = 0;
     bool legacy_barriers = false; // Barrier as on a host without enhanced barriers
     bool waits_memory = false;    // it has a Wait32BitValueX or Wait64BitValueX
+    struct MemoryWait {
+        std::uint64_t address = 0, value = 0;
+    };
+    std::vector<MemoryWait> memory_waits;
+    std::vector<std::uint64_t> memory_writes;
     // the host's driver faulted on what it was given: the list is not executed, as the host
     // drops the device for it
     bool broken = false;
@@ -1185,7 +1209,7 @@ struct DecodedFeedback {
 };
 extern std::mutex decoded_feedback_mutex;
 extern std::map<ID3D12Resource *, DecodedFeedback> decoded_feedback;
-bool copy_feedback_map(List *host, const D3D12_TEXTURE_COPY_LOCATION *target,
+bool copy_feedback_map(void *self, List *host, const D3D12_TEXTURE_COPY_LOCATION *target,
                        const D3D12_TEXTURE_COPY_LOCATION *source);
 bool foreign_footprint(const D3D12_TEXTURE_COPY_LOCATION *footprint,
                        const D3D12_TEXTURE_COPY_LOCATION *texture);

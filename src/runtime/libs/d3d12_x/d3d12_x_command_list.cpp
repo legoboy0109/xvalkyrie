@@ -108,11 +108,14 @@ HRESULT STDMETHODCALLTYPE list_query(void *self, REFIID iid, void **object) {
         0x55050859, 0x4024, 0x474c, {0x98, 0xcf, 0x64, 0x5b, 0x51, 0xdc, 0x48, 0x74}};
     static constexpr GUID kit_list6{
         0xc3827890, 0x4024, 0x474c, {0x98, 0xcf, 0x64, 0x5b, 0x51, 0xdc, 0x48, 0x74}};
+    static constexpr GUID kit_list8{
+        0xee936ef9, 0x599d, 0x4d28, {0x93, 0x8e, 0x23, 0xc4, 0xad, 0x05, 0xce, 0x51}};
     const auto &host_iid = iid == kit_list5   ? __uuidof(ID3D12GraphicsCommandList5)
                            : iid == kit_list6 ? __uuidof(ID3D12GraphicsCommandList6)
                                               : iid;
     bool ours = is_any<IUnknown, ID3D12Object, ID3D12DeviceChild, ID3D12CommandList,
-                       ID3D12GraphicsCommandList>(host_iid);
+                       ID3D12GraphicsCommandList>(host_iid) ||
+                iid == kit_list8;
     if (!ours &&
         is_any<ID3D12GraphicsCommandList1, ID3D12GraphicsCommandList2, ID3D12GraphicsCommandList3,
                ID3D12GraphicsCommandList4, ID3D12GraphicsCommandList5, ID3D12GraphicsCommandList6,
@@ -508,7 +511,71 @@ std::mutex staging_mutex;
 std::deque<Staging> staging;
 std::mutex decoded_feedback_mutex;
 std::map<ID3D12Resource *, DecodedFeedback> decoded_feedback; // by map
-bool copy_feedback_map(List *host, const D3D12_TEXTURE_COPY_LOCATION *target,
+struct FeedbackScaler {
+    bool tried = false;
+    ID3D12RootSignature *signature = nullptr;
+    ID3D12PipelineState *pipeline = nullptr;
+};
+std::mutex feedback_scaler_mutex;
+FeedbackScaler feedback_scaler;
+constexpr char feedback_scale_source[] = R"(
+cbuffer Constants : register(b0) { uint word_count; };
+RWByteAddressBuffer data : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= word_count) return;
+    uint w = data.Load(id.x * 4);
+    uint out_w = 0;
+    [unroll] for (uint i = 0; i < 4; ++i) {
+        uint b = (w >> (i * 8)) & 0xffu;
+        b = (b >= 0x1fu) ? 0xffu : (b << 3);
+        out_w |= b << (i * 8);
+    }
+    data.Store(id.x * 4, out_w);
+}
+)";
+bool make_feedback_scaler(ID3D12Device *device) {
+    const std::lock_guard lock(feedback_scaler_mutex);
+    if (feedback_scaler.tried)
+        return feedback_scaler.pipeline != nullptr;
+    feedback_scaler.tried = true;
+    using Compile =
+        HRESULT(WINAPI *)(const void *, SIZE_T, const char *, const void *, void *, const char *,
+                          const char *, UINT, UINT, ID3DBlob **, ID3DBlob **);
+    const auto library =
+        LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto compile =
+        library ? reinterpret_cast<Compile>(GetProcAddress(library, "D3DCompile")) : nullptr;
+    ID3DBlob *code = nullptr, *errors = nullptr;
+    if (!compile ||
+        FAILED(compile(feedback_scale_source, sizeof feedback_scale_source - 1, "feedback_scale",
+                       nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, &errors)))
+        return false;
+    D3D12_ROOT_PARAMETER parameters[2]{};
+    parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    parameters[0].Constants = {0, 0, 1};
+    parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    parameters[1].Descriptor = {0, 0};
+    const D3D12_ROOT_SIGNATURE_DESC desc{2, parameters, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    using Serialize = HRESULT(WINAPI *)(const D3D12_ROOT_SIGNATURE_DESC *,
+                                        D3D_ROOT_SIGNATURE_VERSION, ID3DBlob **, ID3DBlob **);
+    static const auto serialize = host_d3d12<Serialize>("D3D12SerializeRootSignature");
+    ID3DBlob *blob = nullptr;
+    if (serialize && SUCCEEDED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)))
+        device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                    IID_PPV_ARGS(&feedback_scaler.signature));
+    if (blob)
+        blob->Release();
+    if (feedback_scaler.signature) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC state{};
+        state.pRootSignature = feedback_scaler.signature;
+        state.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+        device->CreateComputePipelineState(&state, IID_PPV_ARGS(&feedback_scaler.pipeline));
+    }
+    code->Release();
+    return feedback_scaler.pipeline != nullptr;
+}
+bool copy_feedback_map(void *self, List *host, const D3D12_TEXTURE_COPY_LOCATION *target,
                        const D3D12_TEXTURE_COPY_LOCATION *source) {
     if (!target || !source || !target->pResource || !source->pResource ||
         target->Type != D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT ||
@@ -582,21 +649,72 @@ bool copy_feedback_map(List *host, const D3D12_TEXTURE_COPY_LOCATION *target,
     from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     from.SubresourceIndex =
         source->SubresourceIndex < desc.DepthOrArraySize ? source->SubresourceIndex : 0;
-    const D3D12_BOX part{0,
-                         0,
-                         0,
-                         static_cast<UINT>(std::min<UINT64>(width, footprint.Width)),
-                         std::min(height, footprint.Height),
-                         1};
+    const UINT copy_w = static_cast<UINT>(std::min<UINT64>(width, footprint.Width));
+    const UINT copy_h = std::min(height, footprint.Height);
+    const D3D12_BOX part{0, 0, 0, copy_w, copy_h, 1};
+    ID3D12Device *device = nullptr;
+    ID3D12Resource *scaled = nullptr;
+    const UINT64 copy_bytes = copy_h ? UINT64{copy_h - 1} * footprint.RowPitch + copy_w : UINT64{0};
+    const UINT64 aligned_bytes =
+        (std::max<UINT64>(UINT64{footprint.RowPitch} * copy_h, 4) + 3) & ~UINT64{3};
+    if (copy_bytes && SUCCEEDED(host->GetDevice(IID_PPV_ARGS(&device)))) {
+        if (make_feedback_scaler(device)) {
+            const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+            const D3D12_RESOURCE_DESC buf_desc{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                               0,
+                                               aligned_bytes,
+                                               1,
+                                               1,
+                                               1,
+                                               DXGI_FORMAT_UNKNOWN,
+                                               {1, 0},
+                                               D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+            device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buf_desc,
+                                            D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                            IID_PPV_ARGS(&scaled));
+        }
+        if (!scaled)
+            device->Release();
+    }
+    if (scaled) {
+        auto staged = placed;
+        staged.pResource = scaled;
+        staged.PlacedFootprint.Offset = 0;
+        host->CopyTextureRegion(&staged, 0, 0, 0, &from, &part);
+        transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        transition(scaled, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const UINT word_count = static_cast<UINT>(aligned_bytes / 4);
+        const UINT groups = std::max<UINT>((word_count + 63) / 64, 1);
+        host->SetPipelineState(feedback_scaler.pipeline);
+        host->SetComputeRootSignature(feedback_scaler.signature);
+        host->SetComputeRoot32BitConstants(0, 1, &word_count, 0);
+        host->SetComputeRootUnorderedAccessView(1, scaled->GetGPUVirtualAddress());
+        host->Dispatch(groups, 1, 1);
+        ListProxy *proxy = nullptr;
+        {
+            const std::lock_guard lock(proxy_mutex);
+            if (list_proxies.contains(self))
+                proxy = static_cast<ListProxy *>(self);
+        }
+        if (proxy) {
+            if (proxy->pipeline)
+                host->SetPipelineState(proxy->pipeline);
+            if (proxy->compute_ours_bound)
+                host->SetComputeRootSignature(heap_signature(device));
+            else if (proxy->compute_root)
+                title_compute_back(proxy);
+        }
+        device->Release();
+        transition(scaled, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        host->CopyBufferRegion(target->pResource, target->PlacedFootprint.Offset, scaled, 0,
+                               copy_bytes);
+        const std::lock_guard lock(staging_mutex);
+        staging.push_back({scaled, GetTickCount64()});
+        return true;
+    }
     host->CopyTextureRegion(&placed, 0, 0, 0, &from, &part);
     transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RESOLVE_DEST);
-    if (static std::atomic<bool> shown{false};
-        target->PlacedFootprint.Footprint.Format == DXGI_FORMAT_R8_TYPELESS &&
-        !shown.exchange(true)) {
-        std::fprintf(stderr, "[Runtime] a sampler feedback map is read back as whole mip levels, "
-                             "where the title asks for the console's 5.3 fixed point\n");
-        std::fflush(stderr);
-    }
     return true;
 }
 bool foreign_footprint(const D3D12_TEXTURE_COPY_LOCATION *footprint,
@@ -628,7 +746,7 @@ void STDMETHODCALLTYPE copy_texture_region(void *self, const D3D12_TEXTURE_COPY_
             *end = &copy;
         }
     auto *const host = host_of(self);
-    if (!x && !y && !z && copy_feedback_map(host, target, source))
+    if (!x && !y && !z && copy_feedback_map(self, host, target, source))
         return;
     ID3D12Device *device = nullptr;
     // the other way, a texture read into a buffer at such an offset: into a buffer of ours
@@ -809,6 +927,7 @@ HRESULT STDMETHODCALLTYPE reset_list(void *self, ID3D12CommandAllocator *allocat
     list->heaps[0] = list->heaps[1] = nullptr;
     list->topology = 0;
     list->indices = {};
+    list->title_index_address = 0;
     list->no_pipeline = state && !(state = list_pipeline(state));
     list->pipeline = state;
     list->heap_uses = state ? heap_uses(state) : nullptr;
@@ -817,6 +936,8 @@ HRESULT STDMETHODCALLTYPE reset_list(void *self, ID3D12CommandAllocator *allocat
     list->ours_bound = false;
     list->compute_ours_bound = false;
     list->waits_memory = false;
+    list->memory_waits.clear();
+    list->memory_writes.clear();
     list->broken = false;
     list->on_memory.clear();
     list->clamp_ring_used = false;
@@ -1567,11 +1688,45 @@ void STDMETHODCALLTYPE draw_indexed_instanced(void *self, UINT indices, UINT ins
     capture_call(self, "DrawIndexedInstanced", indices, instances, first, base);
     lost_draw(self, "DrawIndexedInstanced", indices);
     prepare_draw(static_cast<ListProxy *>(self));
-    if (static std::atomic<bool> shown{false};
-        static_cast<ListProxy *>(self)->topology == quad_list && !shown.exchange(true)) {
-        std::fprintf(stderr, "[Runtime] an indexed quad list is drawn as a triangle list, which "
-                             "is not the same picture\n");
-        std::fflush(stderr);
+    auto *const list = static_cast<ListProxy *>(self);
+    if (list->topology == quad_list && indices >= 4) {
+        const bool is_u16 = list->indices.Format == DXGI_FORMAT_R16_UINT;
+        const std::size_t stride = is_u16 ? 2u : 4u;
+        const std::uint64_t src_addr = list->title_index_address + std::uint64_t{first} * stride;
+        const UINT quads = indices / 4;
+        const std::uint64_t src_bytes = std::uint64_t{quads} * 4 * stride;
+        if ((is_u16 || list->indices.Format == DXGI_FORMAT_R32_UINT) &&
+            title_memory(src_addr, src_bytes, false)) {
+            std::vector<std::uint32_t> expanded(std::size_t{quads} * 6);
+            constexpr UINT corners[] = {0, 1, 2, 0, 2, 3};
+            if (is_u16) {
+                const auto *in = reinterpret_cast<const std::uint16_t *>(src_addr);
+                for (UINT q = 0; q < quads; ++q)
+                    for (UINT c = 0; c < 6; ++c)
+                        expanded[q * 6 + c] = in[q * 4 + corners[c]];
+            } else {
+                const auto *in = reinterpret_cast<const std::uint32_t *>(src_addr);
+                for (UINT q = 0; q < quads; ++q)
+                    for (UINT c = 0; c < 6; ++c)
+                        expanded[q * 6 + c] = in[q * 4 + corners[c]];
+            }
+            const auto bytes = expanded.size() * sizeof(std::uint32_t);
+            if (const auto gpu = ring_copy(expanded.data(), bytes)) {
+                const D3D12_INDEX_BUFFER_VIEW temp{gpu, static_cast<UINT>(bytes),
+                                                   DXGI_FORMAT_R32_UINT};
+                list->host->IASetIndexBuffer(&temp);
+                list->host->DrawIndexedInstanced(quads * 6, instances, 0, base, first_instance);
+                list->host->IASetIndexBuffer(list->indices.BufferLocation ? &list->indices
+                                                                          : nullptr);
+                return;
+            }
+        }
+        if (static std::atomic<bool> shown{false}; !shown.exchange(true)) {
+            std::fprintf(stderr,
+                         "[Runtime] an indexed quad list is drawn as a triangle list, which "
+                         "is not the same picture\n");
+            std::fflush(stderr);
+        }
     }
     host_of(self)->DrawIndexedInstanced(indices, instances, first, base, first_instance);
 }
@@ -1652,6 +1807,7 @@ void STDMETHODCALLTYPE set_index_buffer(void *self, const D3D12_INDEX_BUFFER_VIE
     if (!host.BufferLocation)
         host.SizeInBytes = 0;
     static_cast<ListProxy *>(self)->indices = host;
+    static_cast<ListProxy *>(self)->title_index_address = view ? view->BufferLocation : 0;
     host_of(self)->IASetIndexBuffer(view ? &host : nullptr);
 }
 void copy_title_memory(void *to, const void *from, std::size_t bytes) {
@@ -2516,19 +2672,35 @@ std::uint64_t host_clock() {
     QueryPerformanceCounter(&counter);
     return static_cast<std::uint64_t>(counter.QuadPart);
 }
+void record_memory_write(void *self, std::uint64_t destination) {
+    if (!destination)
+        return;
+    const std::lock_guard lock(proxy_mutex);
+    if (list_proxies.contains(self))
+        static_cast<ListProxy *>(self)->memory_writes.push_back(destination & ~7ull);
+}
 void STDMETHODCALLTYPE write_64_bottom_of_pipe(void *self, std::uint64_t destination,
                                                std::uint64_t value, UINT, UINT flags) {
+    record_memory_write(self, destination);
+    when_run(self, [=] { write_value(destination, flags & 3 ? host_clock() : value); });
+}
+void STDMETHODCALLTYPE write_64_bottom_of_pipe_2x(void *self, std::uint64_t destination,
+                                                  std::uint64_t value, UINT, UINT, UINT flags) {
+    record_memory_write(self, destination);
     when_run(self, [=] { write_value(destination, flags & 3 ? host_clock() : value); });
 }
 void STDMETHODCALLTYPE write_32_bottom_of_pipe(void *self, std::uint64_t destination, UINT value,
                                                UINT, UINT) {
+    record_memory_write(self, destination);
     when_run(self, [=] { write_value(destination, value); });
 }
 void STDMETHODCALLTYPE write_64_top_of_pipe(void *self, std::uint64_t destination,
                                             std::uint64_t value, UINT flags) {
+    record_memory_write(self, destination);
     when_run(self, [=] { write_value(destination, flags & 12 ? host_clock() : value); });
 }
 void STDMETHODCALLTYPE write_32(void *self, std::uint64_t destination, UINT value, UINT) {
+    record_memory_write(self, destination);
     when_run(self, [=] { write_value(destination, value); });
 }
 void STDMETHODCALLTYPE copy_memory(void *self, std::uint64_t destination, std::uint64_t source,
@@ -2586,6 +2758,7 @@ void STDMETHODCALLTYPE write_buffer_immediate(
                 host_modes.push_back(modes[i]);
         }
         if (!explicit_gpu || explicit_gpu != parameters[i].Dest) {
+            record_memory_write(self, parameters[i].Dest);
             when_run(self, [destination = parameters[i].Dest, value = parameters[i].Value] {
                 write_value(destination, value);
             });
@@ -2664,9 +2837,40 @@ std::uint64_t STDMETHODCALLTYPE barrier_by_layout(void *self, std::uint64_t coun
     }
     return 0;
 }
-void STDMETHODCALLTYPE wait_memory(void *self) {
-    static_cast<ListProxy *>(self)->waits_memory = true;
+void STDMETHODCALLTYPE wait_32(void *self, std::uint64_t address, UINT, UINT value) {
+    auto *const list = static_cast<ListProxy *>(self);
+    list->waits_memory = true;
+    list->memory_waits.push_back({address, value});
 }
+void STDMETHODCALLTYPE wait_64(void *self, std::uint64_t address, UINT, std::uint64_t value) {
+    auto *const list = static_cast<ListProxy *>(self);
+    list->waits_memory = true;
+    list->memory_waits.push_back({address, value});
+}
+HRESULT STDMETHODCALLTYPE reset_list_x(void *self, ID3D12CommandAllocator *allocator,
+                                       ID3D12PipelineState *state, UINT) {
+    return reset_list(self, allocator, state);
+}
+void STDMETHODCALLTYPE resource_barrier_x(void *self, UINT count,
+                                          const D3D12_RESOURCE_BARRIER *barriers, UINT,
+                                          std::uint64_t *actions) {
+    if (actions)
+        *actions = 0;
+    resource_barrier(self, count, barriers);
+}
+void STDMETHODCALLTYPE set_front_back_stencil_ref(void *self, UINT front, UINT back) {
+    ID3D12GraphicsCommandList8 *list8 = nullptr;
+    if (SUCCEEDED(host_of(self)->QueryInterface(IID_PPV_ARGS(&list8)))) {
+        list8->OMSetFrontAndBackStencilRef(front, back);
+        list8->Release();
+        return;
+    }
+    host_of(self)->OMSetStencilRef(front);
+}
+void *STDMETHODCALLTYPE allocate_from_command_allocator_x(void *, UINT size, UINT alignment) {
+    return list_memory(size, alignment ? alignment : 16u);
+}
+HRESULT STDMETHODCALLTYPE list_ok_x(void *) { return S_OK; }
 void configure_lists() {
     map_list_slots();
     list_vtable[60] = reinterpret_cast<Slot>(&copy_memory);
@@ -2675,7 +2879,8 @@ void configure_lists() {
     list_vtable[63] = reinterpret_cast<Slot>(&fill_memory_128);
     list_vtable[69] = reinterpret_cast<Slot>(&write_32_bottom_of_pipe);
     list_vtable[70] = reinterpret_cast<Slot>(&write_64_bottom_of_pipe);
-    list_vtable[71] = list_vtable[72] = reinterpret_cast<Slot>(&wait_memory);
+    list_vtable[71] = reinterpret_cast<Slot>(&wait_32);
+    list_vtable[72] = reinterpret_cast<Slot>(&wait_64);
     list_vtable[88] = list_vtable[90] = reinterpret_cast<Slot>(&write_32);
     list_vtable[89] = reinterpret_cast<Slot>(&write_64_top_of_pipe);
     const auto ignore = [](std::initializer_list<std::size_t> slots) {
@@ -2702,8 +2907,20 @@ void configure_lists() {
     list_vtable[127] = reinterpret_cast<Slot>(&dispatch_mesh);
     for (std::size_t slot = 117; slot <= 121; ++slot)
         list_vtable[slot] = reinterpret_cast<Slot>(&ray_tracing_method);
+    list_vtable[128] = list_vtable[131] = list_vtable[132] =
+        reinterpret_cast<Slot>(&ray_tracing_method);
+    list_vtable[130] = reinterpret_cast<Slot>(&flush_pipeline_x);
+    list_vtable[135] = reinterpret_cast<Slot>(&write_32_bottom_of_pipe);
+    list_vtable[136] = reinterpret_cast<Slot>(&write_64_bottom_of_pipe_2x);
+    list_vtable[137] = reinterpret_cast<Slot>(&reset_list_x);
+    list_vtable[138] = reinterpret_cast<Slot>(&resource_barrier_x);
+    list_vtable[142] = list_vtable[147] = reinterpret_cast<Slot>(&list_ok_x);
+    list_vtable[145] = reinterpret_cast<Slot>(&set_front_back_stencil_ref);
+    list_vtable[146] = reinterpret_cast<Slot>(&barrier_by_layout<146>);
+    list_vtable[148] = reinterpret_cast<Slot>(&allocate_from_command_allocator_x);
+    list_vtable[149] = reinterpret_cast<Slot>(&list_ok_x);
     // DriverHintX, the counters, and the binning of primitive batches
-    ignore({99, 100, 101, 102, 103, 104});
+    ignore({99, 100, 101, 102, 103, 104, 129, 133, 134, 139, 140, 141, 143});
     list_vtable[113] = reinterpret_cast<Slot>(&begin_render_pass);
 }
 template <std::size_t Index>

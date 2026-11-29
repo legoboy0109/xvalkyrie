@@ -52,4 +52,12 @@ bool direct_gamepad(GamepadState &state) {
     state.right_y = stick(g.sThumbRY, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE);
     return true;
 }
+void direct_rumble(float low_frequency, float high_frequency) {
+    if (!foreground())
+        return;
+    XINPUT_VIBRATION vib{};
+    vib.wLeftMotorSpeed = static_cast<WORD>(std::clamp(low_frequency, 0.f, 1.f) * 65535.f);
+    vib.wRightMotorSpeed = static_cast<WORD>(std::clamp(high_frequency, 0.f, 1.f) * 65535.f);
+    XInputSetState(0, &vib);
+}
 } // namespace xv::input::detail

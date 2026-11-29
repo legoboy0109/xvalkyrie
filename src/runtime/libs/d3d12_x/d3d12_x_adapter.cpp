@@ -42,7 +42,26 @@ HRESULT WINAPI serialize_root_signature(const void *desc, UINT version, void **b
                                         void **errors) {
     using Serialize = HRESULT(WINAPI *)(const void *, UINT, void **, void **);
     const auto serialize = host_d3d12<Serialize>("D3D12SerializeRootSignature");
-    return serialize ? serialize(desc, version, blob, errors) : E_NOTIMPL;
+    if (!serialize)
+        return E_NOTIMPL;
+    const auto *typed = static_cast<const D3D12_ROOT_SIGNATURE_DESC *>(desc);
+    D3D12_ROOT_SIGNATURE_DESC known{};
+    if (typed && (typed->Flags & ~0xfff)) {
+        known = *typed;
+        known.Flags &= static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(0xfff);
+        typed = &known;
+    }
+    auto result = serialize(typed, version, blob, errors);
+    if (result == E_INVALIDARG && typed && (typed->Flags & 0xc00)) {
+        if (errors && *errors) {
+            static_cast<IUnknown *>(*errors)->Release();
+            *errors = nullptr;
+        }
+        known = *typed;
+        known.Flags &= static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(0x3ff);
+        result = serialize(&known, version, blob, errors);
+    }
+    return result;
 }
 HRESULT WINAPI serialize_versioned_root_signature(const void *desc, void **blob, void **errors) {
     using Serialize = HRESULT(WINAPI *)(const void *, void **, void **);
@@ -151,13 +170,20 @@ bool title_called_slot(const void *address, std::size_t index) {
     std::int32_t rip_disp = 0;
     std::memcpy(&rip_disp, code - 4, 4);
     const bool cfg_call = code[-6] == 0xff && code[-5] == 0x15 && title_code(code + rip_disp);
-    if ((code[-2] == 0xff && (code[-1] & 0xf8) == 0xd0) || cfg_call) {
-        for (const auto *at = code - (cfg_call ? 7 : 3); at > code - 160; --at) {
+    const std::size_t cfg_len = cfg_call ? ((code[-7] & 0xf0) == 0x40 ? 7u : 6u) : 0u;
+    if ((code[-2] == 0xff && (code[-1] & 0xf8) == 0xd0) ||
+        (code[-3] == 0xff && (code[-2] & 0xf8) == 0xd0 && (code[-3 - 0 + 0] || true) &&
+         (code[-4] & 0xf8) == 0x40) ||
+        cfg_call) {
+        const std::size_t call_bytes = cfg_call ? cfg_len : 2u;
+        for (const auto *at = code - call_bytes - 1; at > code - 160; --at) {
             if (at[0] != 0x8b)
                 continue;
-            if (cfg_call && ((at[1] & 0x38) != 0 || (at[-1] & 0xfb) != 0x48))
+            if (cfg_call && ((at[1] & 0x38) != 0 || (at[-1] & 0xf8) != 0x48))
                 continue;
             const auto mode = at[1] >> 6;
+            if (mode == 3)
+                continue;
             const std::size_t skip = (at[1] & 7) == 4 ? 3 : 2; // a SIB byte follows
             std::uint32_t loaded = ~0u;
             if (mode == 2)

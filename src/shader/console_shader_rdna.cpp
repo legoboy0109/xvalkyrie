@@ -285,6 +285,7 @@ struct Resource {
     std::uint32_t type = 0, reg = 0, space = 0; // type as a Range's
     bool root = false;                          // a root descriptor: an address, not a view
     std::uint32_t stride = 0;                   // of a root buffer, if the shader says
+    std::string base_offset;
     int dynamic = -1; // one of an array: the variable with its place in the table
     std::uint32_t parameter = 0, origin = 0;
     bool loaded = false; // from a table, by the instruction `origin`
@@ -603,8 +604,8 @@ class Translator {
             at = file.size();
         }
         for (; at + 20 <= file.size() && word(file, at + 8) != ~0u; at += 20) {
-            const auto kind = word(file, at);
-            if (kind != 3 && kind != 1)
+            const auto kind = word(file, at), count = word(file, at + 8);
+            if (kind != 3 && kind != 1 && kind != 0)
                 continue;
             const auto where = word(file, at + 16), parameter = (where >> 8) & 0xff,
                        reg = (where & 0xff) + user_offset();
@@ -614,6 +615,8 @@ class Translator {
                 known_[reg] = {Known::table, parameter}, any = true;
             else if (kind == 1 && parameters_[parameter].type >= 2)
                 root(reg, parameter), any = true;
+            else if (kind == 0 && parameters_[parameter].type == 1 && !shader_.heaps && count > 0)
+                in_registers_.push_back({reg, count, parameter}), any = true;
         }
         if (!any) { // no records: the parameters in order, from the first user register
             std::uint32_t reg = stage_ == Stage::compute ? 4 : 8;
@@ -630,6 +633,8 @@ class Translator {
                         prologue_ +=
                             "    " + s(reg + n) + " = xv_ud" + std::to_string(reg + n - 8) + ";\n";
                     }
+                    if (!shader_.heaps && parameters_[p].count > 0)
+                        in_registers_.push_back({reg, parameters_[p].count, p});
                     reg += parameters_[p].count;
                 } else {
                     root(reg, p);
@@ -1126,6 +1131,8 @@ class Translator {
                 return s(source);
             // an address of the console's has no meaning here, and only goes into the
             // descriptor a shader makes of it
+            if (known.kind == Known::root && known.part == 0 && known.dynamic == 1)
+                return s(source);
             if (known.kind == Known::root || known.kind == Known::memory ||
                 known.kind == Known::streams || known.kind == Known::stream)
                 return "0u";
@@ -1341,6 +1348,21 @@ class Translator {
                 ((first < 128 && known[first].kind == Known::code) ||
                  (second < 128 && known[second].kind == Known::code)))
                 result = {Known::code};
+            if (name == "s_add_u32" || name == "s_add_i32") {
+                for (const auto &[reg, other] :
+                     {std::pair{first, second}, std::pair{second, first}})
+                    if (reg < 128 && known[reg].kind == Known::root && known[reg].part == 0 &&
+                        (other >= 128 || known[other].kind != Known::root)) {
+                        result = known[reg];
+                        result.dynamic = 1;
+                    }
+            }
+            if (name == "s_addc_u32") {
+                for (const auto &[reg, other] :
+                     {std::pair{first, second}, std::pair{second, first}})
+                    if (reg < 128 && known[reg].kind == Known::root && known[reg].part == 1)
+                        result = known[reg];
+            }
             // the upper half of a root descriptor's address with a stride put in: on its
             // way to being a buffer descriptor
             if (name == "s_or_b32" || name == "s_and_b32")
@@ -2229,6 +2251,8 @@ class Translator {
                                                     : 1u,
                               parameter.reg, parameter.space};
             resource.root = true;
+            if (known.dynamic == 1)
+                resource.base_offset = s(reg);
             if (reg + 1 < 128 && known_[reg + 1].kind == Known::root &&
                 known_[reg + 1].value == known.value)
                 resource.stride = known_[reg + 1].stride;
@@ -2583,11 +2607,16 @@ class Translator {
             if (from.kind == Known::root && from.part == 0) {
                 // read through the address of a root descriptor: the buffer's own words
                 auto resource = resource_of(base);
-                if (indexed && words > 1)
+                const bool dyn_root = !resource.base_offset.empty();
+                if (dyn_root) {
+                    where = "(" + resource.base_offset + " + " + where + ")";
+                    resource.base_offset.clear();
+                }
+                if ((indexed || dyn_root) && words > 1)
                     where = keep(where);
                 for (std::uint32_t n = 0; n < words; ++n)
-                    set_s(data + n,
-                          read_word(resource, "0u", where, indexed ? ~0u : offset, 4 * n));
+                    set_s(data + n, read_word(resource, "0u", where,
+                                              (indexed || dyn_root) ? ~0u : offset, 4 * n));
                 return;
             }
             if (from.kind == Known::memory) {
@@ -2699,11 +2728,13 @@ class Translator {
     }
     // the bytes before element `index` of a root buffer, whose stride only the shader has
     std::string bytes_of(const Resource &resource, const std::string &index) {
+        const std::string prefix =
+            resource.base_offset.empty() ? std::string{} : resource.base_offset + " + ";
         if (index == "0u")
-            return "";
+            return prefix;
         if (!resource.stride)
             give_up("a buffer whose stride is not known");
-        return index + " * " + std::to_string(resource.stride) + "u + ";
+        return prefix + index + " * " + std::to_string(resource.stride) + "u + ";
     }
     // a constant buffer as an array of vectors, by name
     std::string constants(const Resource &resource) {

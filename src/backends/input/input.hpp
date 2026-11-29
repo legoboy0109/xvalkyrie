@@ -90,6 +90,7 @@ Settings settings();
 void window_key(int key, bool pressed);
 void window_focus_lost();
 GamepadState poll();
+void set_rumble(float low_frequency, float high_frequency);
 // Holds a control, named as in the settings file, for that long. False for an unknown name.
 bool press(std::string_view id, double seconds);
 } // namespace xv::input

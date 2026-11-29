@@ -745,6 +745,8 @@ void register_shadow(ID3D12Device *device, void *heap, const D3D12_DESCRIPTOR_HE
     shadow_of[heap] = base;
 }
 void decode_written_heaps() {
+    static std::mutex decode_heaps_mutex;
+    const std::lock_guard decode_lock(decode_heaps_mutex);
     std::vector<ShadowHeap> heaps;
     {
         const std::lock_guard lock(shadow_mutex);

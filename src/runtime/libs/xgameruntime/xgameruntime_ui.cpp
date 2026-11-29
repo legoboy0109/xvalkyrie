@@ -26,6 +26,7 @@ const char text_identity[] = "XGameUiShowTextEntryAsync";
 const char shown_identity[] = "XGameUiShow";
 const char picker_identity[] = "XGameUiShowPlayerPickerAsync";
 const char web_identity[] = "XGameUiShowWebAuthenticationAsync";
+const char manage_space_identity[] = "XGameUiShowManageSpaceAsync";
 std::atomic<std::uint32_t> hypotheses{0};
 
 std::wstring wide(const char *text) {
@@ -235,6 +236,12 @@ HRESULT WINAPI send_invite(void *, XAsyncBlock *block, void *user, const char *c
 HRESULT WINAPI shown(void *, XAsyncBlock *block) { return finish(block, shown_identity, S_OK); }
 HRESULT WINAPI shown_result(void *, XAsyncBlock *block) {
     return result(block, shown_identity, 0, nullptr, nullptr);
+}
+HRESULT WINAPI manage_space(void *, XAsyncBlock *block, void *, const char *) {
+    return finish(block, manage_space_identity, S_OK, {0});
+}
+HRESULT WINAPI manage_space_result(void *, XAsyncBlock *block, bool *space_freed) {
+    return result(block, manage_space_identity, sizeof *space_freed, space_freed, nullptr);
 }
 template <Screen screen> HRESULT WINAPI shown_response(void *, Pending *handle) {
     return respond(handle, screen);
@@ -614,6 +621,8 @@ void install_ui() {
     implement("XGameUiShowTextEntryResultSize", &text_entry_size);
     implement("XGameUiShowTextEntryResult", &text_entry_result);
     implement("XGameUiSetNotificationPositionHint", &succeeded);
+    implement("XGameUiShowManageSpaceAsync", &manage_space);
+    implement("XGameUiShowManageSpaceResult", &manage_space_result);
     implement("XGameUiShowStateShareAsync", &shown);
     implement("XGameUiShowStateShareResult", &shown_result);
     implement("XGameUiShowWebAuthenticationAsync", &web_authentication);

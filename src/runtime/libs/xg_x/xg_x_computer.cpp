@@ -181,27 +181,14 @@ template <int Slot> std::int32_t unknown(Computer *) {
     std::fflush(stderr);
     return static_cast<std::int32_t>(0x80004001); // E_NOTIMPL
 }
-void *const computer_vtable[] = {
-    reinterpret_cast<void *>(&add_ref),         reinterpret_cast<void *>(&release),
-    reinterpret_cast<void *>(&resource_layout), reinterpret_cast<void *>(&unknown<3>),
-    reinterpret_cast<void *>(&unknown<4>),      reinterpret_cast<void *>(&unknown<5>),
-    reinterpret_cast<void *>(&unknown<6>),      reinterpret_cast<void *>(&unknown<7>),
-    reinterpret_cast<void *>(&unknown<8>),      reinterpret_cast<void *>(&unknown<9>),
-    reinterpret_cast<void *>(&unknown<10>),     reinterpret_cast<void *>(&unknown<11>),
-};
+bool not_tiled_resource(const void *) { return false; }
 
-std::int32_t create_texture2d_computer(const TextureDescription *description, Computer **computer) {
-    if (!description || !computer)
-        return static_cast<std::int32_t>(0x80070057); // E_INVALIDARG
-    *computer = new Computer{computer_vtable, 1, *description};
-    return 0;
-}
 // XGCreateTextureComputer of the Series console's xg_xs.dll: its XG_RESOURCE_DESC begins as
 // Direct3D 12's resource description does. The computer's methods are those of the later
-// xg_x.dll, in that order: after GetResourceLayout the size in bytes and in pages, the
-// alignment, where a mip level and a texel are, and the copies into and out of a
-// subresource. The one layout here is the linear one that a placed texture is read with:
-// array slice after array slice, each with its mip levels in turn, rows packed.
+// xg_x.dll, in that order: after GetResourceLayout the size in bytes, the alignment, where a
+// mip level and a texel are, and the copies into and out of a subresource. The one layout here
+// is the linear one that a placed texture is read with: array slice after array slice, each
+// with its mip levels in turn, rows packed.
 struct ResourceDescription {
     std::uint32_t dimension, pad;
     std::uint64_t alignment, width;
@@ -252,7 +239,6 @@ std::uint64_t resource_bytes(Computer *self) {
     const auto total = all * (d.misc_flags ? 1 : std::max(d.array_size, 1u));
     return (total + 4095) & ~std::uint64_t{4095};
 }
-std::uint64_t resource_pages(Computer *self) { return resource_bytes(self) >> 12; }
 std::uint64_t resource_alignment(Computer *) { return 0x10000; }
 std::uint64_t mip_offset(Computer *self, std::uint32_t, std::uint32_t mip) {
     return level_of(self->description, mip, 0).offset;
@@ -266,6 +252,60 @@ std::uint64_t texel_offset(Computer *self, std::uint32_t, std::uint32_t mip, std
     const std::uint64_t across = size.blocks ? x / 4 : x, down = size.blocks ? y / 4 : y;
     return level.offset + (volume ? std::uint64_t{level.pitch} * level.rows * slice : 0) +
            down * level.pitch + across * size.bytes;
+}
+std::uint64_t texel_offset_gen9(Computer *self, std::uint32_t plane, std::uint32_t mip,
+                                std::uint64_t x, std::uint32_t y, std::uint32_t slice,
+                                std::uint32_t sample, std::uint32_t *bit_position) {
+    if (bit_position)
+        *bit_position = 0;
+    return texel_offset(self, plane, mip, x, y, slice, sample);
+}
+std::int32_t texel_coordinate(Computer *self, std::uint64_t offset, std::uint32_t *plane,
+                              std::uint32_t *mip_out, std::uint64_t *x_out, std::uint32_t *y_out,
+                              std::uint32_t *slice_out, std::uint32_t *sample_out) {
+    const auto &d = self->description;
+    const auto size = format_size(d.format);
+    const bool volume = d.misc_flags != 0;
+    const auto mips = levels_of(d);
+    const auto chain = level_of(d, mips, 0).offset;
+    const auto slices = volume ? 1u : std::max(d.array_size, 1u);
+    if (!chain || offset >= chain * slices)
+        return static_cast<std::int32_t>(0x80070057); // E_INVALIDARG
+    const std::uint32_t array_slice = volume ? 0u : static_cast<std::uint32_t>(offset / chain);
+    std::uint64_t rem = volume ? offset : offset % chain;
+    std::uint32_t found_mip = 0;
+    Level found{};
+    for (std::uint32_t m = 0; m < mips; ++m) {
+        const auto lvl = level_of(d, m, 0);
+        const auto bytes = std::uint64_t{lvl.pitch} * lvl.rows * lvl.slices;
+        if (rem < bytes) {
+            found_mip = m;
+            found = lvl;
+            break;
+        }
+        rem -= bytes;
+    }
+    const std::uint64_t slice_bytes = std::uint64_t{found.pitch} * found.rows;
+    const std::uint32_t z =
+        volume && slice_bytes ? static_cast<std::uint32_t>(rem / slice_bytes) : array_slice;
+    if (volume && slice_bytes)
+        rem %= slice_bytes;
+    const std::uint32_t row = found.pitch ? static_cast<std::uint32_t>(rem / found.pitch) : 0;
+    const std::uint64_t col =
+        found.pitch && size.bytes ? (rem % found.pitch) / size.bytes : std::uint64_t{0};
+    if (plane)
+        *plane = 0;
+    if (mip_out)
+        *mip_out = found_mip;
+    if (x_out)
+        *x_out = size.blocks ? col * 4 : col;
+    if (y_out)
+        *y_out = size.blocks ? row * 4 : row;
+    if (slice_out)
+        *slice_out = z;
+    if (sample_out)
+        *sample_out = 0;
+    return 0;
 }
 // rows of `pitch` bytes each on the title's side, packed on the resource's
 std::int32_t copy_subresource(Computer *self, std::uint8_t *resource, std::uint32_t subresource,
@@ -294,9 +334,17 @@ std::int32_t copy_into_subresource(Computer *self, void *resource, std::uint32_t
                             const_cast<std::uint8_t *>(static_cast<const std::uint8_t *>(data)),
                             pitch, slice_pitch, true);
 }
-std::int32_t copy_from_subresource(Computer *self, void *data, std::uint32_t,
-                                   std::uint32_t subresource, const void *resource,
-                                   std::uint32_t pitch, std::uint32_t slice_pitch) {
+std::int32_t copy_from_subresource_gen8(Computer *self, void *data, std::uint32_t,
+                                        std::uint32_t subresource, const void *resource,
+                                        std::uint32_t pitch, std::uint32_t slice_pitch) {
+    return copy_subresource(
+        self, const_cast<std::uint8_t *>(static_cast<const std::uint8_t *>(resource)), subresource,
+        static_cast<std::uint8_t *>(data), pitch, slice_pitch, false);
+}
+std::int32_t copy_from_subresource_gen9(Computer *self, void *data, std::uint32_t,
+                                        std::uint32_t subresource, std::uint32_t,
+                                        const void *resource, std::uint32_t pitch,
+                                        std::uint32_t slice_pitch) {
     return copy_subresource(
         self, const_cast<std::uint8_t *>(static_cast<const std::uint8_t *>(resource)), subresource,
         static_cast<std::uint8_t *>(data), pitch, slice_pitch, false);
@@ -306,17 +354,40 @@ void *const resource_computer_vtable[] = {
     reinterpret_cast<void *>(&release),
     reinterpret_cast<void *>(&resource_layout),
     reinterpret_cast<void *>(&resource_bytes),
-    reinterpret_cast<void *>(&resource_pages),
     reinterpret_cast<void *>(&resource_alignment),
     reinterpret_cast<void *>(&mip_offset),
     reinterpret_cast<void *>(&texel_offset),
+    reinterpret_cast<void *>(&texel_coordinate),
     reinterpret_cast<void *>(&copy_into_subresource),
-    reinterpret_cast<void *>(&copy_from_subresource),
+    reinterpret_cast<void *>(&copy_from_subresource_gen8),
     reinterpret_cast<void *>(&unknown<10>),
     reinterpret_cast<void *>(&unknown<11>),
-    reinterpret_cast<void *>(&unknown<12>),
+    reinterpret_cast<void *>(&not_tiled_resource),
 };
-std::int32_t create_texture_computer(const ResourceDescription *description, Computer **computer) {
+void *const series_linear_computer_vtable[] = {
+    reinterpret_cast<void *>(&add_ref),
+    reinterpret_cast<void *>(&release),
+    reinterpret_cast<void *>(&resource_layout),
+    reinterpret_cast<void *>(&resource_bytes),
+    reinterpret_cast<void *>(&resource_alignment),
+    reinterpret_cast<void *>(&mip_offset),
+    reinterpret_cast<void *>(&texel_offset_gen9),
+    reinterpret_cast<void *>(&texel_coordinate),
+    reinterpret_cast<void *>(&copy_into_subresource),
+    reinterpret_cast<void *>(&copy_from_subresource_gen9),
+    reinterpret_cast<void *>(&unknown<10>),
+    reinterpret_cast<void *>(&unknown<11>),
+    reinterpret_cast<void *>(&not_tiled_resource),
+    reinterpret_cast<void *>(&unknown<13>),
+};
+std::int32_t create_texture2d_computer(const TextureDescription *description, Computer **computer) {
+    if (!description || !computer)
+        return static_cast<std::int32_t>(0x80070057); // E_INVALIDARG
+    *computer = new Computer{resource_computer_vtable, 1, *description};
+    return 0;
+}
+std::int32_t make_linear_texture_computer(const ResourceDescription *description,
+                                          void *const *vtable, Computer **computer) {
     if (!description || !computer)
         return static_cast<std::int32_t>(0x80070057); // E_INVALIDARG
     const auto &d = *description;
@@ -328,8 +399,11 @@ std::int32_t create_texture_computer(const ResourceDescription *description, Com
     texture.format = d.format;
     texture.sample_count = 1;
     texture.misc_flags = d.dimension == 4; // a volume
-    *computer = new Computer{resource_computer_vtable, 1, texture};
+    *computer = new Computer{vtable, 1, texture};
     return 0;
+}
+std::int32_t create_texture_computer(const ResourceDescription *description, Computer **computer) {
+    return make_linear_texture_computer(description, resource_computer_vtable, computer);
 }
 // The Series console's own layouts (texture_layout.hpp), for a description whose layout names a
 // swizzle mode (0x100 | mode). The methods are those of the Xbox One computer in the same
@@ -628,7 +702,8 @@ void *const series_computer_vtable[] = {
     reinterpret_cast<void *>(&series_copy_from),
     reinterpret_cast<void *>(&series_tiling),
     reinterpret_cast<void *>(&series_unknown<11>),
-    reinterpret_cast<void *>(&series_unknown<12>),
+    reinterpret_cast<void *>(&not_tiled_resource),
+    reinterpret_cast<void *>(&series_unknown<13>),
 };
 // The swizzle mode xg_xs.dll picks for a description: rows for a 1D texture, the 64 KiB
 // XOR depth and render modes for what is drawn to, the 4 KiB standard one for the rest. This
@@ -666,7 +741,8 @@ std::int32_t create_series_texture_computer(const ResourceDescription *descripti
         *computer = new SeriesComputer{series_computer_vtable, 1, d, std::move(texture)};
         return 0;
     }
-    return create_texture_computer(description, reinterpret_cast<Computer **>(computer));
+    return make_linear_texture_computer(description, series_linear_computer_vtable,
+                                        reinterpret_cast<Computer **>(computer));
 }
 } // namespace
 void *series_texture_computer(const void *description) {
@@ -693,39 +769,419 @@ bool series_allocation(const void *description, std::uint64_t &size, std::uint64
     return true;
 }
 namespace {
-// There is one layout, so one tile mode: 0.
-std::uint32_t optimal_tile_mode(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
-                                std::uint32_t, std::uint32_t, std::uint32_t) {
+constexpr std::uint32_t xg_tile_mode_linear = 8;
+std::atomic<bool> library_initialized{false};
+std::atomic<bool> exclusive_locking{false};
+
+std::int32_t initialize_library() {
+    return library_initialized.exchange(true) ? 1 /* S_FALSE */ : 0;
+}
+std::int32_t terminate_library() {
+    return library_initialized.exchange(false) ? 0 : 1 /* S_FALSE */;
+}
+void set_hardware_version(std::uint32_t) { library_initialized.store(true); }
+void enable_exclusive_locking(std::int32_t enabled) { exclusive_locking.store(enabled != 0); }
+std::int32_t enter_exclusive_lock() { return exclusive_locking.load() ? 1 : 0; }
+void leave_exclusive_lock() {}
+
+struct BufferDescription {
+    std::uint32_t byte_width, usage, bind_flags, cpu_access, misc_flags, stride, esram_offset,
+        esram_usage;
+};
+std::int32_t buffer_layout(const BufferDescription *description, void *layout) {
+    if (!description || !layout)
+        return static_cast<std::int32_t>(0x80070057);
+    const bool series = false;
+    (void)series;
+    std::memset(layout, 0, layout_bytes);
+    auto *const base = static_cast<char *>(layout);
+    const std::uint64_t total = (std::uint64_t{description->byte_width} + 65535) & ~65535ull;
+    const std::uint64_t header[2] = {total, 65536};
+    std::memcpy(base, header, sizeof header);
+    const std::uint32_t counts[2] = {1, 1};
+    std::memcpy(base + sizeof header, counts, sizeof counts);
+    const std::uint64_t plane[3] = {total, 0, 65536};
+    std::memcpy(base + plane_size, plane, sizeof plane);
+    const std::uint32_t bpe = 1;
+    std::memcpy(base + bytes_per_element, &bpe, sizeof bpe);
     return 0;
 }
-// XGSuggestSwizzleMode of the other modules, which have no swizzle modes: the one layout
-// there is is the linear one
-std::uint32_t suggest_swizzle_mode() { return 0; }
+std::int32_t series_buffer_layout(const BufferDescription *description, SeriesLayout *out) {
+    if (!description || !out)
+        return static_cast<std::int32_t>(0x80070057);
+    std::memset(out, 0, sizeof *out);
+    const std::uint64_t total = (std::uint64_t{description->byte_width} + 65535) & ~65535ull;
+    out->size = total;
+    out->alignment = 65536;
+    out->mips = 1;
+    out->planes = 1;
+    out->dimension = 1;
+    out->plane[0].usage = 1;
+    out->plane[0].size = total;
+    out->plane[0].slice_size = total;
+    out->plane[0].alignment = 65536;
+    out->plane[0].element_bytes = 1;
+    out->plane[0].standard_mips = 1;
+    return 0;
+}
+
+struct Texture1DDescription {
+    std::uint32_t width, mips, array_size, format, usage, bind_flags, cpu_access, misc_flags,
+        esram_offset, esram_usage, tile_mode, pitch;
+};
+TextureDescription expand_1d(const Texture1DDescription &d) {
+    return {d.width,
+            1,
+            d.mips,
+            d.array_size,
+            d.format,
+            1,
+            0,
+            d.usage,
+            d.bind_flags,
+            d.cpu_access,
+            d.misc_flags,
+            d.esram_offset,
+            d.esram_usage,
+            d.tile_mode,
+            d.pitch};
+}
+std::int32_t texture1d_layout(const Texture1DDescription *description, void *layout) {
+    if (!description || !layout)
+        return static_cast<std::int32_t>(0x80070057);
+    const auto d = expand_1d(*description);
+    return texture2d_layout(&d, layout);
+}
+std::int32_t create_texture1d_computer(const Texture1DDescription *description,
+                                       Computer **computer) {
+    if (!description || !computer)
+        return static_cast<std::int32_t>(0x80070057);
+    *computer = new Computer{resource_computer_vtable, 1, expand_1d(*description)};
+    return 0;
+}
+std::int32_t create_texture3d_computer(const VolumeDescription *description, Computer **computer) {
+    if (!description || !computer)
+        return static_cast<std::int32_t>(0x80070057);
+    const auto &d = *description;
+    TextureDescription tex{d.width,
+                           d.height,
+                           d.mips,
+                           std::max(d.depth, 1u),
+                           d.format,
+                           1,
+                           0,
+                           d.usage,
+                           d.bind_flags,
+                           d.cpu_access,
+                           1,
+                           d.esram_offset,
+                           d.esram_usage,
+                           d.tile_mode,
+                           d.pitch};
+    *computer = new Computer{resource_computer_vtable, 1, tex};
+    return 0;
+}
+std::int32_t create_texture_computer_with_pitch(const ResourceDescription *description,
+                                                std::uint32_t, Computer **computer) {
+    return create_texture_computer(description, computer);
+}
+std::int32_t create_texture_computer_from_descriptor(const void *descriptor, void **computer) {
+    if (!descriptor || !computer)
+        return static_cast<std::int32_t>(0x80070057);
+    *computer = nullptr;
+    return static_cast<std::int32_t>(0x80004001);
+}
+std::int32_t compute_tile_shape(std::uint32_t dimension, std::uint32_t format, std::uint32_t bpe,
+                                std::uint32_t sample_count, std::uint32_t *texels,
+                                std::uint32_t *elements) {
+    const auto fsize = format ? format_size(format) : FormatSize{bpe, false};
+    if (fsize.bytes != 1 && fsize.bytes != 2 && fsize.bytes != 4 && fsize.bytes != 8 &&
+        fsize.bytes != 16)
+        return static_cast<std::int32_t>(0x80070057);
+    if (sample_count == 0 || (sample_count & (sample_count - 1)) != 0 || sample_count > 8)
+        return static_cast<std::int32_t>(0x80070057);
+    std::uint32_t ew = 256, eh = 256, ed = 1;
+    if (dimension == 2) {
+        ew = 65536 / fsize.bytes;
+        eh = 1;
+    } else if (dimension == 4) {
+        ew = fsize.bytes <= 2 ? 64 : 32;
+        eh = fsize.bytes <= 1 ? 32 : 16;
+        ed = 65536 / (ew * eh * fsize.bytes);
+    } else {
+        switch (fsize.bytes * sample_count) {
+        case 1:
+            ew = 256;
+            eh = 256;
+            break;
+        case 2:
+            ew = 256;
+            eh = 128;
+            break;
+        case 4:
+            ew = 128;
+            eh = 128;
+            break;
+        case 8:
+            ew = 128;
+            eh = 64;
+            break;
+        default:
+            ew = 64;
+            eh = 64;
+            break;
+        }
+    }
+    if (elements) {
+        elements[0] = ew;
+        elements[1] = eh;
+        elements[2] = ed;
+    }
+    if (texels) {
+        if (!format) {
+            texels[0] = texels[1] = texels[2] = 0;
+        } else {
+            const std::uint32_t blk = fsize.blocks ? 4u : 1u;
+            texels[0] = ew * blk;
+            texels[1] = dimension == 2 ? 1u : eh * blk;
+            texels[2] = ed;
+        }
+    }
+    return 0;
+}
+
+std::uint32_t optimal_tile_mode(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+                                std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
+    return xg_tile_mode_linear;
+}
+std::uint32_t optimal_swizzle_mode(std::uint32_t dim, std::uint32_t, std::uint32_t, std::uint32_t,
+                                   std::uint32_t, std::uint32_t, std::uint32_t bind,
+                                   std::uint32_t) {
+    return dim == 2       ? gfx10::sw_linear
+           : (bind & 64u) ? gfx10::sw_64kb_z_x
+           : (bind & 32u) ? gfx10::sw_64kb_r_x
+                          : gfx10::sw_4kb_s;
+}
+std::uint32_t suggest_swizzle_mode() { return 0x100 | xg_tile_mode_linear; }
 // format, width, height, depth or layers, samples, then whether it is compressed, a tiled
 // resource, and read as a texture
 void optimal_depth_stencil_tile_modes(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
                                       std::uint32_t, std::int32_t, std::int32_t, std::int32_t,
                                       std::uint32_t *depth, std::uint32_t *stencil) {
     if (depth)
-        *depth = 0;
+        *depth = xg_tile_mode_linear;
     if (stencil)
-        *stencil = 0;
+        *stencil = xg_tile_mode_linear;
+}
+void optimal_depth_stencil_swizzle_mode(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+                                        std::uint32_t, std::int32_t, std::int32_t, std::int32_t,
+                                        std::uint32_t *depth) {
+    if (depth)
+        *depth = gfx10::sw_64kb_z_x;
+}
+std::int32_t validate_depth_stencil_mode(std::uint32_t, std::uint32_t, std::uint32_t) { return 0; }
+
+std::int32_t shuffle_texture_for_dstorage(const void *source_data, void *dest_data,
+                                          std::size_t size, std::uint32_t format,
+                                          std::uint32_t *swizzle_mode) {
+    if (swizzle_mode)
+        *swizzle_mode = 0;
+    if (!source_data || !dest_data || source_data == dest_data || !size)
+        return static_cast<std::int32_t>(0x80070057);
+    const auto *src = static_cast<const std::uint8_t *>(source_data);
+    auto *dst = static_cast<std::uint8_t *>(dest_data);
+    if (format >= 70 && format <= 72) {
+        if (size % 16384 != 0)
+            return static_cast<std::int32_t>(0x80070057);
+        auto *d1 = dst;
+        auto *d2 = dst + size / 4;
+        auto *d3 = dst + size / 2;
+        for (std::size_t rem = size; rem; rem -= 8) {
+            *d1++ = *src++;
+            *d1++ = *src++;
+            *d2++ = *src++;
+            *d2++ = *src++;
+            for (int k = 0; k < 4; ++k)
+                *d3++ = *src++;
+        }
+        if (swizzle_mode)
+            *swizzle_mode = 1;
+        return 0;
+    }
+    if (format >= 79 && format <= 81) {
+        if (size % 32768 != 0)
+            return static_cast<std::int32_t>(0x80070057);
+        auto *d1 = dst;
+        auto *d2 = dst + size / 8;
+        auto *d3 = dst + size / 4;
+        for (std::size_t rem = size; rem; rem -= 8) {
+            *d1++ = *src++;
+            *d2++ = *src++;
+            for (int k = 0; k < 6; ++k)
+                *d3++ = *src++;
+        }
+        if (swizzle_mode)
+            *swizzle_mode = 2;
+        return 0;
+    }
+    if (format >= 76 && format <= 78) {
+        if (size % 32768 != 0)
+            return static_cast<std::int32_t>(0x80070057);
+        auto *d1 = dst;
+        auto *d2 = dst + 2048;
+        auto *d3 = dst + size / 8;
+        auto *d4 = dst + size / 2;
+        auto *d5 = dst + size / 2 + size / 8;
+        auto *d6 = dst + size / 2 + size / 4;
+        for (std::size_t rem = size; rem; rem -= 16) {
+            *d1++ = *src++;
+            *d2++ = *src++;
+            for (int k = 0; k < 6; ++k)
+                *d3++ = *src++;
+            *d4++ = *src++;
+            *d4++ = *src++;
+            *d5++ = *src++;
+            *d5++ = *src++;
+            for (int k = 0; k < 4; ++k)
+                *d6++ = *src++;
+            if ((rem - 16) % (2048 * 16) == 0) {
+                d1 += 2048;
+                d2 += 2048;
+            }
+        }
+        if (swizzle_mode)
+            *swizzle_mode = 3;
+        return 0;
+    }
+    if (format >= 82 && format <= 84) {
+        if (size % 32768 != 0)
+            return static_cast<std::int32_t>(0x80070057);
+        auto *d1 = dst;
+        auto *d2 = dst + 2048;
+        auto *d3 = dst + size / 8;
+        auto *d4 = dst + size / 2;
+        auto *d5 = dst + size / 2 + 2048;
+        auto *d6 = dst + size / 2 + size / 8;
+        for (std::size_t rem = size; rem; rem -= 16) {
+            *d1++ = *src++;
+            *d2++ = *src++;
+            for (int k = 0; k < 6; ++k)
+                *d3++ = *src++;
+            *d4++ = *src++;
+            *d5++ = *src++;
+            for (int k = 0; k < 6; ++k)
+                *d6++ = *src++;
+            if ((rem - 16) % (2048 * 16) == 0) {
+                d1 += 2048;
+                d2 += 2048;
+                d4 += 2048;
+                d5 += 2048;
+            }
+        }
+        if (swizzle_mode)
+            *swizzle_mode = 4;
+        return 0;
+    }
+    std::memcpy(dst, src, size);
+    return 0;
+}
+
+class BvhComputer {
+  public:
+    virtual ~BvhComputer() = default;
+    virtual unsigned long __cdecl AddRef() { return ++references_; }
+    virtual unsigned long __cdecl Release() {
+        const auto left = --references_;
+        if (!left)
+            delete this;
+        return left;
+    }
+    virtual std::int32_t DeserializeBVH(const void *header, std::uint64_t &address) {
+        if (!header || (reinterpret_cast<std::uintptr_t>(header) & 0xff) != 0)
+            return static_cast<std::int32_t>(0x80070057);
+        address = reinterpret_cast<std::uint64_t>(header) + 256;
+        return 0;
+    }
+    virtual std::int32_t DecompressBVH(const void *) {
+        return static_cast<std::int32_t>(0x80004001);
+    }
+    virtual std::int32_t DecompressBVH(const void *, void *, std::uint64_t, const void **,
+                                       std::uint32_t *, std::uint32_t *, const void **,
+                                       std::uint32_t *, std::uint32_t) {
+        return static_cast<std::int32_t>(0x80004001);
+    }
+    virtual std::int32_t ValidateDecompressedBVH(const void *, const void *) { return 0; }
+    virtual std::uint64_t GetRequiredGpuScratchSizeInBytes(std::uint32_t geometries) {
+        return std::max<std::uint64_t>(geometries, 1) * 65536ull;
+    }
+    virtual std::int32_t DecompressBVH_BatchedGPU(void *, const void *, std::uint32_t) {
+        return static_cast<std::int32_t>(0x80004001);
+    }
+
+  private:
+    std::atomic<unsigned long> references_{1};
+};
+
+std::int32_t create_bvh_computer(BvhComputer **computer) {
+    if (!computer)
+        return static_cast<std::int32_t>(0x80070057);
+    *computer = new BvhComputer();
+    return 0;
+}
+std::int32_t create_bvh_computer2(void *, BvhComputer **computer) {
+    return create_bvh_computer(computer);
 }
 } // namespace
 
 void install_xg(Registry &registry, std::string_view module) {
+    const bool series = module == "xg_xs.dll";
+    registry.add(module, "XGInitializeLibrary", reinterpret_cast<void *>(&initialize_library));
+    registry.add(module, "XGTerminateLibrary", reinterpret_cast<void *>(&terminate_library));
+    registry.add(module, "XGSetHardwareVersion", reinterpret_cast<void *>(&set_hardware_version));
+    registry.add(module, "XGEnableExclusiveLocking",
+                 reinterpret_cast<void *>(&enable_exclusive_locking));
+    registry.add(module, "XGEnterExclusiveLock", reinterpret_cast<void *>(&enter_exclusive_lock));
+    registry.add(module, "XGLeaveExclusiveLock", reinterpret_cast<void *>(&leave_exclusive_lock));
+    registry.add(module, "XGCreateTexture1DComputer",
+                 reinterpret_cast<void *>(&create_texture1d_computer));
     registry.add(module, "XGCreateTexture2DComputer",
                  reinterpret_cast<void *>(&create_texture2d_computer));
+    registry.add(module, "XGCreateTexture3DComputer",
+                 reinterpret_cast<void *>(&create_texture3d_computer));
     registry.add(module, "XGCreateTextureComputer",
-                 module == "xg_xs.dll" ? reinterpret_cast<void *>(&create_series_texture_computer)
-                                       : reinterpret_cast<void *>(&create_texture_computer));
+                 series ? reinterpret_cast<void *>(&create_series_texture_computer)
+                        : reinterpret_cast<void *>(&create_texture_computer));
+    registry.add(module, "XGCreateTextureComputerWithPitch",
+                 reinterpret_cast<void *>(&create_texture_computer_with_pitch));
+    registry.add(module, "XGCreateTextureComputerFromDescriptor",
+                 reinterpret_cast<void *>(&create_texture_computer_from_descriptor));
+    registry.add(module, "XGComputeBufferLayout",
+                 series ? reinterpret_cast<void *>(&series_buffer_layout)
+                        : reinterpret_cast<void *>(&buffer_layout));
+    registry.add(module, "XGComputeTexture1DLayout", reinterpret_cast<void *>(&texture1d_layout));
     registry.add(module, "XGComputeTexture2DLayout", reinterpret_cast<void *>(&texture2d_layout));
     registry.add(module, "XGComputeTexture3DLayout", reinterpret_cast<void *>(&texture3d_layout));
+    registry.add(module, "XGComputeTileShape", reinterpret_cast<void *>(&compute_tile_shape));
     registry.add(module, "XGComputeOptimalTileMode", reinterpret_cast<void *>(&optimal_tile_mode));
     registry.add(module, "XGSuggestSwizzleMode",
-                 module == "xg_xs.dll" ? reinterpret_cast<void *>(&suggest_series_swizzle_mode)
-                                       : reinterpret_cast<void *>(&suggest_swizzle_mode));
+                 series ? reinterpret_cast<void *>(&suggest_series_swizzle_mode)
+                        : reinterpret_cast<void *>(&suggest_swizzle_mode));
     registry.add(module, "XGComputeOptimalDepthStencilTileModes",
                  reinterpret_cast<void *>(&optimal_depth_stencil_tile_modes));
+    registry.add(module, "XGValidateDepthStencilTileMode",
+                 reinterpret_cast<void *>(&validate_depth_stencil_mode));
+    if (series) {
+        registry.add(module, "XGComputeOptimalSwizzleMode",
+                     reinterpret_cast<void *>(&optimal_swizzle_mode));
+        registry.add(module, "XGComputeOptimalDepthStencilSwizzleMode",
+                     reinterpret_cast<void *>(&optimal_depth_stencil_swizzle_mode));
+        registry.add(module, "XGValidateDepthStencilSwizzleMode",
+                     reinterpret_cast<void *>(&validate_depth_stencil_mode));
+        registry.add(module, "XGShuffleTextureBufferForDirectStorage",
+                     reinterpret_cast<void *>(&shuffle_texture_for_dstorage));
+        registry.add(module, "XGCreateBVHComputer", reinterpret_cast<void *>(&create_bvh_computer));
+        registry.add(module, "XGCreateBVHComputer2",
+                     reinterpret_cast<void *>(&create_bvh_computer2));
+    }
 }
 } // namespace xv::runtime::modules

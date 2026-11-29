@@ -13,7 +13,7 @@
 #include <mmdeviceapi.h>
 #include <unknwn.h>
 
-namespace xv::runtime::durango {
+namespace xv::runtime::modules {
 namespace {
 class Activation final : public IActivateAudioInterfaceAsyncOperation {
   public:
@@ -60,7 +60,9 @@ class Activation final : public IActivateAudioInterfaceAsyncOperation {
 HRESULT STDMETHODCALLTYPE initialize(Forwarder *self, AUDCLNT_SHAREMODE mode, DWORD flags,
                                      REFERENCE_TIME duration, REFERENCE_TIME period,
                                      const WAVEFORMATEX *format, const GUID *session) {
+    constexpr DWORD exclude_from_game_dvr_capture = 0x01000000;
     auto *const client = static_cast<IAudioClient *>(forwarder_host(self));
+    flags &= ~exclude_from_game_dvr_capture;
     if (mode == AUDCLNT_SHAREMODE_SHARED)
         flags |= AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     const auto result = client->Initialize(mode, flags, duration, period, format, session);
@@ -190,4 +192,4 @@ void install_mmdevapi(Registry &registry) {
          {"DisableBitstreamOut", "RestoreBitstreamOut", "RefreshWasapiDeviceList"})
         registry.add("mmdevapi.dll", name, erase(nothing));
 }
-} // namespace xv::runtime::durango
+} // namespace xv::runtime::modules

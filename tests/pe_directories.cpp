@@ -124,3 +124,44 @@ TEST_CASE("malformed pe directories") {
     SECTION("section overlaps headers") { put(bytes, 392 + 12, 0x180); }
     CHECK_THROWS_AS(xv::pe::inspect(bytes), std::runtime_error);
 }
+
+TEST_CASE("pe .xbld section parses GDK edition metadata and tolerates malformed bytes") {
+    auto bytes = fixture();
+    bytes.resize(1536);
+    put(bytes, 134, 2, 2);
+    const auto second = 392 + 40;
+    const char sec_name[8] = {'.', 'x', 'b', 'l', 'd', 0, 0, 0};
+    for (std::size_t i = 0; i < 8; ++i)
+        bytes[second + i] = static_cast<std::uint8_t>(sec_name[i]);
+    put(bytes, second + 8, 512);
+    put(bytes, second + 12, 0x2000);
+    put(bytes, second + 16, 512);
+    put(bytes, second + 20, 1024);
+    put(bytes, second + 36, 0x42000040);
+    put(bytes, 152 + 56, 0x3000);
+
+    SECTION("valid xbld strings") {
+        const std::string payload =
+            std::string("_xbld_edition_sdktype=GXDK,200600\0", 34) +
+            std::string("_xbld_edition_full_productbuild=GXDK,10.0.19041.1000\0", 53) +
+            std::string("_xbld_edition_name=GXDK,Sample Kit\0", 35) +
+            std::string("_xbld_edition_clientbldtype=GXDK,profile\0", 41);
+        std::copy(payload.begin(), payload.end(), bytes.begin() + 1024);
+        const auto report = xv::pe::inspect(bytes);
+        REQUIRE(report.contains("xbld"));
+        const auto &xbld = report.at("xbld");
+        CHECK(xbld.at("sdk_type") == "GXDK");
+        CHECK(xbld.at("edition") == "200600");
+        CHECK(xbld.at("edition_number") == 200600);
+        CHECK(xbld.at("product_build") == "10.0.19041.1000");
+        CHECK(xbld.at("sdk_name") == "Sample Kit");
+        CHECK(xbld.at("build_type") == "profile");
+    }
+    SECTION("unterminated or non-ASCII .xbld is ignored cleanly") {
+        std::fill(bytes.begin() + 1024, bytes.end(), static_cast<std::uint8_t>('A'));
+        const std::string prefix = "_xbld_edition=200600";
+        std::copy(prefix.begin(), prefix.end(), bytes.begin() + 1024);
+        const auto report = xv::pe::inspect(bytes);
+        CHECK_FALSE(report.contains("xbld"));
+    }
+}

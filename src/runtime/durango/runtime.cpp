@@ -1,14 +1,19 @@
 #include "runtime/durango/runtime.hpp"
 #include "runtime/common/runtime.hpp"
 #include "runtime/libs/acphal/acphal.hpp"
+#include "runtime/libs/chad/chad.hpp"
 #include "runtime/libs/combase/combase.hpp"
 #include "runtime/libs/d3d11_x/d3d11_x.hpp"
+#include "runtime/libs/dstorage_xs/dstorage_xs.hpp"
 #include "runtime/libs/dxcompiler_x/dxcompiler_x.hpp"
+#include "runtime/libs/etwplus/etwplus.hpp"
 #include "runtime/libs/gameinput/gameinput.hpp"
 #include "runtime/libs/kernelx/kernelx.hpp"
 #include "runtime/libs/kernelx/kernelx_window.hpp"
+#include "runtime/libs/lamparray/lamparray.hpp"
 #include "runtime/libs/mfplat/mfplat.hpp"
 #include "runtime/libs/mmdevapi/mmdevapi.hpp"
+#include "runtime/libs/pixevt/pixevt.hpp"
 #include "runtime/libs/toolhelpx/toolhelpx.hpp"
 #include "runtime/libs/winhttp/winhttp.hpp"
 #include "runtime/libs/xaudio2_9/xaudio2_9.hpp"
@@ -39,11 +44,16 @@ void install(Registry &registry) {
     modules::install_xmem(registry);
     modules::install_xaudio2(registry);
     modules::install_front_panel(registry);
+    modules::install_lamparray(registry);
     modules::install_shader_compiler(registry, "dxcompiler_x.dll");
-    install_mmdevapi(registry);
+    modules::install_mmdevapi(registry);
     modules::install_mfplat_durango(registry);
+    modules::install_pixevt(registry);
     install_toolhelpx(registry);
+    install_etwplus(registry);
+    modules::install_dstorage(registry, "dstorage_x.dll");
     modules::install_acphal(registry);
+    modules::install_chad(registry);
     modules::install_xg(registry, "xg_x.dll");
     install_winrt(registry);
     install_d3d11x(registry);

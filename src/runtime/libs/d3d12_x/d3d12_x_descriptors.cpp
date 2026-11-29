@@ -1213,6 +1213,42 @@ HRESULT STDMETHODCALLTYPE create_placed_resource_x_layout(ID3D12Device *self, st
                                                    iid, resource),
                           desc, layout, resource);
 }
+HRESULT STDMETHODCALLTYPE create_placed_resource_2(ID3D12Device *self, ID3D12Heap *heap,
+                                                   UINT64 offset, const D3D12_RESOURCE_DESC *desc,
+                                                   UINT layout, const D3D12_CLEAR_VALUE *clear,
+                                                   UINT, const DXGI_FORMAT *, REFIID iid,
+                                                   void **resource) {
+    return made_in_layout(create_placed_resource(self, heap, offset, desc,
+                                                 layout_state(layout, _ReturnAddress()), clear, iid,
+                                                 resource),
+                          desc, layout, resource);
+}
+HRESULT STDMETHODCALLTYPE create_reserved_resource_2(ID3D12Device *self,
+                                                     const D3D12_RESOURCE_DESC *desc, UINT layout,
+                                                     const D3D12_CLEAR_VALUE *clear, void *, UINT,
+                                                     const DXGI_FORMAT *, REFIID iid,
+                                                     void **resource) {
+    return made_in_layout(create_reserved_resource(self, desc,
+                                                   layout_state(layout, _ReturnAddress()), clear,
+                                                   iid, resource),
+                          desc, layout, resource);
+}
+HRESULT STDMETHODCALLTYPE create_component_placed_resource_x2(
+    ID3D12Device *self, const std::uint64_t *addresses, const D3D12_RESOURCE_DESC *desc,
+    UINT layout, const D3D12_CLEAR_VALUE *clear, REFIID iid, void **resource) {
+    if (!addresses)
+        return E_INVALIDARG;
+    return create_placed_resource_x_layout(self, addresses[0], desc, layout, clear, iid, resource);
+}
+void STDMETHODCALLTYPE create_sampler_2(ID3D12Device *self, const D3D12_SAMPLER_DESC *desc,
+                                        Handle handle) {
+    create_sampler(self, desc, handle);
+}
+HRESULT STDMETHODCALLTYPE create_command_queue_1(ID3D12Device *self,
+                                                 const D3D12_COMMAND_QUEUE_DESC *desc, REFIID,
+                                                 REFIID iid, void **queue) {
+    return create_command_queue(self, desc, iid, queue);
+}
 HRESULT STDMETHODCALLTYPE create_committed_resource_layout(
     ID3D12Device *self, const D3D12_HEAP_PROPERTIES *heap, D3D12_HEAP_FLAGS flags,
     const D3D12_RESOURCE_DESC *desc, UINT layout, const D3D12_CLEAR_VALUE *clear, void *, UINT,

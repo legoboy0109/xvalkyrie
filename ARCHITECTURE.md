@@ -14,27 +14,26 @@ Xbox One (`durango`) or Xbox Series X|S (`scarlett`).
 src/
   core/            the Target enum (durango, scarlett), log, settings
   host/            OS wrappers: memory, files, threads, native modules, session log
-  formats/         pe, gdk (MicrosoftGame.config), appx (AppxManifest.xml), xvd
+  formats/         pe, gdk (MicrosoftGame.config), appx (AppxManifest.xml), pri, xvd
   analysis/        import classification, console target detection
   loader/          image mapping
-  shader/          standalone GCN/RDNA -> HLSL console shader translator & journal inspector
+  shader/          GCN/RDNA -> HLSL/SPIR-V console shader translator & bytecode compiler
   backends/        what a title's output and input end up on, per host technology
     graphics/      backend selection; d3d11/, dxvk/ (Direct3D 11 on Vulkan), vulkan/
     audio/         wasapi/
-    input/         the emulated gamepad; xinput/
+    input/         the emulated gamepad; xinput/, posix/
     surface/       the window a title presents into; win32/
   runtime/         the console side: what a title's imports are bound to
     common/        import registry and resolver, guest execution
-    modules/       console modules both consoles have
-    durango/       Xbox One only
-    scarlett/      Xbox Series X|S only
+    libs/          emulated console DLLs, organized by DLL name without extension
+    durango/       Xbox One registry assembly
+    scarlett/      Xbox Series X|S registry assembly
     console.*      picks durango or scarlett for a title
   launcher/        whether a title can start, game library, saved configuration
   app/             the two executables
     cli/           the commands that look at a title without running it
     bootstrap/     xvboot: starts a title, in a process and a window of its own
     gui/           xvalkyrie: the window
-  tools/           developer executables
 ```
 
 ### Layers
@@ -47,16 +46,17 @@ rules on top:
 - `runtime/` is the only place that knows what a console DLL looks like. It
   reaches the host through `host/` and `backends/`, never the other way round.
   The exceptions are the files that are the host side of running a guest:
-  `runtime/common/{execute,com_forward,static_tls}`, `runtime/durango/winrt/` and
-  `runtime/durango/d3d11x/` (see "Host objects" below).
-- `runtime/durango` and `runtime/scarlett` do not include each other. What
-  both need goes to `runtime/modules`.
+  `runtime/common/{execute,com_forward,static_tls}`, `runtime/libs/combase/` and
+  `runtime/libs/d3d11_x/` (see "Host objects" below).
+- `runtime/durango` and `runtime/scarlett` do not include each other. Emulated
+  console DLLs live under `runtime/libs/<dllname>/` (`xv_runtime_libs`), and each
+  console runtime installs the ones that belong to its target.
 - `launcher/` has no window and prints nothing. `app` uses `launcher`;
   `launcher` never includes `app`.
 - `app/gui` never includes `app/bootstrap` or `app/cli`, nor the other way round:
   the two executables only meet at the command line of `xvboot`.
 - Code in `backends/` sits in a subdirectory named after the technology it uses
-  (`win32/`, `wasapi/`, `xinput/`, `d3d11/`, `dxvk/`, `vulkan/`).
+  (`win32/`, `wasapi/`, `xinput/`, `posix/`, `d3d11/`, `dxvk/`, `vulkan/`).
 
 ### Shared
 
@@ -69,109 +69,73 @@ Used for every title, whatever console it was built for.
 | `formats/pe` | `xv_pe` | PE32+ parser. Takes bytes, returns a JSON report. Never loads anything. |
 | `formats/gdk` | `xv_game_config` | Reads `MicrosoftGame.config` |
 | `formats/appx` | `xv_appx` | Reads `AppxManifest.xml`, which names the executable of an unpacked ERA title |
+| `formats/pri` | `xv_pri` | Reads `resources.pri` string tables |
 | `formats/xvd` | `xv_xvd` | Reads the header of an XVD/XVC package |
 | `analysis` | `xv_analysis` | Classifies imported DLLs and API names, detects the console target |
 | `loader` | `xv_loader` | Maps an image in memory: sections, relocations, import slots |
+| `shader` | `xv_shader` | Console shader container inspector, GCN/RDNA -> HLSL/SPIR-V translator, DXBC/DXIL/SPIR-V compiler |
 | `backends/graphics` | `xv_graphics` | Which backend is selected, and the clear pass description |
 | `backends/graphics/d3d11` | `xv_graphics_d3d11` | The host's Direct3D 11: device creation, frame dump |
 | `backends/graphics/dxvk` | `xv_graphics_dxvk` | Direct3D 11 on Vulkan: loads `xv_dxgi.dll` and `xv_d3d11.dll` and creates the device |
-| `backends/graphics/vulkan` | `xv_vulkan` | The offscreen Vulkan test backend |
+| `backends/graphics/vulkan` | `xv_vulkan` | Vulkan context and offscreen test backend |
 | `backends/audio` | `xv_audio` | Sound output; so far only muting the process |
 | `backends/input` | `xv_input` | The emulated gamepad: capture methods, key bindings |
 | `backends/surface` | `xv_surface` | `TitleWindow`, the window a title presents into |
 | `runtime/common` | `xv_runtime_common` | Import registry and resolver, and the code that actually runs a guest |
-| `runtime/modules` | `xv_runtime_modules` | Console modules with the same interface on both consoles |
+| `runtime/libs` | `xv_runtime_libs` | Emulated console DLLs (`runtime/libs/<dllname>/`) |
 
 ### Per console
 
 | Directory | Library | What it does |
 |---|---|---|
-| `runtime/durango` | `xv_runtime_durango` | Xbox One modules (`d3d12_x.dll` and friends) |
-| `runtime/scarlett` | `xv_runtime_scarlett` | Xbox Series X\|S modules (`d3d12_xs.dll` and friends) |
+| `runtime/durango` | `xv_runtime_durango` | Xbox One import registry (`d3d11_x.dll`, `d3d12_x.dll`, ERA WinRT and friends) |
+| `runtime/scarlett` | `xv_runtime_scarlett` | Xbox Series X\|S import registry (`d3d12_xs.dll` and friends) |
 
 Each one has a single entry point, `install(Registry &)`, that adds its
-modules to the import registry. The Series one only installs shared modules under their
-Series names.
+modules to the import registry from `runtime/libs/<dllname>/`.
 
 The two consoles differ less than the two directories suggest. There are
-three kinds of console module:
+three kinds of console module in `runtime/libs/`:
 
-- ERA / XDK only, which is Xbox One only: `kernelx.dll`, `d3d11_x.dll`, the
-  WinRT classes, `etwplus.dll`. These live in `runtime/durango`.
-- The same interface on both consoles under two names (`xg_x.dll` /
-  `xg_xs.dll`, later `d3d12_x.dll` / `d3d12_xs.dll` and the Gaming Runtime).
-  These live in `runtime/modules`, with an `install_*(Registry &, name)` that
-  each console calls with the name the DLL has there. Where the two consoles
-  differ inside such a module, it takes the `Target`.
-- Series only: `runtime/scarlett`.
+- ERA / XDK only, which is Xbox One only: `kernelx/` (`kernelx_era.cpp`),
+  `d3d11_x/`, `combase/` (the ERA WinRT classes), `toolhelpx/`, `etwplus/`.
+- The same interface on both consoles, sometimes under two names (`xg_x.dll` /
+  `xg_xs.dll`, `d3d12_x.dll` / `d3d12_xs.dll`, `dxcompiler_x.dll` /
+  `dxcompiler_xs.dll`, and shared names like `xgameruntime.dll`, `gameinput.dll`,
+  `xmem.dll`, `acphal.dll`, `chad.dll`, `xaudio2_9.dll`, `mmdevapi.dll`, `pixevt.dll`,
+  `lamparray.dll`, `xfrontpaneldisplay.dll`, `mfplat.dll`, `winhttp.dll`). Where the two consoles
+  differ inside such a module, its installer takes the DLL name and/or `Target`.
+- Series (or GDK) DirectStorage: `dstorage_xs/`.
 
-`runtime/modules` so far:
+`runtime/libs/<dllname>/` modules:
 
-- `xg.cpp`: `xg_x.dll` and `xg_xs.dll`, which tell titles how a texture is laid out in
-  memory.
-- `kernel.cpp`: the Win32 functions a console answers differently (libraries of ours and
-  of the title's, the console's drives, debug output, thread affinity, the registry value
-  that names the console). ERA titles get them from `kernelx.dll`; for GDK titles they are
-  registered with `Registry::add_api`, which answers a function whatever API set it is
-  imported from.
-- `memory.cpp`: console memory, for `kernelx.dll` and `xmem.dll`. `VirtualAlloc` with large or 4 MiB pages
-  reserves placeholders, and the title's physical pages
-  (`AllocateTitlePhysicalPages`, `MapTitlePhysicalPages`) are 64 KiB views of
-  one 16 GiB section committed as it is used. Also XMem and its
-  hooks, `D3DAllocateGraphicsMemory` and the `Apu*` memory of `acphal.dll`.
-- `window.cpp`: a GDK title's own windows stay hidden; its frames go to the title window.
-- `d3d12x/`: `d3d12_x.dll` and `d3d12_xs.dll` on the host's Direct3D 12 (`device.cpp`),
-  and `PresentX` with the frame events (`present.cpp`).
-- `placement.cpp`: resources on memory the title owns.
-- `gameruntime/`: `xgameruntime.dll`, the system side of the GDK's Gaming Runtime.
-- `gameinput.cpp`, `system.cpp` (`xaudio2_9.dll` by ordinal, the shader compiler),
-  `storage.cpp` (saved games in files).
-
-`runtime/durango` so far:
-
-- `kernelx.cpp`: `kernelx.dll` is forwarded to the host's `kernel32.dll`, except
-  for the functions that only exist on the console.
-- `system.cpp`: `mmdevapi.dll`, `mfplat.dll` and `toolhelpx.dll` go to the host,
-  plus the console-only functions of those and of `pixevt.dll`. Functions whose
-  arguments nobody has documented only ever return an HRESULT.
-- `winrt/system_ui.cpp`: the system keyboard (`ShowVirtualKeyboardAsync` and
-  `KeyboardOptions`), answered by a window of the host
-  (`backends/surface/win32/prompt.cpp`) on a thread of its own, and what
-  Options > Console says about the user: gamertag, user ID, gamerscore, age
-  group, and a headset that is the host's communications output.
-- `winrt/activation.cpp`: ERA titles are C++/CX applications that reach the
-  system through WinRT classes, all of them looked up by name through one
-  function of `vccorlib110.dll`. That function is ours, and so is combase's
-  `RoGetActivationFactory`, which WRL code in the title's DLLs uses instead. It
-  answers with our own class, with the title's (below), with the host's for a
-  few namespaces that work in any process (`Windows.Foundation`,
-  `Windows.Storage.Streams`...), or with a placeholder. The title's classes
-  are the in-process servers of its `AppxManifest.xml` (Xbox Live in
-  `Microsoft.Xbox.Services.dll`, game chat...): the DLL is loaded the first
-  time one of its classes is asked for, and its `DllGetActivationFactory`
-  makes the factory. Those DLLs then reach the console classes the same way
-  the executable does.
-- `winrt/placeholder.cpp`: an object that answers every `QueryInterface`. A
-  call to one of its methods prints the class, interface, method number and
-  caller, and fails. That is how the next missing piece is found.
-- `winrt/inert.cpp`: table of methods of console classes whose feature is
-  absent (no store, no party, no achievements, no microphone, no network, no
-  game DVR, no speech recognizer): accept the
-  arguments, return zero, hand out a token for an event that is never raised.
-  Method numbers and interface IDs come from the title's call sites and from
-  public interface descriptions of the console's WinRT classes.
-- `winrt/storage.cpp`: connected storage (`Windows.Xbox.Storage`), the way
-  ERA titles save their games. The spaces, containers and container queries
-  are ours and keep everything in files through `modules/storage.cpp` (`SaveSpace`):
-  `profiles/<profile>/saves/<package name>/{machine,user}/<container>/<blob>` in the per-user
-  configuration folder, with every name escaped into a portable file name.
-  `launcher` picks the folder and hands it over in
-  `ExecuteOptions::save_directory`. Only the methods seen in titles are
-  implemented; the layout of `ContainerInfo2` is a guess.
-- `winrt/application.cpp`: real classes, written with WRL against the public
-  Windows SDK headers: `CoreApplication`, `CoreApplicationView`, `CoreWindow`
-  and `CoreDispatcher`. `CoreApplication::Run` drives the title's view on the
-  calling thread, and the window is a `TitleWindow` from `backends/surface`.
+- `xg_x/`: `xg_x.dll` and `xg_xs.dll`, texture layout computers and BCPack decompression.
+- `kernelx/`: the Win32 functions a console answers differently (`kernelx_win32.cpp`:
+  libraries of ours and of the title's, the console's drives, debug output, thread
+  affinity, the registry value that names the console), ERA `kernelx.dll` exports
+  (`kernelx_era.cpp`), locale, saved-game storage (`SaveSpace`), frame watchdog and
+  hidden GDK window hooks (`kernelx_window.cpp`).
+- `xmem/`: console memory (`xmem_pages.cpp` and `xmem_placement.cpp`) for `kernelx.dll`
+  and `xmem.dll`. `VirtualAlloc` with large or 4 MiB pages reserves placeholders, and the
+  title's physical pages (`AllocateTitlePhysicalPages`, `MapTitlePhysicalPages`) are 64 KiB
+  views of one 16 GiB section committed as it is used. Also XMem and its hooks,
+  `D3DAllocateGraphicsMemory` and resources placed on guest-owned memory.
+- `d3d12_x/`: `d3d12_x.dll` and `d3d12_xs.dll` split across adapter, capture, command list,
+  descriptors, device, heaps, pipelines and `PresentX` (`d3d12_x_present.cpp`).
+- `d3d11_x/`: `d3d11_x.dll` for Xbox One titles on the host's Direct3D 11 or DXVK.
+- `dstorage_xs/`: DirectStorage (`dstorage_xs.dll` / `dstorage_x.dll`).
+- `dxcompiler_x/`: `dxcompiler_x.dll` and `dxcompiler_xs.dll`, delegating to `xv_shader`.
+- `xgameruntime/`: `xgameruntime.dll`, the system side of the GDK's Gaming Runtime.
+- `gameinput/`: `GameInput.dll`.
+- `acphal/`, `chad/`, `xaudio2_9/`, `mmdevapi/`: APU heap and SHAPE contexts (`acphal.dll`),
+  XDSP FFT/convolution audio (`chad.dll`), console `xaudio2_9.dll` and WASAPI (`mmdevapi.dll`).
+- `mfplat/`, `pixevt/`, `toolhelpx/`, `etwplus/`, `winhttp/`, `lamparray/`, `xfrontpaneldisplay/`:
+  Media Foundation hooks, PIX markers/counters, ERA diagnostics/events, HTTP/achievements,
+  LampArray device callbacks and front panel stubs.
+- `combase/`: ERA WinRT activation (`vccorlib110.dll` and `RoGetActivationFactory`),
+  `CoreApplication` / `CoreWindow` / `CoreDispatcher`, `Windows.Xbox.Input.Gamepad`,
+  `Windows.Xbox.Storage` connected storage (backed by `SaveSpace`), virtual keyboard UI,
+  title info, inert stubs and diagnostic placeholders.
 
 ### Executables
 
@@ -181,7 +145,7 @@ three kinds of console module:
 | `launcher` | `xv_launcher` | `launch_title`, the game library, `config.ini` |
 | `app/cli` | `xv_cli` | `inspect`, `assess`, `map`, `bind`...: JSON on stdout, nothing runs |
 | `app/bootstrap` | `xvboot` | `exec`: from a path to a running title (`bootstrap::run`), and the CLI |
-| `app/gui` | `xv_gui`, `xvalkyrie` | GLFW + ImGui main window, native file dialog |
+| `app/gui` | `xv_gui`, `xvalkyrie` | GLFW + ImGui (Vulkan) main window, native file dialog |
 
 ### Processes
 
@@ -213,7 +177,7 @@ is the window's own doing: no frame, the size of its display. Native
 swap chain: it offers with `surface::offer_exclusive_fullscreen`, looks at
 `exclusive_fullscreen_wanted` at every frame on the thread that presents, and
 calls `SetFullscreenState` and `ResizeBuffers` to match, so the window's thread
-and the presenting one never wait for each other. Only `d3d12x/present.cpp`
+and the presenting one never wait for each other. Only `d3d12_x/d3d12_x_present.cpp`
 offers, since it owns its chain's buffers; a title that holds its own back
 buffers (Direct3D 11.X) cannot have them resized under it and gets borderless,
 as does a host that refuses.
@@ -222,11 +186,11 @@ as does a host that refuses.
 
 - A new way to produce pictures, sound or input on a host (Vulkan, Direct3D
   12, another audio API): `backends/<kind>/<technology>/`.
-- Works the same on both consoles and is not a console DLL (a translation
-  layer, file access): a shared library next to `loader`, or under `backends/`
-  if it is about the host.
-- A console DLL only one console has: that console's runtime.
-- A console DLL both have: `runtime/modules`, installed by each console.
+- Works the same on both consoles and is not a console DLL (a shader translator,
+  file access): a shared library next to `loader` (such as `shader`), or under
+  `backends/` if it is about the host.
+- An emulated console DLL (`foo.dll`): `runtime/libs/foo/`, installed by
+  `runtime/durango/runtime.cpp` and/or `runtime/scarlett/runtime.cpp`.
 - Console runtimes do not include each other.
 
 ### Host objects
@@ -236,14 +200,14 @@ real system DLLs. These give the title host objects:
 
 - `runtime/common/execute.cpp`, `static_tls.cpp` and `com_forward.cpp`: running
   the guest, and the COM forwarder.
-- `runtime/durango/winrt/` and `runtime/durango/d3d11x/`: they give the title
+- `runtime/libs/combase/` and `runtime/libs/d3d11_x/`: they give the title
   host COM objects, wrapped or as they are.
 
-The line through Direct3D is drawn at the API, not below it: `d3d11x` turns
+The line through Direct3D is drawn at the API, not below it: `d3d11_x` turns
 console Direct3D 11.X calls into desktop Direct3D 11 calls on an
 `ID3D11Device`, and `backends/graphics/d3d11` or `backends/graphics/dxvk` is
 where that device comes from. Another backend is therefore something that
-provides Direct3D 11 (or 12) interfaces, not a second copy of `d3d11x`.
+provides Direct3D 11 (or 12) interfaces, not a second copy of `d3d11_x`.
 
 ### The window
 
@@ -361,7 +325,7 @@ Bindings are Windows virtual-key codes. Options > Input in the
 window changes the method and the bindings, which are saved by
 `launcher/config` to `config.ini` in the per-user configuration folder and
 read by `xvboot` for the next title.
-`runtime/durango/winrt/gamepad.cpp` is the console side: one
+`runtime/libs/combase/combase_gamepad.cpp` is the ERA console side: one
 `Windows.Xbox.Input.Gamepad`, always connected, whose raw reading is
 `input::poll()`.
 
@@ -430,19 +394,19 @@ and holds the one selected for the process (Options > Graphics, saved in
 `xv_vulkan` is a separate standalone test that clears an offscreen image and
 reads it back.
 
-`runtime/durango/d3d11x` is `d3d11_x.dll`. Its `D3D11CreateDevice` creates the
-device on the selected backend and wraps it; the rest of `d3d11x` does not know
+`runtime/libs/d3d11_x/` is `d3d11_x.dll`. Its `D3D11CreateDevice` creates the
+device on the selected backend and wraps it; the rest of `d3d11_x` does not know
 which one it is.
 
 Direct3D 11.X interfaces have the desktop interface IDs but not the desktop
 layout, so the title never gets a host object:
 
-- `wrap.cpp`: every host object is given to the title inside an object of ours
+- `d3d11_x_wrap.cpp`: every host object is given to the title inside an object of ours
   with the console layout. One generic entry per method slot looks the method
   up in the layout of the object's kind, replaces the arguments that are our
   objects by the host's, calls the host method, and wraps what comes back.
   The same host object always gets the same wrapper.
-- `layout.cpp`: the knowledge. For each kind (device, context, swap chain,
+- `d3d11_x_layout.cpp`: the knowledge. For each kind (device, context, swap chain,
   resource, view, state...) where every method is, which host method it is,
   and which arguments are objects. Methods with float arguments, or whose
   console signature differs from the desktop one, are written out by hand
@@ -450,7 +414,7 @@ layout, so the title never gets a host object:
 - The device context is special: titles call most of its methods through
   function pointers stored inside the object, not through the vtable, so the
   context object carries that table too.
-- `device.cpp`: `D3D11CreateDevice` and the way to the swap chain. The host
+- `d3d11_x_device.cpp`: `D3D11CreateDevice` and the way to the swap chain. The host
   device itself is created by `backends/graphics/d3d11`. The DXGI
   device, adapter and factory are the same as on the desktop and go through
   a `Forwarder` (`runtime/common/com_forward`), a COM object that
@@ -461,7 +425,7 @@ layout, so the title never gets a host object:
 - State without calls: the console headers inline some setters. The title
   writes the input layout, the vertex and pixel shaders and the topology (as a
   hardware register value) into fixed offsets of the context object and sets
-  dirty bits; `layout.cpp` reads them back and applies them before each draw.
+  dirty bits; `d3d11_x_layout.cpp` reads them back and applies them before each draw.
 
 Development switches, all environment variables: `XV_D3D_TRACE=1` prints the
 first call of every Direct3D method with its arguments and caller,
@@ -469,10 +433,10 @@ first call of every Direct3D method with its arguments and caller,
 messages after the call that caused them, `XV_FRAME_DUMP=file.bmp` (with
 `XV_FRAME_DUMP_AT=n`) writes the n-th presented frame to a file.
 
-`runtime/modules/xg.cpp` is `xg_x.dll`, which tells titles how a texture is
-laid out in memory. There is one layout here, the plain one.
+`runtime/libs/xg_x/` is `xg_x.dll` and `xg_xs.dll`, which tell titles how a texture
+is laid out in memory.
 
-The window (`xv_gui`) uses OpenGL through GLFW for its own interface and
+The window (`xv_gui`) uses Vulkan through GLFW for its own interface and
 gets everything else from `app/gui/main.cpp` as callbacks. Opening a title reads
 and checks it on a worker thread while the window shows a loading screen, then
 starts `xvboot` for it. The title does not draw through the interface, nor in

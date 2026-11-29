@@ -212,12 +212,15 @@ HRESULT WINAPI storage_path(void *, std::size_t size, char *buffer, std::size_t 
     const auto status = copy_text(local_storage(), size, buffer, used);
     return status == e_not_sufficient_buffer ? E_FAIL : status;
 }
-// XPersistentLocalStorageSpaceInfo: available and used bytes
+// XPersistentLocalStorageSpaceInfo: availableFreeBytes, totalFreeBytes, usedBytes, totalBytes
 HRESULT WINAPI storage_space(void *, std::uint64_t *info) {
     if (!info)
         return E_POINTER;
-    info[0] = 1ull << 30;
-    info[1] = 0;
+    constexpr std::uint64_t free_bytes = 1ull << 30;
+    info[0] = free_bytes;
+    info[1] = free_bytes;
+    info[2] = 0;
+    info[3] = free_bytes;
     return S_OK;
 }
 
@@ -232,9 +235,24 @@ HRESULT WINAPI storage_prompt_result(void *, XAsyncBlock *block) {
 // XPackage: the title is one package, all of it installed, mounted where it was unpacked
 std::string package_identifier() {
     const auto name = config_text("name");
-    return name.empty() ? "XValkyrie.Title_1.0.0.0_x64__0000000000000" : name + "_x64__title";
+    if (name.empty())
+        return "XValkyrie.Title_x64__00000000000";
+    const auto candidate = name + "_x64";
+    if (candidate.size() <= 32)
+        return candidate;
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    for (const unsigned char ch : name)
+        hash = (hash ^ ch) * 0x100000001b3ull;
+    char suffix[18] = {};
+    std::snprintf(suffix, sizeof suffix, "_%016llx", static_cast<unsigned long long>(hash));
+    return name.substr(0, 15) + suffix;
 }
 HRESULT WINAPI package_identifier_of_process(void *, std::size_t size, char *buffer) {
+    return copy_text(package_identifier(), size, buffer, nullptr);
+}
+HRESULT WINAPI package_identifier_of_mount(void *, void *handle, std::size_t size, char *buffer) {
+    if (!handle)
+        return E_INVALIDARG;
     return copy_text(package_identifier(), size, buffer, nullptr);
 }
 bool WINAPI is_packaged(void *) { return true; }
@@ -316,7 +334,7 @@ struct WriteStats {
 HRESULT WINAPI write_stats(void *, WriteStats *stats) {
     if (!stats)
         return E_POINTER;
-    *stats = {600000, 1ull << 30, 0, 0};
+    *stats = {300000, 1ull << 30, 0, 0};
     return S_OK;
 }
 // storage_mount: XPersistentLocalStorageMountForPackage
@@ -518,6 +536,7 @@ void install_system() {
     implement("XLaunchRestartOnCrash", &succeeded);
     implement("XUserIsSignOutPresent", &no);
     implement("XPackageGetCurrentProcessPackageIdentifier", &package_identifier_of_process);
+    implement("XPackageGetIdentifier", &package_identifier_of_mount);
     implement("XPackageIsPackagedProcess", &is_packaged);
     implement("XPackageGetUserLocale", &user_locale);
     implement("XPackageFindChunkAvailability", &chunk_availability);

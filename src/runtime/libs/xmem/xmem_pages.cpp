@@ -31,6 +31,12 @@ constexpr ULONG_PTR frames = page >> 12;
 constexpr DWORD allocation_types =
     MEM_COMMIT | MEM_RESERVE | MEM_RESET | MEM_TOP_DOWN | MEM_WRITE_WATCH | MEM_RESET_UNDO;
 constexpr DWORD protections = 0xff | PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE;
+DWORD host_protect(DWORD protect, DWORD type = MEM_COMMIT) {
+    DWORD masked = protect & protections;
+    if ((masked & 0xff) == 0)
+        masked |= (type == MEM_RESERVE) ? PAGE_NOACCESS : PAGE_READWRITE;
+    return masked;
+}
 
 struct Mapping {
     ULONG_PTR page;
@@ -210,8 +216,9 @@ bool map(Physical &state, Reservation &reservation, std::uintptr_t address, ULON
         std::memset(at, 0, page);
     state.dirty[number] = false;
     DWORD previous;
-    if ((protect & protections) != PAGE_READWRITE)
-        VirtualProtect(at, page, protect & protections, &previous);
+    const auto host_prot = host_protect(protect);
+    if (host_prot != PAGE_READWRITE)
+        VirtualProtect(at, page, host_prot, &previous);
     reservation.views[address] = {number, owned};
     if (state.check) {
         if (state.where.contains(number) && state.told++ < 200) {
@@ -283,7 +290,7 @@ bool commit(std::uintptr_t address, std::uintptr_t size, DWORD protect) {
     for (auto at = address & ~(page - 1); at < end; at += page) {
         if (reservation->views.contains(at) || reservation->promoted.contains(at)) {
             DWORD previous;
-            VirtualProtect(reinterpret_cast<void *>(at), page, protect & protections, &previous);
+            VirtualProtect(reinterpret_cast<void *>(at), page, host_protect(protect), &previous);
             continue;
         }
         ULONG_PTR number;
@@ -325,12 +332,12 @@ void *WINAPI virtual_alloc_ex(HANDLE process, void *address, SIZE_T size, DWORD 
             return VirtualAlloc2(process, address, size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
                                  PAGE_NOACCESS, &parameter, 1);
     }
+    const auto host_prot = host_protect(protect, type & allocation_types);
     auto *result = own && !address ? VirtualAlloc2(process, nullptr, size, type & allocation_types,
-                                                   protect & protections, &parameter, 1)
+                                                   host_prot, &parameter, 1)
                                    : nullptr;
     if (!result)
-        result =
-            VirtualAllocEx(process, address, size, type & allocation_types, protect & protections);
+        result = VirtualAllocEx(process, address, size, type & allocation_types, host_prot);
     if (result && type & MEM_COMMIT)
         note_mapped(reinterpret_cast<std::uintptr_t>(result),
                     reinterpret_cast<std::uintptr_t>(result) + size);
@@ -389,7 +396,7 @@ BOOL WINAPI virtual_free(void *address, SIZE_T size, DWORD type) {
 BOOL WINAPI virtual_protect(void *address, SIZE_T size, DWORD protect, DWORD *previous) {
     note_mapped(reinterpret_cast<std::uintptr_t>(address),
                 reinterpret_cast<std::uintptr_t>(address) + size);
-    return VirtualProtect(address, size, protect & protections, previous);
+    return VirtualProtect(address, size, host_protect(protect), previous);
 }
 
 BOOL WINAPI allocate_title_physical_pages(HANDLE, DWORD type, ULONG_PTR *count, ULONG_PTR *pages) {
@@ -618,9 +625,15 @@ BOOL WINAPI xmem_virtual_query(HANDLE process, void *address, BasicInformation *
 // XMEM_WORKING_SET_STATISTICS: what a title may use, from what the host has
 struct WorkingSet {
     SIZE_T game_limit, game_used, tools_limit, tools_used;
-    UINT32 stack_used, kernel_pool_used;
+    UINT32 stack_used, game_allocated_physical_page_count;
     SIZE_T gpu_limit, gpu_used, tools_gpu_limit, tools_gpu_used;
+    UINT32 kernel_pool_used, kernel_pool_limit;
+    UINT32 direct_storage_used, frame_preserve_buffer_size;
+    SIZE_T game_used_peak;
+    UINT32 gpu_page_table_size, cpu_page_table_size;
+    SIZE_T reserved[2];
 };
+static_assert(sizeof(WorkingSet) == 120);
 BOOL WINAPI xmem_working_set_statistics(DWORD, WorkingSet *statistics) {
     if (!statistics) {
         SetLastError(ERROR_INVALID_PARAMETER);
@@ -638,7 +651,59 @@ BOOL WINAPI xmem_working_set_statistics(DWORD, WorkingSet *statistics) {
     // sizes its pools and what it streams in by what is left of its limit.
     const SIZE_T limit = std::min<ULONGLONG>(title_memory(console_model()), host.ullTotalPhys);
     const SIZE_T used = std::min<ULONGLONG>(process.PrivateUsage, limit);
-    *statistics = {limit, used, 0, 0, 0, 0, limit, used, 0, 0};
+    const SIZE_T peak = std::min<ULONGLONG>(process.PeakPagefileUsage, limit);
+    *statistics = {};
+    statistics->game_limit = limit;
+    statistics->game_used = used;
+    statistics->gpu_limit = limit;
+    statistics->gpu_used = used;
+    statistics->game_used_peak = std::max(used, peak);
+    return TRUE;
+}
+struct PhysicalMemoryLayout {
+    ULONG_PTR lowest_page_number;
+    ULONG_PTR lowest_page_number_gpu_optimal;
+};
+BOOL WINAPI xmem_physical_memory_layout(PhysicalMemoryLayout *layout) {
+    if (!layout) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *layout = {frames, frames};
+    return TRUE;
+}
+struct Win32HeapStatistics {
+    SIZE_T segment_commit_size;
+    SIZE_T large_alloc_commit_size;
+    SIZE_T reserved[6];
+};
+static_assert(sizeof(Win32HeapStatistics) == 64);
+BOOL WINAPI xmem_win32_heap_statistics(HANDLE heap, Win32HeapStatistics *statistics) {
+    if (!heap || !statistics) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *statistics = {};
+    return TRUE;
+}
+HANDLE WINAPI xmem_create_win32_heap(ULONGLONG flags, void *base_address) {
+    if ((flags & 2) && !base_address) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    return HeapCreate(0, 0, 0);
+}
+void WINAPI xmem_set_win32_heap_tracking_hooks(void *, void *, void *) {}
+void *WINAPI xmem_get_title_heap() { return GetProcessHeap(); }
+BOOL WINAPI xmem_set_win32_heap_name(HANDLE, const char *, SIZE_T) { return TRUE; }
+BOOL WINAPI xmem_get_win32_heap_name(HANDLE, char *buffer, SIZE_T size, SIZE_T *returned) {
+    if (returned)
+        *returned = 1;
+    if (!buffer || !size) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    buffer[0] = '\0';
     return TRUE;
 }
 BOOL WINAPI no() { return FALSE; }
@@ -680,8 +745,12 @@ HRESULT WINAPI allocate_graphics_memory(SIZE_T size, UINT64 alignment, UINT64 ad
 HRESULT WINAPI free_graphics_memory(void *address) { return d3d_free_graphics_memory(address); }
 
 namespace {
-// XMemSetOption(option, value): tuning of the console's allocator, which is not this one
-HRESULT WINAPI xmem_set_option(UINT, std::uint64_t) { return S_OK; }
+struct XMemOption {
+    std::uint32_t option;
+    std::uint64_t value;
+};
+static_assert(sizeof(XMemOption) == 16);
+void WINAPI xmem_set_option(const XMemOption *) {}
 } // namespace
 
 void install_xmem(Registry &registry) {
@@ -694,11 +763,17 @@ void install_xmem(Registry &registry) {
         {"XMemVirtualAlloc", erase(xmem_virtual_alloc)},
         {"XMemVirtualQuery", erase(xmem_virtual_query)},
         {"XMemAllocatePhysicalPages", erase(xmem_allocate_physical_pages)},
+        {"XMemGetPhysicalMemoryLayout", erase(xmem_physical_memory_layout)},
         {"XMemFreePhysicalPages", erase(xmem_free_physical_pages)},
         {"XMemMapPhysicalPages", erase(xmem_map_physical_pages)},
         {"XMemMapPhysicalPagesScatter", erase(xmem_map_physical_pages_scatter)},
         {"XMemGetWorkingSetStatistics", erase(xmem_working_set_statistics)},
-        {"XMemGetWin32HeapStatistics", erase(not_implemented)},
+        {"XMemCreateWin32Heap", erase(xmem_create_win32_heap)},
+        {"XMemSetWin32HeapTrackingHooks", erase(xmem_set_win32_heap_tracking_hooks)},
+        {"XMemGetWin32HeapStatistics", erase(xmem_win32_heap_statistics)},
+        {"XMemGetTitleHeap", erase(xmem_get_title_heap)},
+        {"XMemSetWin32HeapName", erase(xmem_set_win32_heap_name)},
+        {"XMemGetWin32HeapName", erase(xmem_get_win32_heap_name)},
         {"XMemIsToolsMemAvailable", erase(no)},
         {"XMemSetOption", erase(xmem_set_option)},
         {"XMemTransferMemory", erase(xmem_transfer_memory)},

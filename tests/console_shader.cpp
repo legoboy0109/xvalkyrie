@@ -558,3 +558,104 @@ TEST_CASE("a heap shader indexes dynamic table views and sampler tables in the d
           std::string::npos);
     CHECK(source->find("SamplerDescriptorHeap[min(xv_ud2 + 2u, 2047u)]") != std::string::npos);
 }
+
+TEST_CASE("an ACCC FSPX compute container and offsetted root descriptor s_load_dwordx4 translate") {
+    // s_add_u32 s12, s4, 0x20
+    // s_addc_u32 s13, s5, 0
+    // s_load_dwordx4 s[16:19], s[12:13], 0x10
+    // s_bitset1_b32 s16, 3
+    // s_lshl_b64 s[18:19], s[16:17], 2
+    // v_mov_b32 v4, s18
+    // s_mov_b32 s10, s6
+    // s_or_b32 s11, s7, 0x00040000
+    // buffer_store_dword v4, v0, s[10:13], 0 idxen
+    // s_endpgm
+    const std::uint32_t isa[] = {
+        0xd5801111, 0x03ff0000, 0x22223333, // leading hash op skipped
+        0x800cff04, 0x00000020,             // s_add_u32 s12, s4, 0x20
+        0x820d8005,                         // s_addc_u32 s13, s5, 0
+        0xf4080406, 0xfa000010,             // s_load_dwordx4 s[16:19], s[12:13], 0x10
+        0xbe901d83,                         // s_bitset1_b32 s16, 3
+        0x8f928210,                         // s_lshl_b64 s[18:19], s[16:17], 2
+        0x7e080212,                         // v_mov_b32 v4, s18
+        0xbe880306,                         // s_mov_b32 s8, s6
+        0x8809ff07, 0x00040000,             // s_or_b32 s9, s7, 0x00040000
+        0xe0702000, 0x80020400,             // buffer_store_dword v4, v0, s[8:11], 0 idxen
+        end_program};
+
+    D3D12_ROOT_PARAMETER params[2]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params[0].Descriptor = {0, 0};
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    params[1].Descriptor = {0, 0};
+    const D3D12_ROOT_SIGNATURE_DESC rs_desc{2, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ID3DBlob *rs_blob = nullptr;
+    REQUIRE(SUCCEEDED(
+        D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &rs_blob, nullptr)));
+    const auto *const rs_dxbc = static_cast<const std::uint8_t *>(rs_blob->GetBufferPointer());
+    std::uint32_t rs_at = 0, rs_sz = 0;
+    std::memcpy(&rs_at, rs_dxbc + 32, 4);
+    std::memcpy(&rs_sz, rs_dxbc + rs_at + 4, 4);
+    const std::vector<std::uint8_t> rts0(rs_dxbc + rs_at + 8, rs_dxbc + rs_at + 8 + rs_sz);
+    rs_blob->Release();
+
+    // Build an ACCC (FSPX) part + RTS0 inside a stripped DXBC container
+    std::vector<std::uint8_t> accc(80 + 28 + 32 + sizeof isa + 24 + 64, 0);
+    const auto put_accc = [&](std::size_t off, std::uint32_t v) {
+        std::memcpy(accc.data() + off, &v, 4);
+    };
+    std::memcpy(accc.data(), "FSPX", 4);
+    put_accc(4, 1);
+    put_accc(8, 3);
+    put_accc(12, static_cast<std::uint32_t>(accc.size()));
+    const std::uint32_t pkt_off = 80, isa_off = 140, meta_off = 140 + sizeof isa;
+    put_accc(16, 0);
+    put_accc(20, pkt_off);
+    put_accc(24, 28);
+    put_accc(32, 6);
+    put_accc(36, isa_off);
+    put_accc(40, static_cast<std::uint32_t>(sizeof isa));
+    put_accc(48, 7);
+    put_accc(52, meta_off);
+    put_accc(56, 24 + 64);
+    put_accc(pkt_off + 12, (4u << 16) | 8u);
+    put_accc(pkt_off + 16, 2u);
+    put_accc(pkt_off + 24, 0x8cu);
+    std::memcpy(accc.data() + isa_off, isa, sizeof isa);
+    put_accc(meta_off + 24, 0x41);
+    put_accc(meta_off + 28, 0x100);
+    put_accc(meta_off + 44, 0x000402);
+    put_accc(meta_off + 56, 0x41);
+    put_accc(meta_off + 60, 0x103);
+    put_accc(meta_off + 76, 0x010602);
+
+    const std::size_t rts0_part_off = 40;
+    const std::size_t accc_part_off = rts0_part_off + 8 + ((rts0.size() + 3) & ~std::size_t{3});
+    std::vector<std::uint8_t> container(accc_part_off + 8 + accc.size(), 0);
+    const auto put_c = [&](std::size_t off, std::uint32_t v) {
+        std::memcpy(container.data() + off, &v, 4);
+    };
+    std::memcpy(container.data(), "DXBC", 4);
+    put_c(20, 1);
+    put_c(24, static_cast<std::uint32_t>(container.size()));
+    put_c(28, 2);
+    put_c(32, static_cast<std::uint32_t>(rts0_part_off));
+    put_c(36, static_cast<std::uint32_t>(accc_part_off));
+    std::memcpy(container.data() + rts0_part_off, "RTS0", 4);
+    put_c(rts0_part_off + 4, static_cast<std::uint32_t>(rts0.size()));
+    std::memcpy(container.data() + rts0_part_off + 8, rts0.data(), rts0.size());
+    std::memcpy(container.data() + accc_part_off, "ACCC", 4);
+    put_c(accc_part_off + 4, static_cast<std::uint32_t>(accc.size()));
+    std::memcpy(container.data() + accc_part_off + 8, accc.data(), accc.size());
+
+    CHECK(console_only_shader(container));
+    std::string why;
+    const auto source = console_shader_source(ShaderStage::compute, container, &why);
+    INFO(why);
+    REQUIRE(source);
+    INFO(*source);
+    CHECK(source->find("[numthreads(8, 4, 2)]") != std::string::npos);
+    CHECK(source->find("ByteAddressBuffer t0_0") != std::string::npos);
+    CHECK(source->find("RWByteAddressBuffer u0_0") != std::string::npos);
+    CHECK(console_shader_errors(ShaderStage::compute, *source).empty());
+}

@@ -1,5 +1,6 @@
 #include "runtime/common/runtime.hpp"
 #include "runtime/libs/dstorage_xs/dstorage_xs.hpp"
+#include "runtime/libs/xg_x/xg_x.hpp"
 #include "runtime/libs/xg_x/xg_x_bcpack.hpp"
 #include "runtime/libs/xmem/xmem.hpp"
 #include <algorithm>
@@ -18,12 +19,18 @@ using namespace xv::runtime;
 
 constexpr GUID older_factory{
     0xfb3b54ac, 0xbf82, 0x463a, {0xb7, 0x77, 0x73, 0x19, 0x58, 0x37, 0x86, 0x4d}};
+constexpr GUID factory_x1{
+    0xc74c2a5b, 0x1e43, 0x46a5, {0xa2, 0x24, 0x91, 0x16, 0x35, 0x8e, 0x11, 0x18}};
 constexpr GUID newer_factory{
     0x62959d11, 0xd45f, 0x4884, {0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae}};
 constexpr GUID older_queue{
     0xa3f6649a, 0x8c2c, 0x4b3a, {0x8b, 0x6e, 0x10, 0x18, 0x6a, 0x04, 0xb9, 0xbc}};
 constexpr GUID newer_queue{
     0x3c02cb0c, 0xc050, 0x4195, {0x99, 0xa1, 0xa1, 0xce, 0x94, 0xba, 0x33, 0xc5}};
+constexpr GUID queue_x2{
+    0x3af5c948, 0x6297, 0x426c, {0xbf, 0xfc, 0x8f, 0x18, 0x95, 0x9f, 0xb8, 0x7b}};
+constexpr GUID file_iid{
+    0x43704f9f, 0x27c6, 0x4a9f, {0x88, 0x15, 0xd1, 0x65, 0x27, 0x89, 0x4d, 0xf4}};
 constexpr GUID unknown_iid{
     0x01234567, 0x89ab, 0xcdef, {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef}};
 
@@ -74,9 +81,11 @@ constexpr UINT64 zlib_decompress = 1, destination_is_physical_pages = 1ull << 21
 constexpr UINT64 bcpack_mode(unsigned bc) { return UINT64{bc} << 1; }
 struct ErrorRecord {
     UINT32 failures;
+    UINT32 pad;
     HRESULT first;
-    std::uint8_t rest[1024];
+    std::uint8_t rest[644];
 };
+static_assert(sizeof(ErrorRecord) == 656 && offsetof(ErrorRecord, first) == 8);
 
 // a queue of requests from memory, which runs what it is given once it is submitted, on a
 // thread of its own
@@ -276,13 +285,16 @@ std::uint64_t bc4_block(unsigned e0, unsigned e1, unsigned add) {
 } // namespace
 
 TEST_CASE("the DirectStorage factory answers the IIDs of the older and the newer kit") {
-    void *older = nullptr, *newer = nullptr, *none = &older;
+    void *older = nullptr, *mid = nullptr, *newer = nullptr, *none = &older;
     REQUIRE(get_factory(older_factory, &older) == S_OK);
+    REQUIRE(get_factory(factory_x1, &mid) == S_OK);
     REQUIRE(get_factory(newer_factory, &newer) == S_OK);
+    CHECK(older == mid);
     CHECK(older == newer);
     CHECK(get_factory(unknown_iid, &none) == E_NOINTERFACE);
     CHECK(none == nullptr);
     static_cast<IUnknown *>(older)->Release();
+    static_cast<IUnknown *>(mid)->Release();
     static_cast<IUnknown *>(newer)->Release();
 }
 
@@ -319,13 +331,61 @@ TEST_CASE("the newer factory makes a queue from the longer description in slot 1
         NewerQueueDesc desc;
         UINT16 empty_slots, until_submit;
     } info{};
-    REQUIRE(call(factory, 10, &desc, &newer_queue, &queue) == S_OK);
+    REQUIRE(call(factory, 10, &desc, &queue_x2, &queue) == S_OK);
     using Query1 = void(STDMETHODCALLTYPE *)(void *, Info *);
     reinterpret_cast<Query1>((*static_cast<void ***>(queue))[13])(queue, &info);
     CHECK(info.desc.unknown == 1);
     CHECK(info.desc.desc.capacity == 64);
     static_cast<IUnknown *>(queue)->Release();
     static_cast<IUnknown *>(factory)->Release();
+}
+
+TEST_CASE("IDStorageFileX::GetHandle returns a duplicate handle the title may close") {
+    wchar_t temp_dir[MAX_PATH]{}, temp_file[MAX_PATH]{};
+    REQUIRE(GetTempPathW(MAX_PATH, temp_dir) > 0);
+    REQUIRE(GetTempFileNameW(temp_dir, L"xvd", 0, temp_file) != 0);
+    {
+        HANDLE h = CreateFileW(temp_file, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(h != INVALID_HANDLE_VALUE);
+        DWORD written = 0;
+        const char payload[16] = "DirectStorageOK";
+        REQUIRE(WriteFile(h, payload, sizeof payload, &written, nullptr));
+        CloseHandle(h);
+    }
+
+    void *factory = nullptr, *file = nullptr, *queue = nullptr;
+    REQUIRE(get_factory(factory_x1, &factory) == S_OK);
+    REQUIRE(call(factory, 4, temp_file, &file_iid, &file) == S_OK);
+    REQUIRE(file != nullptr);
+
+    using GetHandleFn = HANDLE(STDMETHODCALLTYPE *)(void *);
+    const HANDLE dup = reinterpret_cast<GetHandleFn>((*static_cast<void ***>(file))[4])(file);
+    REQUIRE(dup != INVALID_HANDLE_VALUE);
+    LARGE_INTEGER size{};
+    CHECK(GetFileSizeEx(dup, &size));
+    CHECK(size.QuadPart == 16);
+    REQUIRE(CloseHandle(dup));
+
+    const QueueDesc qdesc{0, 64, 0, "file"};
+    REQUIRE(call(factory, 3, &qdesc, &queue_x2, &queue) == S_OK);
+    char read_buf[16]{};
+    const Request req{0, read_buf, 0, 16, file, 0, 16, 0, 0, "read"};
+    auto *const done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    call_void(queue, 3, &req);
+    call_void(queue, 12, done);
+    call_void(queue, 6);
+    CHECK(WaitForSingleObject(done, 10000) == WAIT_OBJECT_0);
+    CloseHandle(done);
+    ErrorRecord err{};
+    call_void(queue, 10, &err);
+    CHECK(err.failures == 0);
+    CHECK(std::string_view(read_buf) == "DirectStorageOK");
+
+    static_cast<IUnknown *>(queue)->Release();
+    static_cast<IUnknown *>(file)->Release();
+    static_cast<IUnknown *>(factory)->Release();
+    DeleteFileW(temp_file);
 }
 
 TEST_CASE("a request writes to the title's physical pages, across a page's end") {
@@ -534,4 +594,114 @@ TEST_CASE("a request inflates, then unpacks BCPack, into the title's memory") {
     CHECK_FALSE(modules::use_bcpack_tables(std::span(stream)));
     request.options = source_memory | bcpack_mode(4);
     CHECK(queue.run(request).first == E_NOTIMPL);
+}
+
+TEST_CASE("DirectStorage MDU swizzle modes interleave shuffled BC1, BC3, BC4 and BC5 groups") {
+    Registry xg_reg;
+    modules::install_xg(xg_reg, "xg_xs.dll");
+    using ShuffleFn =
+        HRESULT(__cdecl *)(const void *, void *, std::size_t, std::uint32_t, std::uint32_t *);
+    auto *const shuffle = reinterpret_cast<ShuffleFn>(
+        xg_reg.find("xg_xs.dll", "XGShuffleTextureBufferForDirectStorage"));
+    REQUIRE(shuffle != nullptr);
+
+    MemoryQueue queue;
+    constexpr auto swizzle_bits = [](std::uint32_t mode) { return UINT64{mode} << 5; };
+
+    // 2 groups of 16 KB for BC1 (32 KB), 2 groups of 32 KB for BC4/BC3/BC5 (64 KB)
+    {
+        const auto orig = pattern(32768, 11);
+        std::vector<std::uint8_t> disk(orig.size()), mdu(orig.size()), rec(orig.size());
+        std::uint32_t mode = 0;
+        REQUIRE(shuffle(orig.data(), disk.data(), orig.size(), 71, &mode) == S_OK);
+        CHECK(mode == 1);
+        const auto z = stored_zlib(disk);
+        const Request req{source_memory | zlib_decompress | swizzle_bits(mode),
+                          mdu.data(),
+                          0,
+                          static_cast<UINT32>(mdu.size()),
+                          const_cast<std::uint8_t *>(z.data()),
+                          0,
+                          static_cast<UINT32>(z.size())};
+        REQUIRE(queue.run(req).failures == 0);
+        for (std::size_t g = 0; g < 2; ++g) {
+            const auto *b = mdu.data() + g * 16384;
+            for (std::size_t i = 0; i < 2048; ++i) {
+                auto *o = rec.data() + g * 16384 + i * 8;
+                std::memcpy(o, b + i * 2, 2);
+                std::memcpy(o + 2, b + 4096 + i * 2, 2);
+                std::memcpy(o + 4, b + 8192 + i * 4, 4);
+            }
+        }
+        CHECK(rec == orig);
+    }
+    {
+        const auto orig = pattern(65536, 22);
+        std::vector<std::uint8_t> disk(orig.size()), mdu(orig.size()), rec(orig.size());
+        std::uint32_t mode = 0;
+        REQUIRE(shuffle(orig.data(), disk.data(), orig.size(), 80, &mode) == S_OK);
+        CHECK(mode == 2);
+        const Request req{source_memory | swizzle_bits(mode), mdu.data(),  0,
+                          static_cast<UINT32>(mdu.size()),    disk.data(), 0,
+                          static_cast<UINT32>(disk.size())};
+        REQUIRE(queue.run(req).failures == 0);
+        for (std::size_t g = 0; g < 2; ++g) {
+            const auto *b = mdu.data() + g * 32768;
+            for (std::size_t i = 0; i < 4096; ++i) {
+                auto *o = rec.data() + g * 32768 + i * 8;
+                o[0] = b[i];
+                o[1] = b[4096 + i];
+                std::memcpy(o + 2, b + 8192 + i * 6, 6);
+            }
+        }
+        CHECK(rec == orig);
+    }
+    {
+        const auto orig = pattern(65536, 33);
+        std::vector<std::uint8_t> disk(orig.size()), mdu(orig.size()), rec(orig.size());
+        std::uint32_t mode = 0;
+        REQUIRE(shuffle(orig.data(), disk.data(), orig.size(), 77, &mode) == S_OK);
+        CHECK(mode == 3);
+        const Request req{source_memory | swizzle_bits(mode), mdu.data(),  0,
+                          static_cast<UINT32>(mdu.size()),    disk.data(), 0,
+                          static_cast<UINT32>(disk.size())};
+        REQUIRE(queue.run(req).failures == 0);
+        for (std::size_t g = 0; g < 2; ++g) {
+            const auto *b = mdu.data() + g * 32768;
+            for (std::size_t i = 0; i < 2048; ++i) {
+                auto *o = rec.data() + g * 32768 + i * 16;
+                o[0] = b[i];
+                o[1] = b[2048 + i];
+                std::memcpy(o + 2, b + 4096 + i * 6, 6);
+                std::memcpy(o + 8, b + 16384 + i * 2, 2);
+                std::memcpy(o + 10, b + 20480 + i * 2, 2);
+                std::memcpy(o + 12, b + 24576 + i * 4, 4);
+            }
+        }
+        CHECK(rec == orig);
+    }
+    {
+        const auto orig = pattern(65536, 44);
+        std::vector<std::uint8_t> disk(orig.size()), mdu(orig.size()), rec(orig.size());
+        std::uint32_t mode = 0;
+        REQUIRE(shuffle(orig.data(), disk.data(), orig.size(), 83, &mode) == S_OK);
+        CHECK(mode == 4);
+        const Request req{source_memory | swizzle_bits(mode), mdu.data(),  0,
+                          static_cast<UINT32>(mdu.size()),    disk.data(), 0,
+                          static_cast<UINT32>(disk.size())};
+        REQUIRE(queue.run(req).failures == 0);
+        for (std::size_t g = 0; g < 2; ++g) {
+            const auto *b = mdu.data() + g * 32768;
+            for (std::size_t i = 0; i < 2048; ++i) {
+                auto *o = rec.data() + g * 32768 + i * 16;
+                o[0] = b[i];
+                o[1] = b[2048 + i];
+                std::memcpy(o + 2, b + 4096 + i * 6, 6);
+                o[8] = b[16384 + i];
+                o[9] = b[18432 + i];
+                std::memcpy(o + 10, b + 20480 + i * 6, 6);
+            }
+        }
+        CHECK(rec == orig);
+    }
 }

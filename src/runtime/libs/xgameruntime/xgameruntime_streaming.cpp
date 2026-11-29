@@ -111,6 +111,20 @@ HRESULT WINAPI display_details(void *, Client, std::uint32_t, float, float, void
 HRESULT WINAPI set_resolution(void *, std::uint32_t, std::uint32_t) {
     return e_client_not_connected;
 }
+HRESULT WINAPI experimental_orientation(void *, Client, std::uint32_t *orientation) {
+    if (orientation)
+        *orientation = 0;
+    return e_client_not_connected;
+}
+HRESULT WINAPI experimental_motion_state(void *, Client, std::uint64_t, void *) {
+    return e_client_not_connected;
+}
+HRESULT WINAPI experimental_motion_info(void *, Client, std::uint32_t *info) {
+    if (info)
+        *info = 0;
+    return e_client_not_connected;
+}
+void WINAPI send_debug_message(void *, Client, std::uint32_t, const char *) {}
 
 struct BroadcastStatus {
     bool can_start, any_app_broadcasting, capture_resource_unavailable, game_stream_in_progress,
@@ -201,6 +215,10 @@ void install_streaming() {
     implement("XGameStreamingGetSessionId", &session_id);
     implement("XGameStreamingGetDisplayDetails", &display_details);
     implement("XGameStreamingSetResolution", &set_resolution);
+    implement("EXPERIMENTAL_XGameStreamingGetClientOrientation", &experimental_orientation);
+    implement("EXPERIMENTAL_XGameStreamingGetMotionState", &experimental_motion_state);
+    implement("EXPERIMENTAL_XGameStreamingGetMotionInfo", &experimental_motion_info);
+    implement("XGameStreamingSendDebugMessageToClient", &send_debug_message);
     implement("XAppBroadcastShowUI", &broadcast_ui);
     implement("XAppBroadcastGetStatus", &broadcast_status);
     implement("XAppCaptureGetVideoCaptureSettings", &capture_settings);

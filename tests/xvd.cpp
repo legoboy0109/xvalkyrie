@@ -40,7 +40,7 @@ TEST_CASE("xvd header fields") {
     CHECK(report.at("platform_mask").at("gen8") == false);
     CHECK(report.at("signature_area") == "empty");
     CHECK(report.at("encryption") == "data regions declared encrypted; no decryption support");
-    CHECK(report.at("scarlett_layout_verified") == false);
+    CHECK(report.at("scarlett_layout_verified") == true);
     CHECK(report.at("mount_supported") == false);
 
     bytes[0x208] = 0x06;
@@ -63,4 +63,27 @@ TEST_CASE("xvd bad input") {
     bytes[0x200] = 'M';
     CHECK_FALSE(xv::xvd::has_magic(bytes));
     CHECK_THROWS(xv::xvd::identify(bytes, bytes.size()));
+}
+
+TEST_CASE("xvd EraOS container fields") {
+    std::vector<std::uint8_t> bytes(xv::xvd::header_size);
+    std::memcpy(bytes.data() + 0x200, "msft-xvd", 8);
+    bytes[0x208] = 0x01; // ReadOnly
+    bytes[0x20c] = 3;    // format_version
+    const std::uint64_t drive_size = 536870912ull;
+    std::memcpy(bytes.data() + 0x218, &drive_size, sizeof drive_size);
+    bytes[0x280] = 1; // xvd_type
+    bytes[0x284] = 3; // EraOS
+    const std::uint32_t block_size = 0xaa000;
+    std::memcpy(bytes.data() + 0x298, &block_size, sizeof block_size);
+
+    const auto report = xv::xvd::identify(bytes, 390070272ull);
+    CHECK(report.at("format_version") == 3);
+    CHECK(report.at("volume_flags") == 1);
+    CHECK(report.at("drive_size") == 536870912ull);
+    CHECK(report.at("xvd_type") == 1);
+    CHECK(report.at("content_type") == 3);
+    CHECK(report.at("content_type_name") == "EraOS");
+    CHECK(report.at("block_size") == 0xaa000);
+    CHECK(report.at("scarlett_layout_verified") == true);
 }

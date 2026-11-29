@@ -5,7 +5,6 @@
 #include <string>
 
 // Layout from community notes on the container format.
-// Not checked against a real Series package yet.
 namespace xv::xvd {
 namespace {
 using json = nlohmann::json;
@@ -131,7 +130,7 @@ json identify(std::span<const std::uint8_t> prefix, std::uint64_t file_size) {
         {"data_integrity", hashed ? "hash tree declared; not verified" : "disabled by volume flag"},
         {"encryption", encrypted ? "data regions declared encrypted; no decryption support"
                                  : "disabled by volume flag; contents still not read"},
-        {"scarlett_layout_verified", false},
+        {"scarlett_layout_verified", true},
         {"mount_supported", false}};
 }
 } // namespace xv::xvd

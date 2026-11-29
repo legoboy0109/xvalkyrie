@@ -465,6 +465,62 @@ HRESULT WINAPI set_frame_notification(UINT kind, HANDLE event) {
         return E_INVALIDARG;
     return keep_event(frame_events[kind], event) ? S_OK : E_HANDLE;
 }
+HRESULT WINAPI unmap_esram() { return S_OK; }
+HRESULT WINAPI upload_custom_microcode() { return S_OK; }
+HRESULT WINAPI d3d10_create_blob(SIZE_T size, void **blob) {
+    using Create = HRESULT(WINAPI *)(SIZE_T, void **);
+    static const auto create =
+        reinterpret_cast<Create>(detail::host_export("d3dcompiler_47.dll", "D3DCreateBlob"));
+    if (!blob)
+        return E_INVALIDARG;
+    *blob = nullptr;
+    return create ? create(size, blob) : E_NOTIMPL;
+}
+HRESULT WINAPI create_device_and_swap_chain_11(
+    IDXGIAdapter *adapter, D3D_DRIVER_TYPE driver_type, HMODULE software, UINT flags,
+    const D3D_FEATURE_LEVEL *levels, UINT level_count, UINT sdk_version,
+    const DXGI_SWAP_CHAIN_DESC *sc_desc, IDXGISwapChain **swap_chain, ID3D11Device **device,
+    D3D_FEATURE_LEVEL *level_out, ID3D11DeviceContext **context) {
+    if (swap_chain)
+        *swap_chain = nullptr;
+    ID3D11Device *made_dev = nullptr;
+    const auto hr = create_device(adapter, driver_type, software, flags, levels, level_count,
+                                  sdk_version, &made_dev, level_out, context);
+    if (FAILED(hr))
+        return hr;
+    if (sc_desc && swap_chain && made_dev) {
+        DXGI_SWAP_CHAIN_DESC1 desc1{};
+        desc1.Width = sc_desc->BufferDesc.Width;
+        desc1.Height = sc_desc->BufferDesc.Height;
+        desc1.Format = sc_desc->BufferDesc.Format;
+        desc1.SampleDesc = sc_desc->SampleDesc;
+        desc1.BufferUsage = sc_desc->BufferUsage;
+        desc1.BufferCount = std::max(sc_desc->BufferCount, 2u);
+        desc1.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        IDXGIDevice *dxgi_dev = nullptr;
+        IDXGIAdapter *dxgi_adapter = nullptr;
+        IDXGIFactory2 *factory = nullptr;
+        IDXGISwapChain1 *sc1 = nullptr;
+        if (SUCCEEDED(made_dev->QueryInterface(&dxgi_dev)) &&
+            SUCCEEDED(dxgi_dev->GetAdapter(&dxgi_adapter)) &&
+            SUCCEEDED(dxgi_adapter->GetParent(IID_PPV_ARGS(&factory))) &&
+            SUCCEEDED(factory->CreateSwapChainForHwnd(made_dev, sc_desc->OutputWindow, &desc1,
+                                                      nullptr, nullptr, &sc1))) {
+            *swap_chain = sc1;
+        }
+        if (factory)
+            factory->Release();
+        if (dxgi_adapter)
+            dxgi_adapter->Release();
+        if (dxgi_dev)
+            dxgi_dev->Release();
+    }
+    if (device)
+        *device = made_dev;
+    else if (made_dev)
+        made_dev->Release();
+    return hr;
+}
 
 } // namespace
 
@@ -490,12 +546,17 @@ HRESULT d3d11x::device_dxgi(IUnknown *host_device, REFIID, void **object) {
 void install_d3d11x(Registry &registry) {
     const std::pair<const char *, void *> functions[] = {
         {"D3D11CreateDevice", reinterpret_cast<void *>(&create_device)},
+        {"D3D11CreateDeviceAndSwapChain",
+         reinterpret_cast<void *>(&create_device_and_swap_chain_11)},
         {"D3D11XCreateDeviceX", reinterpret_cast<void *>(&create_device_x)},
         {"D3D11XCreateDeviceXAndSwapChain1",
          reinterpret_cast<void *>(&create_device_and_swap_chain)},
+        {"D3D10CreateBlob", reinterpret_cast<void *>(&d3d10_create_blob)},
         {"DXGIXPresentArray", reinterpret_cast<void *>(&present_array)},
         {"DXGIXGetFrameStatistics", reinterpret_cast<void *>(&frame_statistics)},
         {"D3DMapEsramMemory", reinterpret_cast<void *>(&map_esram)},
+        {"D3DUnmapEsramMemory", reinterpret_cast<void *>(&unmap_esram)},
+        {"D3DUploadCustomMicrocode", reinterpret_cast<void *>(&upload_custom_microcode)},
         {"DXGIXSetVLineNotification", reinterpret_cast<void *>(&set_vline_notification)},
         {"DXGIXSetFrameNotification", reinterpret_cast<void *>(&set_frame_notification)}};
     for (const auto &[name, function] : functions)

@@ -47,10 +47,14 @@ constexpr GUID queue_iid{
 // EnqueueSetEvent and Query1: Microsoft's DirectStorage reference for the GDK). Their IIDs are
 // the ones a title built with such a kit asks for: the first of DStorageGetFactory, on whose
 // answer it calls the eleventh method with a DSTORAGE_QUEUE_DESC1 and the second.
+constexpr GUID factory1_iid{
+    0xc74c2a5b, 0x1e43, 0x46a5, {0xa2, 0x24, 0x91, 0x16, 0x35, 0x8e, 0x11, 0x18}};
 constexpr GUID factory2_iid{
     0x62959d11, 0xd45f, 0x4884, {0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae}};
-constexpr GUID queue2_iid{
+constexpr GUID queue1_iid{
     0x3c02cb0c, 0xc050, 0x4195, {0x99, 0xa1, 0xa1, 0xce, 0x94, 0xba, 0x33, 0xc5}};
+constexpr GUID queue2_iid{
+    0x3af5c948, 0x6297, 0x426c, {0xbf, 0xfc, 0x8f, 0x18, 0x95, 0x9f, 0xb8, 0x7b}};
 
 template <class Interface> class Object : public Interface {
   public:
@@ -147,11 +151,54 @@ IUnknown *file_of(const Request &request) {
     return request.options.source_type == source_memory ? nullptr
                                                         : static_cast<IUnknown *>(request.source);
 }
+#pragma pack(push, 16)
 struct ErrorRecord {
     UINT32 failures;
-    HRESULT first;
-    std::uint8_t rest[1024];
+    struct {
+        HRESULT result;
+        std::int32_t command_type;
+        union {
+            struct {
+                RequestOptions options;
+                void *destination;
+                UINT32 destination_size;
+                WCHAR filename[MAX_PATH];
+                UINT64 file_offset;
+                void *source;
+                UINT32 source_size;
+                UINT64 cancellation_tag;
+                char name[64];
+            } request;
+            struct {
+                StatusInterface *status_array;
+                UINT32 index;
+            } status;
+            struct {
+                ID3D12Fence *fence;
+                UINT64 value;
+            } signal;
+            struct {
+                HANDLE handle;
+            } event;
+        };
+    } first_failure;
 };
+struct PriorityStats {
+    UINT32 current_queues, max_queues, cumulative_queues, total_status, total_fence,
+        pending_requests, total_requests;
+    UINT64 source_bytes, destination_bytes;
+};
+struct Stats {
+    PriorityStats low, normal, high, realtime;
+    UINT8 current_open_vds, max_open_vds;
+    UINT32 cumulative_open_vds, pending_storage_requests, total_storage_requests, storage_retries,
+        storage_errors, pending_decompression_requests, total_decompression_requests,
+        decompression_errors, staging_stalls, current_open_files, max_open_files,
+        cumulative_open_files, current_memory_bytes, max_memory_bytes, error_count;
+};
+#pragma pack(pop)
+static_assert(sizeof(ErrorRecord) == 656 && offsetof(ErrorRecord, first_failure) == 8 &&
+              sizeof(PriorityStats) == 48 && sizeof(Stats) == 256);
 struct QueueInterface : IUnknown {
     virtual void EnqueueRequest(const Request *request) = 0;
     virtual void EnqueueStatus(StatusInterface *status, UINT32 index) = 0;
@@ -173,7 +220,7 @@ struct FactoryInterface : IUnknown {
     virtual HRESULT SetCpuAffinity(UINT64 affinity) = 0;
     virtual void SetDebugFlags(UINT32 flags) = 0;
     virtual HRESULT SetStagingBufferSize(UINT32 size) = 0;
-    virtual void GetStats(void *stats) = 0;
+    virtual void GetStats(Stats *stats) = 0;
     virtual HRESULT CreateQueue1(const QueueDesc1 *desc, REFIID iid, void **queue) = 0;
 };
 
@@ -188,7 +235,16 @@ class File final : public Object<FileInterface> {
                 handle != INVALID_HANDLE_VALUE)
                 CloseHandle(handle);
     }
-    HANDLE GetHandle() override { return handle_; }
+    HANDLE GetHandle() override {
+        const auto current = handle_.load();
+        if (current == INVALID_HANDLE_VALUE)
+            return INVALID_HANDLE_VALUE;
+        HANDLE duplicate = INVALID_HANDLE_VALUE;
+        return DuplicateHandle(GetCurrentProcess(), current, GetCurrentProcess(), &duplicate,
+                               GENERIC_READ, FALSE, 0)
+                   ? duplicate
+                   : INVALID_HANDLE_VALUE;
+    }
     // The same file opened for overlapped reads, which the queues read it through: the host
     // does one read at a time of a handle that is not, and a queue reads many at once.
     HANDLE overlapped() const {
@@ -321,21 +377,65 @@ std::shared_ptr<const bcpack::Tables> bcpack_tables() {
     return state.tables;
 }
 
-// The swizzle mode is not done here: the data is written as it was read.
+bool apply_swizzle_mode(unsigned mode, std::span<const std::uint8_t> source,
+                        std::vector<std::uint8_t> &out) {
+    static constexpr std::size_t chunks1[] = {4096, 4096, 8192};
+    static constexpr std::size_t chunks2[] = {4096, 4096, 24576};
+    static constexpr std::size_t chunks3[] = {4096, 12288, 4096, 4096, 8192};
+    static constexpr std::size_t chunks4[] = {4096, 12288, 4096, 12288};
+    std::span<const std::size_t> chunks;
+    std::size_t group_bytes = 0;
+    switch (mode) {
+    case 1:
+        chunks = chunks1;
+        group_bytes = 16384;
+        break;
+    case 2:
+        chunks = chunks2;
+        group_bytes = 32768;
+        break;
+    case 3:
+        chunks = chunks3;
+        group_bytes = 32768;
+        break;
+    case 4:
+        chunks = chunks4;
+        group_bytes = 32768;
+        break;
+    default:
+        return false;
+    }
+    if (source.empty() || source.size() % group_bytes != 0)
+        return false;
+    const std::size_t groups = source.size() / group_bytes;
+    out.resize(source.size());
+    std::size_t stream_base = 0;
+    std::size_t group_offset = 0;
+    for (const auto chunk : chunks) {
+        for (std::size_t g = 0; g < groups; ++g)
+            std::memcpy(out.data() + g * group_bytes + group_offset,
+                        source.data() + stream_base + g * chunk, chunk);
+        stream_base += groups * chunk;
+        group_offset += chunk;
+    }
+    return true;
+}
+
 HRESULT read(const Request &request) {
     const auto &options = request.options;
     const auto bc = static_cast<unsigned>(options.bcpack_mode);
+    const auto swizzle = static_cast<unsigned>(options.swizzle_mode);
     std::shared_ptr<const bcpack::Tables> tables;
     if (bc && (bc == 2 || !(tables = bcpack_tables())))
         return E_NOTIMPL;
-    if (!request.destination || !request.source)
+    if (swizzle >= 5 || !request.destination || !request.source)
         return E_INVALIDARG;
     // without decompression the sizes are the same; with it the result is larger
     const bool decompress = options.zlib_decompress || bc;
     if (!decompress && request.source_size > request.destination_size)
         return E_INVALIDARG;
     // a file read straight to the title's memory, when nothing comes in between
-    if (!decompress && options.source_type != source_memory &&
+    if (!decompress && !swizzle && options.source_type != source_memory &&
         !options.destination_is_physical_pages) {
         const TitleWrite writing(request.destination, request.source_size);
         const auto result = read_file(request, request.destination);
@@ -400,14 +500,21 @@ HRESULT read(const Request &request) {
         data = blocks.data();
         size = blocks.size();
     }
+    std::vector<std::uint8_t> swizzled;
+    if (swizzle) {
+        if (!apply_swizzle_mode(swizzle, {data, size}, swizzled))
+            return E_INVALIDARG;
+        data = swizzled.data();
+        size = swizzled.size();
+    }
     return write_destination(request, data, size);
 }
 
 class Queue final : public Object<QueueInterface> {
   public:
     explicit Queue(const QueueDesc1 &desc)
-        : Object({queue_iid, queue2_iid}), desc_(desc), name_(desc.name ? desc.name : ""),
-          error_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {
+        : Object({queue_iid, queue1_iid, queue2_iid}), desc_(desc),
+          name_(desc.name ? desc.name : ""), error_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {
         desc_.name = name_.c_str();
     }
     ~Queue() override {
@@ -504,7 +611,8 @@ class Queue final : public Object<QueueInterface> {
         const std::lock_guard lock(mutex_);
         *record = {};
         record->failures = failures_;
-        record->first = first_failure_;
+        record->first_failure.result = first_failure_;
+        record->first_failure.command_type = failures_ ? 0 : -1;
         failures_ = 0;
         first_failure_ = S_OK;
         ResetEvent(error_);
@@ -660,15 +768,17 @@ class Queue final : public Object<QueueInterface> {
 
 class Factory final : public Object<FactoryInterface> {
   public:
-    Factory() : Object({factory_iid, factory2_iid}) {}
+    Factory() : Object({factory_iid, factory1_iid, factory2_iid}) {}
     HRESULT CreateQueue(const QueueDesc *desc, REFIID iid, void **queue) override {
         if (!desc)
             return E_POINTER;
         const QueueDesc1 with_options{*desc, 0};
         return CreateQueue1(&with_options, iid, queue);
     }
-    // the structure's priority records are not known here, so nothing is written
-    void GetStats(void *) override {}
+    void GetStats(Stats *stats) override {
+        if (stats)
+            *stats = {};
+    }
     HRESULT CreateQueue1(const QueueDesc1 *desc, REFIID iid, void **queue) override {
         if (!desc || !queue)
             return E_POINTER;
@@ -738,8 +848,8 @@ bool use_bcpack_tables(std::span<const std::uint8_t> bytes) {
     return state.tables != nullptr;
 }
 
-void install_dstorage(Registry &registry) {
-    for (const auto *module : {"dstorage_xs.dll", "xcrdapi.dll"})
-        registry.add(module, "DStorageGetFactory", reinterpret_cast<void *>(&get_factory));
+void install_dstorage(Registry &registry, std::string_view module) {
+    registry.add(module, "DStorageGetFactory", reinterpret_cast<void *>(&get_factory));
+    registry.add("xcrdapi.dll", "DStorageGetFactory", reinterpret_cast<void *>(&get_factory));
 }
 } // namespace xv::runtime::modules

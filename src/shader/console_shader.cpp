@@ -37,7 +37,7 @@ namespace xv::runtime::modules {
 namespace {
 std::filesystem::path cache_folder;
 // Bumped whenever what is made for a shader changes: the cache keeps one file per version.
-constexpr int translator_version = 33;
+constexpr int translator_version = 34;
 
 using Bytes = std::span<const std::uint8_t>;
 std::uint32_t word(Bytes bytes, std::size_t at) {
@@ -237,6 +237,82 @@ class Inflate {
     Table literals_, distances_;
 };
 
+std::vector<std::uint8_t> accc_code_container(Bytes container) {
+    const auto accc = part(container, "ACCC");
+    if (accc.size() < 32 || std::memcmp(accc.data(), "FSPX", 4))
+        return {};
+    const auto section_count = word(accc, 8);
+    if (section_count == 0 || section_count > 32 || 16 + 16ull * section_count > accc.size())
+        return {};
+    Bytes packet, isa, meta;
+    for (std::uint32_t i = 0; i < section_count; ++i) {
+        const auto entry = 16 + 16 * i;
+        const auto type = word(accc, entry), offset = word(accc, entry + 4),
+                   size = word(accc, entry + 8);
+        if (offset > accc.size() || size > accc.size() - offset)
+            return {};
+        if (type == 0)
+            packet = accc.subspan(offset, size);
+        else if (type == 6)
+            isa = accc.subspan(offset, size);
+        else if (type == 7)
+            meta = accc.subspan(offset, size);
+    }
+    while (isa.size() >= 12 && (word(isa, 0) >> 16) == 0xd580)
+        isa = isa.subspan(12);
+    std::size_t code_words = 0;
+    while (code_words * 4 + 4 <= isa.size() && word(isa, code_words * 4) != 0xbf810000)
+        ++code_words;
+    if (code_words * 4 + 4 > isa.size())
+        return {};
+    ++code_words;
+
+    std::vector<std::array<std::uint32_t, 5>> records;
+    if (meta.size() >= 24) {
+        for (std::size_t at = 24; at + 32 <= meta.size(); at += 32) {
+            if (word(meta, at) != 0x41)
+                continue;
+            const auto rtype = word(meta, at + 4), packed = word(meta, at + 20);
+            const std::uint32_t count = packed & 0xff, reg = (packed >> 8) & 0xff,
+                                param = (packed >> 16) & 0xff;
+            if ((rtype & 0xf00) == 0x100)
+                records.push_back({1u, 0u, count, 0u, reg | (param << 8)});
+            else if ((rtype & 0xf00) == 0x300 || rtype == 2 || rtype == 3)
+                records.push_back({3u, 0u, count, 0u, reg | (param << 8)});
+            else if (rtype == 0)
+                records.push_back({0u, 0u, count, 0u, reg | (param << 8)});
+        }
+    }
+    records.push_back({0u, 0u, ~0u, 0u, 0u});
+
+    constexpr std::size_t region = 0x140, start = region + 0x28;
+    std::vector<std::uint8_t> out(start + 4 * code_words + 20 * records.size(), 0);
+    const auto put = [&](std::size_t at, std::uint32_t value) {
+        std::memcpy(out.data() + at, &value, 4);
+    };
+    std::memcpy(out.data(), "FSSM", 4);
+    for (std::size_t slot = 0x18; slot < 0x78; slot += 8)
+        put(slot, 0xdeadbeef);
+    put(0x48, region);
+    put(0xc0, region);
+    put(0xc8, static_cast<std::uint32_t>(0x28 + 4 * code_words));
+    put(region + 0x10, start);
+    put(region + 0x18, static_cast<std::uint32_t>(4 * code_words));
+    const std::uint32_t tx = packet.size() >= 16 ? (word(packet, 12) & 0xffff) : 1u;
+    const std::uint32_t ty = packet.size() >= 16 ? (word(packet, 12) >> 16) : 1u;
+    const std::uint32_t tz = packet.size() >= 20 ? (word(packet, 16) & 0xffff) : 1u;
+    const std::uint32_t rsrc2 = packet.size() >= 28 ? word(packet, 24) : 0x90u;
+    put(region, rsrc2);
+    put(region + 4, std::max(tx, 1u));
+    put(region + 8, std::max(ty, 1u));
+    put(region + 12, std::max(tz, 1u));
+    for (std::size_t n = 0; n < code_words; ++n)
+        put(start + 4 * n, word(isa, 4 * n));
+    for (std::size_t r = 0; r < records.size(); ++r)
+        std::memcpy(out.data() + start + 4 * code_words + 20 * r, records[r].data(), 20);
+    return out;
+}
+
 // The XDAT block of the DXIL part: after the program header, a table of sections as (type,
 // offset, size). Section 0x0d is the zlib stream with the code. An Xbox One shader has it in
 // section 0, after 8 bytes: what is in it starts with its size and has 5 at 0x18.
@@ -244,7 +320,7 @@ std::vector<std::uint8_t> code_container(Bytes container) {
     const auto dxil = part(container, "DXIL");
     constexpr std::size_t xdat = 24;
     if (dxil.size() < xdat + 16 || std::memcmp(dxil.data() + xdat, "XDAT", 4))
-        return {};
+        return accc_code_container(container);
     const auto block = dxil.subspan(xdat);
     for (std::size_t entry = 12; entry + 12 <= std::min<std::size_t>(block.size(), 12 + 16 * 12);
          entry += 12) {
@@ -270,7 +346,7 @@ std::vector<std::uint8_t> code_container(Bytes container) {
             return out;
         return {};
     }
-    return {};
+    return accc_code_container(container);
 }
 
 // Section 3 of an Xbox One shader's XDAT block, placed from the start of the part like its
@@ -1030,9 +1106,11 @@ HeapLayout shader_heap_layout(Bytes container) {
 bool console_only_shader(Bytes container) {
     // The program header says where its bitcode is, from the "DXIL" at offset 8. A shader
     // with console code may have its bitcode as well, and then the host runs that.
+    if (!part(container, "ACCC").empty() && !shader_has_dxil(container))
+        return true;
     const auto dxil = part(container, "DXIL");
     if (dxil.size() < 28 || std::memcmp(dxil.data() + 24, "XDAT", 4))
-        return false;
+        return !part(container, "ACGS").empty() && !shader_has_dxil(container);
     return !shader_has_dxil(container);
 }
 

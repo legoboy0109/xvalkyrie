@@ -2,8 +2,7 @@
 
 namespace xv::runtime {
 class Registry;
-namespace durango {
-// mmdevapi.dll WASAPI 7.1 float mix and async endpoint activation for ERA titles.
+namespace modules {
 void install_mmdevapi(Registry &registry);
-} // namespace durango
+} // namespace modules
 } // namespace xv::runtime

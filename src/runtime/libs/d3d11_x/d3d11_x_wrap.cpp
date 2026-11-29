@@ -444,7 +444,7 @@ void *wrap(void *host_object, Kind kind) {
         describe(words, host);
     // titles then hand resource tables to SetFastResources_Debug instead of writing packets
     if (kind == Kind::context && description.out_of_line)
-        reinterpret_cast<std::uint8_t *>(words)[description.out_of_line] = 1;
+        reinterpret_cast<std::uint8_t *>(words)[description.out_of_line] = 0x3;
     objects.emplace(host, words);
     return words;
 }

@@ -20,6 +20,7 @@ using AdapterWrapper = HRESULT (*)(IDXGIAdapter *host, IDXGIAdapter **adapter);
 void set_adapter_wrapper(AdapterWrapper wrapper);
 // the title's first direct queue, null before it has one
 ID3D12CommandQueue *direct_queue();
+ID3D12CommandQueue *unwrap_command_queue(ID3D12CommandQueue *queue);
 // a Direct3D 12 resource handed to the title: the console's methods where they differ
 void console_d3d12_resource(void *resource);
 // The console's command list on a host one, as the device makes it for the title, with a

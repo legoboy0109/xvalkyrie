@@ -7,8 +7,8 @@
 What is counted, and where it comes from:
 
   console modules   `xvboot modules durango|scarlett`: the import registry of each runtime
-  Gaming Runtime    the method tables of src/runtime/modules/gameruntime/slots.cpp against
-                    the implement("...") calls of that folder
+  Gaming Runtime    the method tables of src/runtime/libs/xgameruntime/xgameruntime_slots.cpp
+                    against the implement("...") calls of that folder
   shader code       every instruction of the translator's table, encoded and given to
                     `xvboot shader-probe`: handled if the translator has something for it
   roadmap           the check boxes of ROADMAP.md
@@ -63,8 +63,8 @@ def data_symbol(name):
 
 def gaming_runtime():
     """[(api, [(method, implemented)])] in the order of the tables."""
-    folder = ROOT / "src/runtime/modules/gameruntime"
-    slots = (folder / "slots.cpp").read_text(encoding="utf-8")
+    folder = ROOT / "src/runtime/libs/xgameruntime"
+    slots = (folder / "xgameruntime_slots.cpp").read_text(encoding="utf-8")
     tables = {name: re.findall(r'\{\s*\d+,\s*"(\w+)"\}', body)
               for name, body in re.findall(r"constexpr Method (\w+)\[\] = \{(.*?)\};", slots, re.S)}
     done = set()

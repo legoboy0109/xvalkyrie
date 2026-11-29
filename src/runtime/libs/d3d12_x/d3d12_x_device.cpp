@@ -7,6 +7,7 @@ void upload_placements_d3d12(ID3D12CommandQueue *queue) {
     // shader resource states are a direct queue's: the uploads wait for one
     if (!is_direct_queue(queue))
         return;
+    const std::lock_guard lock(uploader_mutex);
     auto uploads = take_d3d12_uploads();
     if (uploads.empty())
         return;
@@ -24,7 +25,6 @@ void upload_placements_d3d12(ID3D12CommandQueue *queue) {
                      uploads.size(), uploads[0].subresources.size());
         std::fflush(stderr);
     }
-    const std::lock_guard lock(uploader_mutex);
     static Uploader uploader;
     ID3D12Device *device = nullptr;
     queue->GetDevice(IID_PPV_ARGS(&device));
@@ -283,17 +283,111 @@ void forget_queue(ID3D12CommandQueue *queue) {
         found->second.fence->Release();
     queue_orders.erase(found);
 }
+extern std::mutex fence_mutex;
+extern std::map<ID3D12Fence *, FollowedFence> followed_fences;
+struct MemorySyncState {
+    std::mutex mutex;
+    ID3D12Device *device = nullptr;
+    ID3D12Fence *fence = nullptr;
+    UINT64 next_value = 0;
+    std::map<std::uint64_t, std::pair<ID3D12CommandQueue *, UINT64>> last_write;
+};
+MemorySyncState memory_sync;
+
+void wait_followed_and_memory_fences(ID3D12CommandQueue *queue,
+                                     std::span<const ListProxy::MemoryWait> waits) {
+    if (waits.empty())
+        return;
+    std::vector<std::pair<ID3D12Fence *, UINT64>> fence_waits;
+    {
+        const std::lock_guard lock(fence_mutex);
+        for (const auto &w : waits) {
+            for (const auto &[f, followed] : followed_fences) {
+                const auto faddr = reinterpret_cast<std::uint64_t>(&followed.completed->value);
+                if ((w.address & ~7ull) == (faddr & ~7ull)) {
+                    f->AddRef();
+                    fence_waits.emplace_back(f, w.value);
+                    break;
+                }
+            }
+        }
+    }
+    for (const auto &[f, val] : fence_waits) {
+        if (val > 0 && f->GetCompletedValue() < val) {
+            if (SUCCEEDED(queue->Wait(f, val)))
+                note_queue_wait(queue, f, val);
+        }
+        f->Release();
+    }
+    ID3D12Fence *mem_fence = nullptr;
+    UINT64 mem_val = 0;
+    {
+        const std::lock_guard lock(memory_sync.mutex);
+        if (memory_sync.fence) {
+            for (const auto &w : waits) {
+                if (const auto found = memory_sync.last_write.find(w.address & ~7ull);
+                    found != memory_sync.last_write.end() && found->second.first != queue)
+                    mem_val = std::max(mem_val, found->second.second);
+            }
+            if (mem_val > 0 && memory_sync.fence->GetCompletedValue() < mem_val) {
+                mem_fence = memory_sync.fence;
+                mem_fence->AddRef();
+            }
+        }
+    }
+    if (mem_fence) {
+        if (SUCCEEDED(queue->Wait(mem_fence, mem_val)))
+            note_queue_wait(queue, mem_fence, mem_val);
+        mem_fence->Release();
+    }
+}
+
+void signal_memory_writes(ID3D12CommandQueue *queue, std::span<const std::uint64_t> writes) {
+    if (writes.empty())
+        return;
+    const std::lock_guard lock(memory_sync.mutex);
+    ID3D12Device *dev = nullptr;
+    if (FAILED(queue->GetDevice(IID_PPV_ARGS(&dev))) || !dev)
+        return;
+    if (memory_sync.device != dev) {
+        if (memory_sync.fence)
+            memory_sync.fence->Release();
+        memory_sync.fence = nullptr;
+        memory_sync.next_value = 0;
+        memory_sync.last_write.clear();
+        memory_sync.device = dev;
+    }
+    if (!memory_sync.fence)
+        dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&memory_sync.fence));
+    dev->Release();
+    if (!memory_sync.fence)
+        return;
+    const UINT64 val = ++memory_sync.next_value;
+    if (SUCCEEDED(queue->Signal(memory_sync.fence, val))) {
+        for (const auto addr : writes)
+            memory_sync.last_write[addr & ~7ull] = {queue, val};
+    }
+}
+
 void order_before(ID3D12CommandQueue *queue, UINT count, ID3D12CommandList *const *lists) {
     bool waits = false;
+    std::vector<ListProxy::MemoryWait> mem_waits;
     {
         const std::lock_guard lock(proxy_mutex);
-        for (UINT i = 0; i < count && !waits; ++i)
-            waits =
-                list_proxies.contains(lists[i]) &&
-                static_cast<const ListProxy *>(static_cast<const void *>(lists[i]))->waits_memory;
+        for (UINT i = 0; i < count; ++i) {
+            if (!list_proxies.contains(lists[i]))
+                continue;
+            const auto *const lp =
+                static_cast<const ListProxy *>(static_cast<const void *>(lists[i]));
+            if (lp->waits_memory) {
+                waits = true;
+                mem_waits.insert(mem_waits.end(), lp->memory_waits.begin(), lp->memory_waits.end());
+            }
+        }
     }
     if (!waits)
         return;
+    wait_followed_and_memory_fences(queue, mem_waits);
     const std::lock_guard lock(order_mutex);
     auto &own = queue_orders[queue];
     for (auto &[other, order] : queue_orders) {
@@ -489,14 +583,19 @@ void STDMETHODCALLTYPE execute_command_lists(ID3D12CommandQueue *self, UINT coun
         std::fflush(stderr);
     }
     order_before(self, count, lists);
+    std::vector<std::uint64_t> all_writes;
     // the lists' work on memory, in their order (when_run)
     for (UINT i = 0; i < count; ++i) {
+        ListProxy *lp = nullptr;
         {
             const std::lock_guard lock(proxy_mutex);
-            if (!list_proxies.contains(lists[i]))
-                continue;
+            if (list_proxies.contains(lists[i]))
+                lp = static_cast<ListProxy *>(static_cast<void *>(lists[i]));
         }
-        for (const auto &work : static_cast<ListProxy *>(static_cast<void *>(lists[i]))->on_memory)
+        if (!lp)
+            continue;
+        all_writes.insert(all_writes.end(), lp->memory_writes.begin(), lp->memory_writes.end());
+        for (const auto &work : lp->on_memory)
             work();
     }
     {
@@ -509,6 +608,7 @@ void STDMETHODCALLTYPE execute_command_lists(ID3D12CommandQueue *self, UINT coun
     }
     if (!host.empty())
         self->ExecuteCommandLists(static_cast<UINT>(host.size()), host.data());
+    signal_memory_writes(self, all_writes);
     order_after(self);
     // the submission the host drops the device at
     if (static std::atomic<bool> told{false}; !told.load())
@@ -2686,6 +2786,14 @@ HRESULT WINAPI xbox_create_device(void *, const UINT *parameters, REFIID iid, vo
         overrides.push_back({108, reinterpret_cast<Slot>(&resource_allocation_info_2)});
         overrides.push_back({109, reinterpret_cast<Slot>(&create_committed_resource_2)});
         overrides.push_back({111, reinterpret_cast<Slot>(&create_feedback_view)});
+        overrides.push_back({121, reinterpret_cast<Slot>(&register_page_pool)});
+        overrides.push_back({124, reinterpret_cast<Slot>(&create_command_queue_1)});
+        overrides.push_back({128, reinterpret_cast<Slot>(&create_placed_resource_2)});
+        overrides.push_back({129, reinterpret_cast<Slot>(&create_reserved_resource_2)});
+        overrides.push_back({130, reinterpret_cast<Slot>(&create_sampler_2)});
+        overrides.push_back({134, reinterpret_cast<Slot>(&create_component_placed_resource_x2)});
+        for (const std::size_t ignored : {120, 122, 123, 125, 126, 131, 132, 135, 136, 137, 138})
+            overrides.push_back({ignored, reinterpret_cast<Slot>(&ignored_device_method)});
     }
     // all of the host's vtable, which its runtime calls past the desktop's first 44 too
     console_vtable<Family::device>(host, 96, device_slots, overrides);
@@ -2905,6 +3013,27 @@ D3D12_RESOURCE_STATES tracked_state(ID3D12Resource *resource, D3D12_RESOURCE_STA
 void set_adapter_wrapper(AdapterWrapper wrapper) { adapter_wrapper = wrapper; }
 namespace impl {
 HRESULT WINAPI succeeded() { return S_OK; }
+HRESULT WINAPI create_blob(SIZE_T size, void **blob) {
+    using Create = HRESULT(WINAPI *)(SIZE_T, void **);
+    static const auto create =
+        reinterpret_cast<Create>(detail::host_export("d3dcompiler_47.dll", "D3DCreateBlob"));
+    if (!blob)
+        return E_INVALIDARG;
+    *blob = nullptr;
+    return create ? create(size, blob) : E_NOTIMPL;
+}
+struct ZeroMemoryRange {
+    void *base_address;
+    SIZE_T size_bytes;
+};
+HRESULT WINAPI zero_memory_x(UINT count, const ZeroMemoryRange *ranges, const void *, UINT) {
+    if (count && !ranges)
+        return E_INVALIDARG;
+    for (UINT i = 0; i < count; ++i)
+        if (ranges[i].base_address && ranges[i].size_bytes)
+            std::memset(ranges[i].base_address, 0, ranges[i].size_bytes);
+    return S_OK;
+}
 HRESULT WINAPI no_debug_interface(REFIID, void **debug) {
     if (debug)
         *debug = nullptr;
@@ -2930,6 +3059,10 @@ void install(Registry &registry, std::string_view module, Target target) {
         {"D3D12ConfigureVirtualMemoryX", reinterpret_cast<void *>(&succeeded)},
         {"D3DConfigureVirtualMemory", reinterpret_cast<void *>(&succeeded)},
         {"D3DFlushEntireCpuCache", reinterpret_cast<void *>(&succeeded)},
+        {"D3D10CreateBlob", reinterpret_cast<void *>(&create_blob)},
+        {"D3D12EnableExperimentalFeatures", reinterpret_cast<void *>(&succeeded)},
+        {"D3D12UploadCustomMicrocodeX", reinterpret_cast<void *>(&succeeded)},
+        {"D3D12ZeroMemoryX", reinterpret_cast<void *>(&zero_memory_x)},
         {"D3D12CreateRootSignatureDeserializer",
          reinterpret_cast<void *>(&root_signature_deserializer)},
         {"D3D12CreateVersionedRootSignatureDeserializer",

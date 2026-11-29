@@ -13,6 +13,7 @@ namespace detail {
 // state of the system's keyboard and first gamepad, read directly
 bool direct_key(int key);
 bool direct_gamepad(GamepadState &state);
+void direct_rumble(float low_frequency, float high_frequency);
 } // namespace detail
 namespace {
 struct Description {
@@ -263,6 +264,16 @@ bool press(std::string_view id, double seconds) {
     return false;
 }
 GamepadState poll() { return merge(merge(scripted(), pressed()), read()); }
+void set_rumble(float low_frequency, float high_frequency) {
+    Settings bindings;
+    {
+        const std::lock_guard lock(mutex);
+        bindings = current;
+    }
+    if (bindings.capture == Capture::direct && bindings.host_gamepad)
+        detail::direct_rumble(std::clamp(low_frequency, 0.f, 1.f),
+                              std::clamp(high_frequency, 0.f, 1.f));
+}
 
 namespace {
 GamepadState read() {

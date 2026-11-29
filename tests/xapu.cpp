@@ -1,5 +1,9 @@
+#include "backends/input/input.hpp"
 #include "runtime/common/runtime.hpp"
 #include "runtime/libs/acphal/acphal.hpp"
+#include "runtime/libs/chad/chad.hpp"
+#include "runtime/libs/gameinput/gameinput.hpp"
+#include "runtime/libs/lamparray/lamparray.hpp"
 #include <algorithm>
 #include <catch2/catch.hpp>
 #include <cmath>
@@ -534,4 +538,263 @@ TEST_CASE("a rate conversion client gets an output's length of silence for each 
     CHECK(result.output_data_length == 480 * 8);
     CHECK(result.current_pitch == 0.5f);
     CHECK(output_of(result, 2) == Pcm(480 * 2, 0.0f));
+}
+
+TEST_CASE("acphal maps APU addresses, sizes all six SHAPE context arrays, and packs ACP messages") {
+    Registry registry;
+    modules::install_acphal(registry);
+    const auto find = [&](const char *name) { return registry.find("acphal.dll", name); };
+
+    using ApuAllocFn =
+        HRESULT(WINAPI *)(void **, std::uint32_t *, std::uint32_t, std::uint32_t, std::uint32_t);
+    using ApuFreeFn = void(WINAPI *)(void *);
+    using ApuMapVaFn = std::uint32_t(WINAPI *)(const void *);
+    using ApuMapApuFn = void *(WINAPI *)(std::uint32_t);
+    using ApuValidFn = bool(WINAPI *)(const void *, std::uint32_t);
+
+    auto *const apu_alloc = reinterpret_cast<ApuAllocFn>(find("ApuAlloc"));
+    auto *const apu_free = reinterpret_cast<ApuFreeFn>(find("ApuFree"));
+    auto *const apu_map_va = reinterpret_cast<ApuMapVaFn>(find("ApuMapVirtualAddress"));
+    auto *const apu_map_apu = reinterpret_cast<ApuMapApuFn>(find("ApuMapApuAddress"));
+    auto *const apu_valid = reinterpret_cast<ApuValidFn>(find("ApuIsVirtualAddressValid"));
+    REQUIRE((apu_alloc && apu_free && apu_map_va && apu_map_apu && apu_valid));
+
+    void *block = nullptr;
+    std::uint32_t apu_addr = 0;
+    REQUIRE(apu_alloc(&block, &apu_addr, 4096, 256, 1) == S_OK);
+    REQUIRE(block != nullptr);
+    REQUIRE(apu_addr != 0);
+    auto *const words = static_cast<std::uint32_t *>(block);
+    words[0] = 0xdeadbeefu;
+    CHECK(apu_map_va(block) == apu_addr);
+    CHECK(words[0] == 0xdeadbeefu);
+    CHECK(apu_map_va(static_cast<const char *>(block) + 64) == apu_addr + 64);
+    CHECK(apu_map_apu(apu_addr + 64) == static_cast<char *>(block) + 64);
+    std::uint32_t stack_var = 0x12345678u;
+    CHECK(apu_map_va(&stack_var) == 0);
+    CHECK(stack_var == 0x12345678u);
+    CHECK(apu_valid(block, 256));
+    CHECK_FALSE(apu_valid(static_cast<const char *>(block) + 4, 256));
+    CHECK_FALSE(apu_valid(&stack_var, 4));
+
+#pragma pack(push, 1)
+    struct ShapeContexts {
+        std::uint32_t counts[6];
+        void *contexts[6];
+        std::uint32_t apu_contexts[6];
+    };
+    struct AcpMessage {
+        std::uint32_t type, dropped, usec;
+        std::uint32_t command_type;
+        std::uint64_t command_id;
+        std::uint32_t audio_frame;
+    };
+#pragma pack(pop)
+    static_assert(sizeof(ShapeContexts) == 0x60 && sizeof(AcpMessage) == 28);
+
+    using AllocShapeFn = HRESULT(WINAPI *)(ShapeContexts *);
+    using ReleaseShapeFn = HRESULT(WINAPI *)();
+    auto *const alloc_shape = reinterpret_cast<AllocShapeFn>(find("AcpHalAllocateShapeContexts"));
+    auto *const release_shape =
+        reinterpret_cast<ReleaseShapeFn>(find("AcpHalReleaseShapeContexts"));
+    REQUIRE((alloc_shape && release_shape));
+
+    ShapeContexts shape{};
+    for (int i = 0; i < 6; ++i)
+        shape.counts[i] = 4;
+    REQUIRE(alloc_shape(&shape) == S_OK);
+    for (int i = 0; i < 6; ++i) {
+        REQUIRE(shape.contexts[i] != nullptr);
+        CHECK(shape.apu_contexts[i] != 0);
+        CHECK(apu_map_apu(shape.apu_contexts[i]) == shape.contexts[i]);
+    }
+    std::memset(shape.contexts[1], 0x5a, 4 * 160);
+    std::memset(shape.contexts[5], 0xa5, 4 * 32);
+    REQUIRE(release_shape() == S_OK);
+
+    struct AcpHalVtable {
+        HRESULT(STDMETHODCALLTYPE *connect)(void *, std::uint32_t, std::uint32_t);
+        HRESULT(STDMETHODCALLTYPE *disconnect)(void *);
+        HRESULT(STDMETHODCALLTYPE *submit)
+        (void *, std::uint32_t, std::uint64_t, std::uint32_t, const void *, std::uint32_t);
+        bool(STDMETHODCALLTYPE *pop)(void *, AcpMessage *);
+        std::uint32_t(STDMETHODCALLTYPE *count)(void *);
+        void(STDMETHODCALLTYPE *release)(void *);
+    };
+    struct AcpHal {
+        const AcpHalVtable *vtable;
+    };
+    using CreateHalFn = HRESULT(WINAPI *)(AcpHal **);
+    auto *const create_hal = reinterpret_cast<CreateHalFn>(find("AcpHalCreate"));
+    REQUIRE(create_hal != nullptr);
+
+    modules::early_audio_processor(false);
+    AcpHal *hal = nullptr;
+    REQUIRE(create_hal(&hal) == S_OK);
+    REQUIRE(hal->vtable->connect(hal, 16, 16) == S_OK);
+
+    volatile std::uint32_t *notify_flag = static_cast<volatile std::uint32_t *>(block) + 16;
+    *notify_flag = 0;
+    const std::uint32_t notify_apu = apu_map_va(const_cast<std::uint32_t *>(notify_flag));
+    REQUIRE(notify_apu != 0);
+
+    const std::uint32_t reg_mask = 0x11;
+    REQUIRE(hal->vtable->submit(hal, 2, 0, 0xffffffffu, &reg_mask, notify_apu) == S_OK);
+    CHECK(*notify_flag != 0);
+    AcpMessage msg{};
+    CHECK_FALSE(hal->vtable->pop(hal, &msg));
+
+    REQUIRE(hal->vtable->submit(hal, 4, 0xfeedcafe12345678ull, 0xffffffffu, nullptr, 0) == S_OK);
+    REQUIRE(hal->vtable->pop(hal, &msg));
+    CHECK(msg.type == 0x10);
+    CHECK(msg.command_type == 4);
+    CHECK(msg.command_id == 0xfeedcafe12345678ull);
+
+    hal->vtable->release(hal);
+    apu_free(block);
+}
+
+TEST_CASE("chad.dll connects, activates streams with status, and runs FFT and scaled convolution") {
+    Registry registry;
+    modules::install_chad(registry);
+    const auto find = [&](const char *name) { return registry.find("chad.dll", name); };
+
+#pragma pack(push, 1)
+    struct ActivationParams {
+        std::uint32_t type, options, block_frames, channels, ir_floats;
+        float *ir;
+    };
+    struct DspCmd {
+        float begin_scale, end_scale;
+        float *input, *output, *multiplier;
+    };
+    struct DspStatus {
+        std::uint32_t submitted, processed, failed;
+        HRESULT result;
+    };
+#pragma pack(pop)
+
+    using ConnectFn = HRESULT(WINAPI *)(float *, std::uint32_t, std::uint32_t, void **);
+    using DisconnectFn = HRESULT(WINAPI *)(void *);
+    using ActivateFn = HRESULT(WINAPI *)(void *, const ActivationParams *, DspStatus **, void **);
+    using DeactivateFn = HRESULT(WINAPI *)(void *);
+    using SubmitFn = HRESULT(WINAPI *)(void *, const DspCmd *, std::uint32_t *);
+    using SubmitEnvFn = HRESULT(WINAPI *)(void *, const DspCmd *, const float *, std::uint32_t *);
+
+    auto *const connect = reinterpret_cast<ConnectFn>(find("XDspConnect"));
+    auto *const disconnect = reinterpret_cast<DisconnectFn>(find("XDspDisconnect"));
+    auto *const activate_fn = reinterpret_cast<ActivateFn>(find("XDspActivate"));
+    auto *const deactivate_fn = reinterpret_cast<DeactivateFn>(find("XDspDeactivate"));
+    auto *const submit = reinterpret_cast<SubmitFn>(find("XDspSubmitCommand"));
+    auto *const submit_env = reinterpret_cast<SubmitEnvFn>(find("XDspSubmitCommandWithEnvelope"));
+    REQUIRE((connect && disconnect && activate_fn && deactivate_fn && submit && submit_env));
+
+    alignas(16) float arena[4096]{};
+    void *client = nullptr;
+    REQUIRE(connect(arena, sizeof arena, 1, &client) == S_OK);
+    REQUIRE(client != nullptr);
+
+    DspStatus *fft_status = nullptr, *ifft_status = nullptr;
+    void *fft_stream = nullptr, *ifft_stream = nullptr;
+    const ActivationParams fft_params{2, 0, 512, 1, 0, nullptr};
+    const ActivationParams ifft_params{3, 0, 512, 1, 0, nullptr};
+    REQUIRE(activate_fn(client, &fft_params, &fft_status, &fft_stream) == S_OK);
+    REQUIRE(activate_fn(client, &ifft_params, &ifft_status, &ifft_stream) == S_OK);
+    REQUIRE((fft_status && ifft_status && fft_stream && ifft_stream));
+    CHECK(fft_status->processed == 0);
+
+    float *in_time = arena;
+    float *freq = arena + 512;
+    float *out_time = arena + 2048;
+    for (int i = 0; i < 512; ++i)
+        in_time[i] = std::sin(2.0f * 3.14159265f * 8.0f * static_cast<float>(i) / 512.0f);
+
+    std::uint32_t seq = 0;
+    const DspCmd fwd_cmd{1.f, 1.f, in_time, freq, nullptr};
+    REQUIRE(submit(fft_stream, &fwd_cmd, &seq) == S_OK);
+    CHECK(seq == 1);
+    CHECK(fft_status->submitted == 1);
+    CHECK(fft_status->processed == 1);
+
+    const DspCmd inv_cmd{1.f, 1.f, freq, out_time, nullptr};
+    REQUIRE(submit(ifft_stream, &inv_cmd, &seq) == S_OK);
+    CHECK(seq == 1);
+    CHECK(ifft_status->processed == 1);
+    for (int i = 0; i < 512; ++i)
+        CHECK(std::abs(out_time[i] - in_time[i]) < 1e-4f);
+
+    CHECK(disconnect(client) == static_cast<HRESULT>(0x8ac810a4));
+    REQUIRE(deactivate_fn(fft_stream) == S_OK);
+    REQUIRE(deactivate_fn(ifft_stream) == S_OK);
+    REQUIRE(disconnect(client) == S_OK);
+}
+
+TEST_CASE("GameInput exposes battery, UI navigation, dispatcher and aggregate device") {
+    Registry registry;
+    modules::install_gameinput(registry);
+    modules::install_lamparray(registry);
+
+    using LampRegFn = HRESULT(WINAPI *)(void *, void *, std::uint64_t *);
+    using LampUnregFn = bool(WINAPI *)(std::uint64_t, std::uint64_t);
+    auto *const lamp_reg =
+        reinterpret_cast<LampRegFn>(registry.find("lamparray.dll", "RegisterLampArrayCallback"));
+    auto *const lamp_unreg = reinterpret_cast<LampUnregFn>(
+        registry.find("lamparray.dll", "UnregisterLampArrayCallback"));
+    REQUIRE((lamp_reg && lamp_unreg));
+    std::uint64_t lamp_token = 0;
+    REQUIRE(lamp_reg(&lamp_token, nullptr, &lamp_token) == S_OK);
+    CHECK(lamp_token != 0);
+    CHECK(lamp_unreg(lamp_token, 0));
+
+    using CreateFn = HRESULT(WINAPI *)(void **);
+    auto *const create =
+        reinterpret_cast<CreateFn>(registry.find("gameinput.dll", "GameInputCreate"));
+    REQUIRE(create != nullptr);
+    void *gi = nullptr;
+    REQUIRE(create(&gi) == S_OK);
+
+    const auto vcall = [](auto fn_type, void *obj, int idx, auto... args) {
+        using Fn = decltype(fn_type);
+        return reinterpret_cast<Fn>((*static_cast<void ***>(obj))[idx])(obj, args...);
+    };
+
+    void *disp = nullptr;
+    REQUIRE(vcall(static_cast<HRESULT(WINAPI *)(void *, void **)>(nullptr), gi, 14, &disp) == S_OK);
+    REQUIRE(disp != nullptr);
+    CHECK_FALSE(
+        vcall(static_cast<bool(WINAPI *)(void *, std::uint64_t)>(nullptr), disp, 3, 1000ull));
+    HANDLE wait_h = nullptr;
+    REQUIRE(vcall(static_cast<HRESULT(WINAPI *)(void *, HANDLE *)>(nullptr), disp, 4, &wait_h) ==
+            S_OK);
+    REQUIRE(wait_h != nullptr);
+    CloseHandle(wait_h);
+
+    void *agg_dev = nullptr;
+    REQUIRE(vcall(static_cast<HRESULT(WINAPI *)(void *, std::uint32_t, void **)>(nullptr), gi, 15,
+                  0x01000000u, &agg_dev) == S_OK);
+    REQUIRE(agg_dev != nullptr);
+
+    struct Battery {
+        float rate, max_rate, rem, full;
+        std::int32_t status;
+    } bat{-1.f, -1.f, -1.f, -1.f, -1};
+    vcall(static_cast<void(WINAPI *)(void *, Battery *)>(nullptr), agg_dev, 5, &bat);
+    CHECK(bat.rem == 1.f);
+    CHECK(bat.full == 1.f);
+    CHECK(bat.status == 2);
+
+    REQUIRE(xv::input::press("a", 0.5));
+    REQUIRE(xv::input::press("dpad_up", 0.5));
+    void *reading = nullptr;
+    REQUIRE(vcall(static_cast<HRESULT(WINAPI *)(void *, std::uint32_t, void *, void **)>(nullptr),
+                  gi, 4, 0x01000000u, nullptr, &reading) == S_OK);
+    REQUIRE(reading != nullptr);
+    std::uint32_t nav_buttons = 0;
+    REQUIRE(vcall(static_cast<bool(WINAPI *)(void *, std::uint32_t *)>(nullptr), reading, 24,
+                  &nav_buttons));
+    CHECK((nav_buttons & 0x00000004u) != 0);
+    CHECK((nav_buttons & 0x00000010u) != 0);
+    vcall(static_cast<ULONG(WINAPI *)(void *)>(nullptr), reading, 2);
+    xv::input::press("a", 0.0);
+    xv::input::press("dpad_up", 0.0);
 }

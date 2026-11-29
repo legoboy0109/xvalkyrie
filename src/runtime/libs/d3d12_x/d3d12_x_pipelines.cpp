@@ -520,13 +520,14 @@ HRESULT STDMETHODCALLTYPE create_compute_pipeline(ID3D12Device *self,
     ID3D12RootSignature *from_shader = nullptr;
     std::shared_ptr<const HeapUses> uses;
     bool heaps = false;
+    bool made = false;
     if (desc) {
         host = *desc;
         host.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
         heaps = heap_compute_shader(self, desc->CS);
         modules::use_heap_shaders(heaps);
-        const bool made = host_bytecode(modules::ShaderStage::compute, host.CS,
-                                        modules::HostShaderModel::sm5, {}, host.pRootSignature);
+        made = host_bytecode(modules::ShaderStage::compute, host.CS, modules::HostShaderModel::sm5,
+                             {}, host.pRootSignature);
         modules::use_heap_shaders(false);
         if (made && heaps) {
             uses = compute_heap_uses(desc->CS);
@@ -546,7 +547,8 @@ HRESULT STDMETHODCALLTYPE create_compute_pipeline(ID3D12Device *self,
         host.CS = {shader.data(), shader.size()};
         return emptied = true;
     };
-    if (desc && (ends_host_driver(desc->CS) || bvh_pipeline || console_driver_program(desc->CS)))
+    if (desc &&
+        (ends_host_driver(desc->CS) || bvh_pipeline || (!made && console_driver_program(desc->CS))))
         empty();
     HRESULT result;
     {
@@ -790,6 +792,9 @@ std::array<Slot, 48> queue_vtable_of(std::index_sequence<Index...>) {
     vtable[30] = reinterpret_cast<Slot>(&queue_present_x);
     // SetHDRToneMapperX: the picture goes to the host's display as the title made it
     vtable[31] = reinterpret_cast<Slot>(&ignored_queue_method);
+    vtable[32] = reinterpret_cast<Slot>(&queue_signal_x);
+    vtable[34] = reinterpret_cast<Slot>(&ignored_queue_method);
+    vtable[35] = reinterpret_cast<Slot>(&queue_wait);
     return vtable;
 }
 std::array<Slot, 48> queue_vtable = queue_vtable_of(std::make_index_sequence<48>{});
@@ -839,6 +844,16 @@ D3D12_COMMAND_LIST_TYPE host_list_type(UINT type) {
 void *make_queue_proxy(ID3D12CommandQueue *host, D3D12_COMMAND_LIST_TYPE title_type) {
     return new QueueProxy{layout_queue_vtable.data(), host, 1, title_type};
 }
+} // namespace impl
+ID3D12CommandQueue *unwrap_command_queue(ID3D12CommandQueue *queue) {
+    if (!queue)
+        return nullptr;
+    const auto *const vtable = *reinterpret_cast<const impl::Slot *const *>(queue);
+    if (vtable == impl::layout_queue_vtable.data() || vtable == impl::queue_vtable.data())
+        return reinterpret_cast<const impl::QueueProxy *>(queue)->host;
+    return queue;
+}
+namespace impl {
 HRESULT STDMETHODCALLTYPE create_command_queue(ID3D12Device *self,
                                                const D3D12_COMMAND_QUEUE_DESC *desc, REFIID iid,
                                                void **queue) {

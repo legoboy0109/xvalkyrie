@@ -30,10 +30,17 @@ struct ApuRegion {
 std::mutex apu_mutex;
 std::vector<ApuRegion> apu_regions;
 std::uint32_t next_apu = 0x10000000;
-std::uint32_t apu_address(std::uintptr_t address, std::uint32_t size) {
+bool apu_heap_allocated = false;
+constexpr HRESULT apu_e_heap_already_allocated = static_cast<HRESULT>(0x8aca0001);
+std::uint32_t find_apu_address(std::uintptr_t address) {
     for (const auto &region : apu_regions)
-        if (address - region.address < region.size)
+        if (address >= region.address && address - region.address < region.size)
             return region.apu + static_cast<std::uint32_t>(address - region.address);
+    return 0;
+}
+std::uint32_t apu_address(std::uintptr_t address, std::uint32_t size) {
+    if (const auto existing = find_apu_address(address))
+        return existing;
     const auto apu = next_apu;
     next_apu += (std::max(size, 1u) + 0xfff) & ~0xfffu;
     apu_regions.push_back({address, size, apu});
@@ -43,6 +50,7 @@ void *apu_memory(std::size_t size, std::uint64_t alignment) {
     auto *const address = allocate_aligned(size, alignment, nullptr);
     if (address) {
         const std::lock_guard lock(apu_mutex);
+        apu_heap_allocated = true;
         apu_address(reinterpret_cast<std::uintptr_t>(address), static_cast<std::uint32_t>(size));
     }
     return address;
@@ -58,39 +66,50 @@ void release_apu_memory(void *address) {
 }
 HRESULT WINAPI apu_alloc(void **address, std::uint32_t *apu, std::uint32_t size,
                          std::uint32_t alignment, std::uint32_t) {
-    if (!address)
+    if (!address || !size || alignment < 4 || (alignment & (alignment - 1)) != 0) {
+        if (address)
+            *address = nullptr;
+        if (apu)
+            *apu = 0;
         return E_INVALIDARG;
+    }
     *address = apu_memory(size, alignment);
-    if (!*address)
+    if (!*address) {
+        if (apu)
+            *apu = 0;
         return E_OUTOFMEMORY;
+    }
     if (apu) {
         const std::lock_guard lock(apu_mutex);
         *apu = apu_address(reinterpret_cast<std::uintptr_t>(*address), size);
     }
     return S_OK;
 }
-HRESULT WINAPI apu_free(void *address) {
-    if (!address)
-        return E_INVALIDARG;
-    release_apu_memory(address);
-    return S_OK;
+void WINAPI apu_free(void *address) {
+    if (address)
+        release_apu_memory(address);
 }
-HRESULT WINAPI apu_map_virtual_address(std::uint32_t *apu, void *address, std::uint32_t size) {
-    if (!apu)
-        return E_INVALIDARG;
+std::uint32_t WINAPI apu_map_virtual_address(const void *address) {
+    if (!address)
+        return 0;
     const std::lock_guard lock(apu_mutex);
-    *apu = apu_address(reinterpret_cast<std::uintptr_t>(address), size);
-    return S_OK;
+    return find_apu_address(reinterpret_cast<std::uintptr_t>(address));
 }
 // ApuMapApuAddress: the memory an address of the audio processor's stands for
 void *WINAPI apu_map_apu_address(std::uint32_t apu) {
     const std::lock_guard lock(apu_mutex);
     for (const auto &region : apu_regions)
-        if (apu - region.apu < region.size)
+        if (apu >= region.apu && apu - region.apu < region.size)
             return reinterpret_cast<void *>(region.address + (apu - region.apu));
     return nullptr;
 }
-BOOL WINAPI apu_is_virtual_address_valid() { return TRUE; }
+bool WINAPI apu_is_virtual_address_valid(const void *address, std::uint32_t alignment) {
+    if (!address || !alignment || (alignment & (alignment - 1)) != 0)
+        return false;
+    const std::lock_guard lock(apu_mutex);
+    const auto apu = find_apu_address(reinterpret_cast<std::uintptr_t>(address));
+    return apu != 0 && (apu & (alignment - 1)) == 0;
+}
 // ApuHeapGetState: the heap is the host's memory, so there is always room. Free bytes, bytes
 // in use, bytes lost, the largest block to be had, and the number of blocks.
 HRESULT WINAPI apu_heap_state(std::uint32_t *state, std::uint32_t) {
@@ -107,36 +126,6 @@ HRESULT WINAPI apu_heap_state(std::uint32_t *state, std::uint32_t) {
     state[4] = static_cast<std::uint32_t>(apu_regions.size());
     return S_OK;
 }
-// chad.dll (XDsp, the Series console's audio DSP): its interface is in no public header,
-// so a title that asks with XDspConnect is told it is not there
-HRESULT WINAPI no_audio_dsp() { return E_NOTIMPL; }
-// XDspConnectWithMaximumStreamLimit, as a title calls it: three values of its own, the
-// number of streams, a flag, and where the connection goes, which it hands to the other
-// four functions as their first argument. A title that is refused stops at a breakpoint,
-// so it gets a connection that takes its commands and runs none of them.
-struct DspConnection {
-    UINT32 streams;
-};
-HRESULT WINAPI xdsp_connect_with_limit(void *, UINT32, UINT32, UINT32 streams, UINT32,
-                                       DspConnection **connection) {
-    if (!connection)
-        return E_INVALIDARG;
-    *connection = new DspConnection{streams};
-    std::fprintf(stderr,
-                 "[Runtime] audio DSP: connected for %u streams; its commands are taken, "
-                 "none is run\n",
-                 streams);
-    std::fflush(stderr);
-    return S_OK;
-}
-HRESULT WINAPI xdsp_disconnect(DspConnection *connection) {
-    if (!connection)
-        return E_NOTIMPL;
-    delete connection;
-    return S_OK;
-}
-// XDspActivate, XDspDeactivate and XDspSubmitCommand: without a connection, as before
-HRESULT WINAPI xdsp_command(DspConnection *connection) { return connection ? S_OK : E_NOTIMPL; }
 // IAudioStateMonitor, which says how loud the system lets the title be: always in full. A
 // title takes the object without looking at the result of asking for it.
 struct StateMonitor {
@@ -173,32 +162,51 @@ HRESULT WINAPI create_state_monitor(int, int, StateMonitor **monitor) {
     *monitor = new StateMonitor{monitor_vtable};
     return S_OK;
 }
-HRESULT WINAPI apu_create_heap() { return S_OK; }
+HRESULT WINAPI apu_create_heap(std::uint32_t cached_size, std::uint32_t) {
+    if (!cached_size)
+        return E_INVALIDARG;
+    const std::lock_guard lock(apu_mutex);
+    if (apu_heap_allocated)
+        return apu_e_heap_already_allocated;
+    apu_heap_allocated = true;
+    return S_OK;
+}
 
-// 0x60 bytes; the rest is unknown
+#pragma pack(push, 1)
 struct ShapeContexts {
-    std::uint32_t counts[5], reserved;
-    void *contexts[5];
+    std::uint32_t counts[6];
+    void *contexts[6];
+    std::uint32_t apu_contexts[6];
 };
-static_assert(sizeof(ShapeContexts) == 0x40);
-constexpr std::size_t context_bytes = 64; // the largest entry seen
+#pragma pack(pop)
+static_assert(sizeof(ShapeContexts) == 0x60);
+constexpr std::size_t context_sizes[6] = {32, 160, 32, 16, 64, 32};
 std::mutex shape_mutex;
-void *shape_arrays[5] = {};
+void *shape_arrays[6] = {};
 HRESULT WINAPI allocate_shape_contexts(ShapeContexts *contexts) {
     if (!contexts)
         return E_INVALIDARG;
     const std::lock_guard lock(shape_mutex);
-    for (int i = 0; i < 5; ++i) {
+    for (auto *&array : shape_arrays)
+        if (array)
+            release_apu_memory(std::exchange(array, nullptr));
+    for (int i = 0; i < 6; ++i) {
         contexts->contexts[i] = nullptr;
+        contexts->apu_contexts[i] = 0;
         if (!contexts->counts[i])
             continue;
-        if (!(shape_arrays[i] = apu_memory(contexts->counts[i] * context_bytes, 256)))
+        if (!(shape_arrays[i] = apu_memory(contexts->counts[i] * context_sizes[i], 256))) {
+            for (auto *&array : shape_arrays)
+                if (array)
+                    release_apu_memory(std::exchange(array, nullptr));
             return E_OUTOFMEMORY;
+        }
         contexts->contexts[i] = shape_arrays[i];
+        contexts->apu_contexts[i] = apu_map_virtual_address(shape_arrays[i]);
     }
-    std::fprintf(stderr, "[Runtime] SHAPE contexts: %u, %u, %u, %u, %u (none of them run)\n",
+    std::fprintf(stderr, "[Runtime] SHAPE contexts: %u, %u, %u, %u, %u, %u (none of them run)\n",
                  contexts->counts[0], contexts->counts[1], contexts->counts[2], contexts->counts[3],
-                 contexts->counts[4]);
+                 contexts->counts[4], contexts->counts[5]);
     std::fflush(stderr);
     return S_OK;
 }
@@ -213,23 +221,46 @@ HRESULT WINAPI release_shape_contexts() {
 // A message as PopMessage gives it: its type, then what it is about. For a completed command
 // that is the command's type, its id and the audio frame it completed in. The first
 // development kits end after the id.
+#pragma pack(push, 1)
 struct Message {
-    std::uint32_t type, reserved;
-    std::uint64_t value, id;
-    std::uint32_t frame, unused;
+    std::uint32_t type, dropped_messages, usec;
+    union {
+        std::uint32_t audio_frame_start;
+        std::uint32_t flowgraph_completed;
+        struct {
+            std::uint32_t command_type;
+            std::uint64_t command_id;
+            std::uint32_t audio_frame;
+        } command_completed;
+    };
 };
-static_assert(sizeof(Message) == 32);
-constexpr std::size_t early_message_bytes = 24;
-constexpr std::uint32_t audio_frame = 2, command_done = 0x10, disconnected = 0x80;
+struct EarlyMessage {
+    std::uint32_t type, dropped_messages;
+    std::uint32_t command_type;
+    std::uint64_t command_id;
+    std::uint32_t audio_frame;
+};
+#pragma pack(pop)
+static_assert(sizeof(Message) == 28 && sizeof(EarlyMessage) == 24);
+constexpr std::uint32_t load_flowgraph_cmd = 1, register_message_cmd = 2,
+                        unregister_message_cmd = 3;
+constexpr std::uint32_t audio_frame_start_msg = 0x01, flowgraph_completed_msg = 0x02,
+                        command_done = 0x10, disconnected = 0x80;
 constexpr auto frame = std::chrono::microseconds(2667);
+
+std::uint32_t now_usec() {
+    return static_cast<std::uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count());
+}
 
 struct Hal;
 struct HalVtable {
     HRESULT(STDMETHODCALLTYPE *connect)(Hal *, std::uint32_t, std::uint32_t);
     HRESULT(STDMETHODCALLTYPE *disconnect)(Hal *);
     HRESULT(STDMETHODCALLTYPE *submit)
-    (Hal *, std::uint32_t, std::uint64_t, std::uint32_t, void *, std::uint32_t);
-    bool(STDMETHODCALLTYPE *pop)(Hal *, Message *);
+    (Hal *, std::uint32_t, std::uint64_t, std::uint32_t, const void *, std::uint32_t);
+    bool(STDMETHODCALLTYPE *pop)(Hal *, void *);
     std::uint32_t(STDMETHODCALLTYPE *message_count)(Hal *);
     void(STDMETHODCALLTYPE *release)(Hal *);
 };
@@ -238,14 +269,31 @@ struct Hal {
     std::mutex mutex;
     std::deque<Message> messages;
     bool connected = false;
+    bool has_registered = false;
+    std::uint32_t registered_messages = audio_frame_start_msg | command_done | disconnected;
+    std::uint32_t active_flowgraph = 0;
     std::chrono::steady_clock::time_point next_frame;
     std::uint32_t seen[8] = {}; // command types logged
     std::uint64_t commands = 0; // completed so far
     std::uint32_t frames = 0;   // audio frames ticked so far
 };
+void copy_message(void *destination, const Message &msg) {
+    if (!early_kit) {
+        std::memcpy(destination, &msg, sizeof msg);
+        return;
+    }
+    EarlyMessage early{msg.type, msg.dropped_messages, msg.command_completed.command_type,
+                       msg.command_completed.command_id, msg.command_completed.audio_frame};
+    std::memcpy(destination, &early, sizeof early);
+}
 HRESULT STDMETHODCALLTYPE connect(Hal *self, std::uint32_t commands, std::uint32_t messages) {
+    if (!commands)
+        return E_INVALIDARG;
     const std::lock_guard lock(self->mutex);
     self->connected = true;
+    self->has_registered = false;
+    self->registered_messages = audio_frame_start_msg | command_done | disconnected;
+    self->active_flowgraph = 0;
     self->next_frame = std::chrono::steady_clock::now() + frame;
     std::fprintf(stderr, "[Runtime] audio processor connected (%u commands, %u messages)\n",
                  commands, messages);
@@ -255,11 +303,17 @@ HRESULT STDMETHODCALLTYPE connect(Hal *self, std::uint32_t commands, std::uint32
 HRESULT STDMETHODCALLTYPE disconnect(Hal *self) {
     const std::lock_guard lock(self->mutex);
     self->connected = false;
-    self->messages.push_back({disconnected, 0, 0, 0, 0, 0});
+    if (self->registered_messages & disconnected) {
+        Message msg{};
+        msg.type = disconnected;
+        msg.usec = now_usec();
+        self->messages.push_back(msg);
+    }
     return S_OK;
 }
 HRESULT STDMETHODCALLTYPE submit(Hal *self, std::uint32_t type, std::uint64_t id,
-                                 std::uint32_t frame_index, void *data, std::uint32_t) {
+                                 std::uint32_t frame_index, const void *data,
+                                 std::uint32_t notification) {
     const std::lock_guard lock(self->mutex);
     if (!self->connected)
         return E_UNEXPECTED;
@@ -276,19 +330,58 @@ HRESULT STDMETHODCALLTYPE submit(Hal *self, std::uint32_t type, std::uint64_t id
                      words ? words[1] : 0, words ? words[2] : 0, words ? words[3] : 0,
                      detail::guest_location(_ReturnAddress()).c_str());
     }
-    // Every command is completed. One the title gave no id is known by its place among the
-    // commands, counted from 1: a title that sends its first command without an id waits for
-    // the completion numbered 1 before it sends another.
+    if (type == register_message_cmd && data) {
+        if (!self->has_registered) {
+            self->has_registered = true;
+            self->registered_messages = 0;
+        }
+        self->registered_messages |= *static_cast<const std::uint32_t *>(data) & 0xffu;
+    } else if (type == unregister_message_cmd && data) {
+        self->registered_messages &= ~(*static_cast<const std::uint32_t *>(data) & 0xffu);
+    } else if (type == load_flowgraph_cmd && data) {
+        const auto *words = static_cast<const std::uint32_t *>(data);
+        self->active_flowgraph = words[2] ? words[1] : 0;
+        if (!words[2] && words[1] && (self->registered_messages & flowgraph_completed_msg)) {
+            Message fg{};
+            fg.type = flowgraph_completed_msg;
+            fg.usec = now_usec();
+            fg.flowgraph_completed = words[1];
+            self->messages.push_back(fg);
+        }
+    }
     const auto sequence = ++self->commands;
-    Message done{command_done, 0, type, id ? id : sequence, self->frames, 0};
-    // the first development kits have the command's id right after its type, with no time
-    // before them
-    if (early_kit)
-        done.value = std::uint64_t{static_cast<std::uint32_t>(done.id)} << 32 | type;
-    self->messages.push_back(done);
+    if (notification) {
+        if (auto *const notify_ptr =
+                static_cast<volatile LONG *>(apu_map_apu_address(notification)))
+            InterlockedExchange(notify_ptr, 1);
+    }
+    if (early_kit || (id != 0 && (self->registered_messages & command_done))) {
+        Message done{};
+        done.type = command_done;
+        done.usec = now_usec();
+        done.command_completed = {type, id ? id : sequence, self->frames};
+        self->messages.push_back(done);
+    }
     return S_OK;
 }
-bool STDMETHODCALLTYPE pop(Hal *self, Message *message) {
+void enqueue_frame_messages(Hal *self) {
+    const auto usec = now_usec();
+    if (self->registered_messages & audio_frame_start_msg) {
+        Message tick{};
+        tick.type = audio_frame_start_msg;
+        tick.usec = usec;
+        tick.audio_frame_start = self->frames;
+        self->messages.push_back(tick);
+    }
+    if (self->active_flowgraph && (self->registered_messages & flowgraph_completed_msg)) {
+        Message fg{};
+        fg.type = flowgraph_completed_msg;
+        fg.usec = usec;
+        fg.flowgraph_completed = self->active_flowgraph;
+        self->messages.push_back(fg);
+    }
+}
+bool STDMETHODCALLTYPE pop(Hal *self, void *message) {
     if (!message)
         return false;
     if (static std::atomic<int> shown{0}; std::getenv("XV_ACP_TRACE") && shown++ < 1)
@@ -300,23 +393,26 @@ bool STDMETHODCALLTYPE pop(Hal *self, Message *message) {
         if (now >= self->next_frame) {
             self->next_frame = std::max(self->next_frame + frame, now - 8 * frame);
             ++self->frames;
-            const Message tick{audio_frame, 0, 0, 0, 0, 0};
-            std::memcpy(message, &tick, early_kit ? early_message_bytes : sizeof tick);
-            return true;
+            enqueue_frame_messages(self);
         }
     }
     if (self->messages.empty())
         return false;
-    std::memcpy(message, &self->messages.front(),
-                early_kit ? early_message_bytes : sizeof(Message));
+    copy_message(message, self->messages.front());
     self->messages.pop_front();
     return true;
 }
 // GetNumMessages: what PopMessage has to give, the audio frame that is due among them
 std::uint32_t STDMETHODCALLTYPE message_count(Hal *self) {
     const std::lock_guard lock(self->mutex);
-    const bool frame_due = self->connected && std::chrono::steady_clock::now() >= self->next_frame;
-    return static_cast<std::uint32_t>(self->messages.size()) + frame_due;
+    if (self->messages.empty() && self->connected &&
+        std::chrono::steady_clock::now() >= self->next_frame) {
+        const auto now = std::chrono::steady_clock::now();
+        self->next_frame = std::max(self->next_frame + frame, now - 8 * frame);
+        ++self->frames;
+        enqueue_frame_messages(self);
+    }
+    return static_cast<std::uint32_t>(self->messages.size());
 }
 void STDMETHODCALLTYPE release(Hal *self) { delete self; }
 constexpr HalVtable hal_vtable{&connect, &disconnect, &submit, &pop, &message_count, &release};
@@ -650,11 +746,6 @@ void install_acphal(Registry &registry) {
         {"XApuGetUtilization", erase(xapu_get_utilization)}};
     for (const auto &[name, function] : decoder)
         registry.add("xapu.dll", name, function);
-    registry.add("chad.dll", "XDspConnect", erase(no_audio_dsp));
-    registry.add("chad.dll", "XDspConnectWithMaximumStreamLimit", erase(xdsp_connect_with_limit));
-    registry.add("chad.dll", "XDspDisconnect", erase(xdsp_disconnect));
-    for (const auto *name : {"XDspActivate", "XDspDeactivate", "XDspSubmitCommand"})
-        registry.add("chad.dll", name, erase(xdsp_command));
     registry.add("windows.media.mediacontrol.dll",
                  "CreateRenderAudioStateMonitorForCategoryAndDeviceRole",
                  erase(create_state_monitor));

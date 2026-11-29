@@ -125,3 +125,43 @@ TEST_CASE("page number 0 unmaps an address") {
     CHECK(xmem<BOOL WINAPI(ULONG_PTR, ULONG_PTR *)>("XMemFreePhysicalPages")(count, pages));
     CHECK(xmem<BOOL WINAPI(void *, SIZE_T, DWORD)>("VirtualFree")(base, 0, MEM_RELEASE));
 }
+
+TEST_CASE(
+    "XMemGetWorkingSetStatistics initializes all 120 bytes and XMemSetOption takes a pointer") {
+    struct WorkingSet {
+        SIZE_T game_limit, game_used, tools_limit, tools_used;
+        UINT32 stack_used, game_allocated_physical_page_count;
+        SIZE_T gpu_limit, gpu_used, tools_gpu_limit, tools_gpu_used;
+        UINT32 kernel_pool_used, kernel_pool_limit;
+        UINT32 direct_storage_used, frame_preserve_buffer_size;
+        SIZE_T game_used_peak;
+        UINT32 gpu_page_table_size, cpu_page_table_size;
+        SIZE_T reserved[2];
+    };
+    static_assert(sizeof(WorkingSet) == 120);
+    WorkingSet stats;
+    std::memset(&stats, 0xcc, sizeof stats);
+    REQUIRE(xmem<BOOL WINAPI(DWORD, WorkingSet *)>("XMemGetWorkingSetStatistics")(0, &stats));
+    CHECK(stats.game_limit > 0);
+    CHECK(stats.game_used <= stats.game_limit);
+    CHECK(stats.game_used_peak >= stats.game_used);
+    CHECK(stats.kernel_pool_used == 0);
+    CHECK(stats.direct_storage_used == 0);
+    CHECK(stats.reserved[0] == 0);
+    CHECK(stats.reserved[1] == 0);
+
+    struct XMemOption {
+        std::uint32_t option;
+        std::uint64_t value;
+    };
+    static_assert(sizeof(XMemOption) == 16);
+    const XMemOption opt{1, 1};
+    xmem<void WINAPI(const XMemOption *)>("XMemSetOption")(&opt);
+
+    void *graphics_nc = xmem<void * WINAPI(void *, SIZE_T, DWORD, ULONGLONG, DWORD)>(
+        "XMemVirtualAlloc")(nullptr, 0x10000, MEM_RESERVE | MEM_COMMIT, 0, 0x40000);
+    REQUIRE(graphics_nc != nullptr);
+    static_cast<std::uint8_t *>(graphics_nc)[0] = 99;
+    CHECK(static_cast<std::uint8_t *>(graphics_nc)[0] == 99);
+    CHECK(xmem<BOOL WINAPI(void *, SIZE_T, DWORD)>("VirtualFree")(graphics_nc, 0, MEM_RELEASE));
+}

@@ -1,6 +1,7 @@
 # Emulated Xbox console DLLs, organized by DLL name without extension.
 add_library(xv_runtime_libs STATIC
   acphal/acphal_apu.cpp
+  chad/chad_dsp.cpp
   combase/combase_activation.cpp
   combase/combase_application.cpp
   combase/combase_async.cpp
@@ -25,6 +26,7 @@ add_library(xv_runtime_libs STATIC
   d3d12_x/d3d12_x_present.cpp
   dstorage_xs/dstorage_xs_factory.cpp
   dxcompiler_x/dxcompiler_x_compiler.cpp
+  etwplus/etwplus_events.cpp
   gameinput/gameinput_device.cpp
   kernelx/kernelx_era.cpp
   kernelx/kernelx_locale.cpp
@@ -32,8 +34,10 @@ add_library(xv_runtime_libs STATIC
   kernelx/kernelx_watchdog.cpp
   kernelx/kernelx_win32.cpp
   kernelx/kernelx_window.cpp
+  lamparray/lamparray_devices.cpp
   mfplat/mfplat_video.cpp
   mmdevapi/mmdevapi_wasapi.cpp
+  pixevt/pixevt_markers.cpp
   toolhelpx/toolhelpx_diagnostics.cpp
   winhttp/winhttp_achievements.cpp
   winhttp/winhttp_service.cpp

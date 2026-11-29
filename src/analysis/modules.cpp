@@ -170,8 +170,14 @@ ModuleClass classify_module(std::string_view file_name) {
         return {"d3d_scarlett", false, false};
     if (contains(legacy_era, name))
         return {"legacy_era", true, false};
-    if (name == era_d3d)
+    if (name == era_d3d || name == "dstorage_x.dll")
         return {"d3d_xbox_one", false, false};
+    if (name == "dstorage_xs.dll" || name == "aco_xbox.dll" || name == "xdxcompiler_xs.dll")
+        return {"d3d_scarlett", false, false};
+    if (name == "lamparray.dll")
+        return {"gdk", false, false};
+    if (name == "toolhelpx.dll")
+        return {"game_os_only", false, true};
     if (name == era_tracing)
         return {"legacy_era", false, false};
     return {"unknown", false, false};
@@ -306,8 +312,9 @@ std::filesystem::path console_system_directory(const std::filesystem::path &exec
 
 bool console_system_module(std::string_view module) {
     const auto name = lower_ascii(module);
-    for (const auto *computing : {"xg_x.dll", "xg.dll", "xg_xs.dll", "dxcompiler_x.dll",
-                                  "dxcompiler_xs.dll", "scdxil.dll", "dxbc2dxil_xs.dll"})
+    for (const auto *computing :
+         {"xg_x.dll", "xg.dll", "xg_xs.dll", "dxcompiler_x.dll", "dxcompiler_xs.dll",
+          "xdxcompiler_xs.dll", "aco_xbox.dll", "scdxil.dll", "dxbc2dxil_xs.dll"})
         if (name == computing)
             return true;
     return false;

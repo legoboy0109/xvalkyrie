@@ -1,4 +1,5 @@
 #include "d3d12x_title.hpp"
+#include "runtime/libs/mfplat/mfplat.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -291,4 +292,80 @@ TEST_CASE("a copy queue executes both DMA command lists and copy lists with shad
     static_cast<IUnknown *>(copy_queue)->Release();
     dst->Release();
     src->Release();
+}
+
+TEST_CASE("CommandList8, MFCreateD3D12SynchronizationObject, D3D12ZeroMemoryX and raytracing root "
+          "sig flags") {
+    if (!device())
+        return;
+
+    xv::runtime::Registry reg;
+    xv::runtime::modules::d3d12x::install(reg, "d3d12_xs.dll", xv::Target::scarlett);
+    xv::runtime::modules::install_mfplat_scarlett(reg);
+
+    struct ZeroRange {
+        void *addr;
+        SIZE_T size;
+    };
+    std::uint8_t dirty_buf[128];
+    std::memset(dirty_buf, 0xaa, sizeof dirty_buf);
+    using ZeroFn = HRESULT(WINAPI *)(UINT, const ZeroRange *, const void *, UINT);
+    auto *const zero_fn = reinterpret_cast<ZeroFn>(reg.find("d3d12_xs.dll", "D3D12ZeroMemoryX"));
+    REQUIRE(zero_fn != nullptr);
+    const ZeroRange zr{dirty_buf + 16, 64};
+    REQUIRE(zero_fn(1, &zr, nullptr, 0) == S_OK);
+    CHECK(dirty_buf[15] == 0xaa);
+    CHECK(dirty_buf[16] == 0x00);
+    CHECK(dirty_buf[79] == 0x00);
+    CHECK(dirty_buf[80] == 0xaa);
+
+    using SerializeFn =
+        HRESULT(WINAPI *)(const D3D12_ROOT_SIGNATURE_DESC *, UINT, ID3DBlob **, ID3DBlob **);
+    auto *const ser_fn =
+        reinterpret_cast<SerializeFn>(reg.find("d3d12_xs.dll", "D3D12SerializeRootSignature"));
+    REQUIRE(ser_fn != nullptr);
+    D3D12_ROOT_SIGNATURE_DESC rs_desc{};
+    rs_desc.Flags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(0x01000001u);
+    ID3DBlob *rs_blob = nullptr;
+    REQUIRE(ser_fn(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, nullptr) == S_OK);
+    REQUIRE(rs_blob != nullptr);
+    rs_blob->Release();
+
+    Work work;
+    static constexpr GUID list8_iid{
+        0xee936ef9, 0x599d, 0x4d28, {0x93, 0x8e, 0x23, 0xc4, 0xad, 0x05, 0xce, 0x51}};
+    void *as_list8 = nullptr;
+    REQUIRE(static_cast<IUnknown *>(work.list)->QueryInterface(list8_iid, &as_list8) == S_OK);
+    REQUIRE(as_list8 == work.list);
+    static_cast<IUnknown *>(as_list8)->Release();
+
+    using SyncCreateFn = HRESULT(WINAPI *)(ID3D12Device *, REFIID, void **);
+    auto *const mf_sync_create = reinterpret_cast<SyncCreateFn>(
+        reg.find("mfplat.dll", "MFCreateD3D12SynchronizationObject"));
+    REQUIRE(mf_sync_create != nullptr);
+    static constexpr GUID sync_iid{
+        0x802302b0, 0x82de, 0x45e1, {0xb4, 0x21, 0xf1, 0x9e, 0xe5, 0xbd, 0xaf, 0x23}};
+    static constexpr GUID cmds_iid{
+        0x09d0f835, 0x92ff, 0x4e53, {0x8e, 0xfa, 0x40, 0xfa, 0xa5, 0x51, 0xf2, 0x33}};
+    IUnknown *sync_obj = nullptr;
+    REQUIRE(mf_sync_create(device(), sync_iid, reinterpret_cast<void **>(&sync_obj)) == S_OK);
+    REQUIRE(sync_obj != nullptr);
+    void *cmds = nullptr;
+    REQUIRE(sync_obj->QueryInterface(cmds_iid, &cmds) == S_OK);
+    REQUIRE(cmds != nullptr);
+    const auto vcall = [](auto fn_ptr, void *obj, int slot, auto... args) {
+        using Fn = decltype(fn_ptr);
+        return reinterpret_cast<Fn>((*static_cast<void ***>(obj))[slot])(obj, args...);
+    };
+    REQUIRE(vcall(static_cast<HRESULT(STDMETHODCALLTYPE *)(void *, void *)>(nullptr), cmds, 3,
+                  queue()) == S_OK);
+    REQUIRE(vcall(static_cast<HRESULT(STDMETHODCALLTYPE *)(void *, void *)>(nullptr), cmds, 4,
+                  queue()) == S_OK);
+    HANDLE ready_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    REQUIRE(vcall(static_cast<HRESULT(STDMETHODCALLTYPE *)(void *, HANDLE)>(nullptr), cmds, 5,
+                  ready_ev) == S_OK);
+    CHECK(WaitForSingleObject(ready_ev, 5000) == WAIT_OBJECT_0);
+    CloseHandle(ready_ev);
+    static_cast<IUnknown *>(cmds)->Release();
+    sync_obj->Release();
 }
