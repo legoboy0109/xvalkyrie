@@ -1,6 +1,6 @@
 # Vulkan clear test
 
-`xvalkyrie-vk-check` (built with `-DXV_VULKAN=ON`) clears an offscreen RGBA8
+`xvboot vulkan-check` (and `xvalkyrie --vulkan-check`) clears an offscreen RGBA8
 image, clears a few rectangles on top with `vkCmdClearAttachments`, reads the
 image back and compares every pixel with values computed on the CPU.
 

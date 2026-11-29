@@ -67,6 +67,6 @@ add_test(NAME parsers COMMAND xv_tests WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY
 set_tests_properties(parsers PROPERTIES FIXTURES_REQUIRED pe_file)
 
 if(XV_VULKAN)
-  add_test(NAME vulkan_readback COMMAND xvalkyrie-vk-check)
+  add_test(NAME vulkan_readback COMMAND xvboot vulkan-check)
   set_tests_properties(vulkan_readback PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "Validation Error|VUID-")
 endif()

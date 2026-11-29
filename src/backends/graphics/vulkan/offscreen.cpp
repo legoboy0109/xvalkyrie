@@ -196,4 +196,19 @@ Readback render(const ClearPass &pass) {
         throw;
     }
 }
+
+Readback self_check() {
+    const Rgba8 background{13, 47, 73, 255}, first{191, 23, 87, 128}, last{37, 211, 83, 0};
+    const ClearPass pass{37, 23, background, {{0, 3, 21, 20, first}, {10, 0, 27, 11, last}}};
+    auto result = render(pass);
+    for (std::uint32_t y = 0; y < pass.height; ++y) {
+        for (std::uint32_t x = 0; x < pass.width; ++x) {
+            const auto expected = y < 11 && x >= 10 ? last : y >= 3 && x < 21 ? first : background;
+            if (result.pixels.at(y * pass.width + x) != expected)
+                throw std::runtime_error("RGBA8 readback mismatch at (" + std::to_string(x) + ", " +
+                                         std::to_string(y) + ")");
+        }
+    }
+    return result;
+}
 } // namespace xv::graphics::vulkan

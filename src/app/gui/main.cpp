@@ -2,6 +2,7 @@
 #include "app/session.hpp"
 #include "app/version.hpp"
 #include "backends/graphics/backend.hpp"
+#include "backends/graphics/vulkan/offscreen.hpp"
 #include "backends/input/input.hpp"
 #include "core/settings.hpp"
 #include "host/files.hpp"
@@ -38,6 +39,12 @@ int run_launcher(const std::vector<std::string> &args) {
         }
         if (args.size() == 2 && command_arg == "--version") {
             std::cout << "XValkyrie " << xv::version << '\n';
+            return 0;
+        }
+        if (args.size() == 2 && command_arg == "--vulkan-check") {
+            const auto result = xv::graphics::vulkan::self_check();
+            std::cout << "Vulkan OK: " << result.adapter << " (" << result.pixels.size()
+                      << " pixels verified)\n";
             return 0;
         }
         if (args.size() == 3 && command_arg == "--apply-update") {

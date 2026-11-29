@@ -91,9 +91,6 @@ if [[ -n "${TARGET}" ]]; then
     BUILD_TARGETS=(--target "${TARGET}")
 elif [[ "${RUN_TESTS}" -eq 1 ]]; then
     BUILD_TARGETS=(--target xvalkyrie xvboot xv_tests)
-    if [[ "${VULKAN}" == "ON" ]]; then
-        BUILD_TARGETS+=(xvalkyrie-vk-check)
-    fi
 fi
 
 cmake --build "${TMP_DIR}" --parallel "${JOBS}" "${BUILD_TARGETS[@]}"

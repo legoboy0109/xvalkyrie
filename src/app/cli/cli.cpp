@@ -11,6 +11,9 @@
 #include "launcher/launch.hpp"
 #include "loader/image.hpp"
 #include "shader/console_shader.hpp"
+#ifdef XV_HAS_VULKAN_BACKEND
+#include "backends/graphics/vulkan/offscreen.hpp"
+#endif
 #ifdef _WIN32
 #include "runtime/common/runtime.hpp"
 #include "runtime/console.hpp"
@@ -83,7 +86,8 @@ const std::string_view commands =
     "                                   the shaders of a title's journal in the shader cache that\n"
     "                                   this version has not made (all with --all), as such a\n"
     "                                   folder: OUT/heaps for those that read the heaps, which\n"
-    "                                   shader-corpus takes with XV_HEAP_SHADERS=1, OUT/plain\n";
+    "                                   shader-corpus takes with XV_HEAP_SHADERS=1, OUT/plain\n"
+    "  xvboot vulkan-check              verify the host Vulkan adapter with an offscreen pass\n";
 
 std::optional<int> run(const std::vector<std::string> &args) {
     const auto argc = args.size();
@@ -381,6 +385,22 @@ std::optional<int> run(const std::vector<std::string> &args) {
         return 0;
 #else
         throw std::runtime_error("Console runtime modules are not built on Linux yet");
+#endif
+    }
+    if (argc == 2 && command == "vulkan-check") {
+#ifdef XV_HAS_VULKAN_BACKEND
+        const auto result = graphics::vulkan::self_check();
+        const nlohmann::json report{{"backend", "host_vulkan"},
+                                    {"adapter", result.adapter},
+                                    {"operation", "offscreen_rgba8_clear"},
+                                    {"width", 37},
+                                    {"height", 23},
+                                    {"pixels_verified", result.pixels.size()},
+                                    {"guest_commands_executed", false}};
+        std::cout << report.dump(2) << '\n';
+        return 0;
+#else
+        throw std::runtime_error("Built without Vulkan backend");
 #endif
     }
     return std::nullopt;

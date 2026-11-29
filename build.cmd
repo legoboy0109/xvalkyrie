@@ -106,7 +106,6 @@ if not "%TARGET%"=="" set "BUILD_TARGETS=--target %TARGET%"
 if "%RUN_TESTS%"=="1" (
     if "%TARGET%"=="" (
         set "BUILD_TARGETS=--target xvalkyrie xvboot xv_tests"
-        if "%VULKAN%"=="ON" set "BUILD_TARGETS=--target xvalkyrie xvboot xvalkyrie-vk-check xv_tests"
     )
 )
 

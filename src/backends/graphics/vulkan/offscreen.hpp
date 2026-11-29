@@ -8,4 +8,5 @@ struct Readback {
     std::vector<Rgba8> pixels;
 };
 Readback render(const ClearPass &pass);
+Readback self_check();
 } // namespace xv::graphics::vulkan
