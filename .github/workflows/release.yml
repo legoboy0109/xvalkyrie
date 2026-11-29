@@ -17,13 +17,22 @@ jobs:
       PORTABLE: XValkyrie-Win-x86_64-Portable.zip
       INSTALLER: XValkyrie-Win-x86_64.msi
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
-      - uses: ilammy/setup-dev-cmd@v1
-        with:
-          arch: x64
+      - name: Setup MSVC
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Visual Studio not found" }
+          $before = @{}
+          Get-ChildItem Env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          cmd.exe /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$' -and $before[$matches[1]] -cne $matches[2]) {
+              "$($matches[1])=$($matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
       - run: cmake -S . -B tmp/windows/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DXV_OUTPUT_DIR="${{ github.workspace }}/build/windows"
       - run: cmake --build tmp/windows/release --target xvalkyrie xvboot xv_tests --parallel 4
       - run: ctest --test-dir tmp/windows/release -C Release --output-on-failure -E vulkan_readback
@@ -43,7 +52,7 @@ jobs:
           $version = ($env:TAG -replace '^v', '') -replace '[-+].*$', ''
           dotnet tool install --global wix --version 5.0.2
           wix build packaging/windows/installer.wxs -arch x64 -d Version=$version -d Source=stage -o $env:INSTALLER
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-release
           path: |
@@ -55,7 +64,7 @@ jobs:
     env:
       PORTABLE: XValkyrie-Linux-x86_64-Portable.tar.gz
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
@@ -75,7 +84,7 @@ jobs:
           mkdir -p stage
           cp build/linux/xvalkyrie build/linux/xvboot LICENSE THIRD-PARTY.md README.md stage/
           tar -czf "${PORTABLE}" -C stage .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-release
           path: ${{ env.PORTABLE }}
@@ -86,8 +95,9 @@ jobs:
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
       GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
