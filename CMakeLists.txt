@@ -64,6 +64,18 @@ add_library(xv_version INTERFACE)
 target_include_directories(xv_version INTERFACE "${PROJECT_BINARY_DIR}/generated")
 add_dependencies(xv_version xv_version_header)
 
+set(xv_compat_header "${PROJECT_BINARY_DIR}/generated/launcher/compat_builtin.hpp")
+add_custom_command(
+  OUTPUT "${xv_compat_header}"
+  COMMAND ${CMAKE_COMMAND} "-DINPUT=${PROJECT_SOURCE_DIR}/docs/compatibility.csv"
+    "-DOUTPUT=${xv_compat_header}" -P "${PROJECT_SOURCE_DIR}/cmake/CompatCsv.cmake"
+  DEPENDS "${PROJECT_SOURCE_DIR}/docs/compatibility.csv" "${PROJECT_SOURCE_DIR}/cmake/CompatCsv.cmake"
+  VERBATIM)
+add_custom_target(xv_compat_header DEPENDS "${xv_compat_header}")
+add_library(xv_compat_data INTERFACE)
+target_include_directories(xv_compat_data INTERFACE "${PROJECT_BINARY_DIR}/generated")
+add_dependencies(xv_compat_data xv_compat_header)
+
 if(WIN32 AND XV_DXVK)
   include(cmake/Dxvk.cmake)
 endif()

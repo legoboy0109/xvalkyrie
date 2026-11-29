@@ -2,6 +2,7 @@
 #include "app/gui/widgets.hpp"
 #include "core/settings.hpp"
 #include "host/files.hpp"
+#include "launcher/compatibility.hpp"
 #include "launcher/config.hpp"
 #include "launcher/debug.hpp"
 #include "launcher/launch.hpp"
@@ -128,7 +129,15 @@ void Properties::overview() const {
         line("Version", plain(at(manifest, "version")));
         if (!at(manifest, "publisher").is_null())
             line("Publisher", plain(at(manifest, "publisher")));
-        line("Title ID", plain(at(manifest, "title_id")));
+        const auto tid = plain(at(manifest, "title_id"));
+        line("Title ID", tid);
+        if (const auto compat = find_compatibility(tid)) {
+            const std::string status =
+                compat->notes.empty()
+                    ? std::string(compatibility_label(compat->state))
+                    : std::string(compatibility_label(compat->state)) + "  -  " + compat->notes;
+            line("Compatibility", status);
+        }
         if (!at(manifest, "store_id").is_null())
             line("Store ID", plain(at(manifest, "store_id")));
         line("Console", at(report_, "target").is_null()

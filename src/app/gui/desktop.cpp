@@ -9,6 +9,7 @@
 #include "app/version.hpp"
 #include "backends/graphics/vulkan/context.hpp"
 #include "host/files.hpp"
+#include "launcher/compatibility.hpp"
 #include "launcher/launch.hpp"
 #include "launcher/library.hpp"
 #include "launcher/update.hpp"
@@ -128,6 +129,10 @@ class Desktop {
             }
         });
         check_for_updates();
+        compat_refresh_ = std::async(std::launch::async, [] {
+            if (compatibility_needs_refresh(version))
+                refresh_compatibility(version);
+        });
         settings_host_.add_folder = [this] { pick_folder(Dialog::add_library); };
         settings_host_.choose_system_storage = [this] { pick_folder(Dialog::system_storage); };
         settings_host_.change_folder = [this](std::size_t index) {
@@ -501,6 +506,35 @@ class Desktop {
     const LogoImage &logo(const LibraryTitle &title) {
         return title.logo.empty() ? empty_logo_ : logos_.get(title.logo);
     }
+    static const ui::Badge *compat_badge(CompatibilityState state) {
+        switch (state) {
+        case CompatibilityState::playable:
+            return &ui::badges::compat_playable;
+        case CompatibilityState::in_game:
+            return &ui::badges::compat_in_game;
+        case CompatibilityState::menu:
+            return &ui::badges::compat_menu;
+        case CompatibilityState::intro:
+            return &ui::badges::compat_intro;
+        case CompatibilityState::boots:
+            return &ui::badges::compat_boots;
+        case CompatibilityState::nothing:
+            return &ui::badges::compat_nothing;
+        default:
+            return nullptr;
+        }
+    }
+    static void compat_tooltip(const LibraryTitle &title) {
+        if (!ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal) || title.title_id.empty())
+            return;
+        const auto compat = find_compatibility(title.title_id);
+        if (!compat)
+            return;
+        if (compat->notes.empty())
+            ImGui::SetTooltip("Compatibility: %s", compatibility_label(compat->state));
+        else
+            ImGui::SetTooltip("%s: %s", compatibility_label(compat->state), compat->notes.c_str());
+    }
     // the badges of a title and its version, in a line starting at `at` and no longer than
     // `width`
     void badges(ImDrawList *list, ImVec2 at, float width, const LibraryTitle &title) const {
@@ -508,6 +542,16 @@ class Desktop {
         at.x += ui::badge(list, ui_.fonts, at, platform(title)) + 6;
         if (title.package)
             at.x += ui::badge(list, ui_.fonts, at, ui::badges::package) + 6;
+        if (const auto compat = find_compatibility(title.title_id))
+            if (const auto *pill = compat_badge(compat->state)) {
+                const float pill_w =
+                    ui_.fonts.small
+                        ->CalcTextSizeA(ui_.fonts.small->FontSize, FLT_MAX, 0, pill->label)
+                        .x +
+                    14;
+                if (at.x + pill_w <= end)
+                    at.x += ui::badge(list, ui_.fonts, at, *pill) + 6;
+            }
         auto *const font = ui_.fonts.small;
         // the version and the title ID; the ID alone, then nothing, where they do not fit
         const auto both = title.title_id.empty() || title.version.empty()
@@ -622,6 +666,7 @@ class Desktop {
         ImGui::InvisibleButton("card", {width, width + card_text});
         ImGui::PopStyleColor();
         interact(title);
+        compat_tooltip(title);
         context_menu(title);
         const bool hovered = ImGui::IsItemHovered(), selected = title.path == selected_;
         // the selected card comes forward a little
@@ -650,6 +695,7 @@ class Desktop {
         ImGui::InvisibleButton("row", {width, row_height});
         ImGui::PopStyleColor();
         interact(title);
+        compat_tooltip(title);
         context_menu(title);
         const bool hovered = ImGui::IsItemHovered(), selected = title.path == selected_;
         const float focus = ui::animate(ImGui::GetItemID(), selected ? 1.f : 0.f);
@@ -1067,6 +1113,7 @@ class Desktop {
     bool ran_ = false; // the title opened ran and has ended: its log is what is on screen
     std::future<LaunchResult> loading_;
     std::future<UpdateCheck> update_check_;
+    std::future<void> compat_refresh_;
     std::string update_message_; // for the about page
     std::optional<Update> update_;
     std::future<void> updating_;

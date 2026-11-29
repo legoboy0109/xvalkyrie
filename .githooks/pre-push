@@ -30,6 +30,9 @@ if ! command -v clang-format >/dev/null 2>&1; then
 fi
 git ls-files -z 'src/*.c' 'src/*.cpp' 'src/*.hpp' 'tests/*.cpp' | xargs -0 clang-format --dry-run --Werror
 
+echo "[pre-push] Checking compatibility tables..."
+python tools/compat.py --check
+
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*)
         echo "[pre-push] Building Release and running tests on Windows..."

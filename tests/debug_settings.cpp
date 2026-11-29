@@ -1,5 +1,8 @@
+#include "launcher/compatibility.hpp"
 #include "launcher/debug.hpp"
 #include <catch2/catch.hpp>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <set>
 
@@ -50,4 +53,56 @@ TEST_CASE("a title's debug settings take the place of those for all titles") {
     CHECK(!made.count("XV_D3D_DRED"));
     CHECK(made.at("XV_CAPTURE") == "10");
     CHECK(made.at("XV_SHADER_FORCE") == "0123abcd-m,ff1bddd6-p");
+}
+
+TEST_CASE("compatibility CSV parses valid entries, handles quotes and ignores malformed rows") {
+    const std::string_view csv = "id,console,state,title,notes\r\n"
+                                 "00f385f6,durango,Playable,DRAGON BALL FighterZ,\"Plays into "
+                                 "\"\"FighterZ Lobby\"\", with audio\"\r\n"
+                                 "72A634A4,scarlett,in-game,Concept Destruction,3D intact\n"
+                                 "BADID,durango,playable,Invalid Hex,ignored\n"
+                                 "12345678,durango,not_a_state,Unknown State,ignored\n"
+                                 "87654321,durango,menu,\"Unterminated quote\n";
+
+    const auto parsed = parse_compatibility_csv(csv);
+    REQUIRE(parsed.size() == 2);
+
+    const auto &dbfz = parsed.at("00F385F6");
+    CHECK(dbfz.target == Target::durango);
+    CHECK(dbfz.state == CompatibilityState::playable);
+    CHECK(dbfz.title == "DRAGON BALL FighterZ");
+    CHECK(dbfz.notes == "Plays into \"FighterZ Lobby\", with audio");
+
+    const auto &cd = parsed.at("72A634A4");
+    CHECK(cd.target == Target::scarlett);
+    CHECK(cd.state == CompatibilityState::in_game);
+    CHECK(std::string_view(compatibility_label(cd.state)) == "In-game");
+
+    const auto builtin = find_compatibility("62f67add");
+    REQUIRE(builtin.has_value());
+    CHECK(builtin->title == "UNDERTALE");
+    CHECK(builtin->state == CompatibilityState::playable);
+    CHECK_FALSE(find_compatibility("FFFFFFFF").has_value());
+}
+
+TEST_CASE("compatibility refresh triggers after 7 days or emulator version change") {
+    const auto dir = std::filesystem::temp_directory_path() / "xv_compat_test";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    const auto csv_path = dir / "compatibility.csv";
+    const auto meta_path = dir / "compatibility.meta";
+
+    CHECK(compatibility_needs_refresh(csv_path, meta_path, "v0.0.11", 1000000));
+    {
+        std::ofstream(csv_path) << "id,console,state,title,notes\n";
+        std::ofstream(meta_path) << "1000000\nv0.0.11\n";
+    }
+    CHECK_FALSE(compatibility_needs_refresh(csv_path, meta_path, "v0.0.11", 1000000 + 86400));
+    CHECK_FALSE(
+        compatibility_needs_refresh(csv_path, meta_path, "v0.0.11", 1000000 + 7 * 86400 - 1));
+    CHECK(compatibility_needs_refresh(csv_path, meta_path, "v0.0.11", 1000000 + 7 * 86400));
+    CHECK(compatibility_needs_refresh(csv_path, meta_path, "v0.0.12", 1000000 + 10));
+
+    std::filesystem::remove_all(dir, ec);
 }

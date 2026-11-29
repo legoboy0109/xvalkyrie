@@ -23,6 +23,17 @@ inline constexpr Badge unknown{"UNKNOWN", IM_COL32(255, 255, 255, 22), color::mu
 inline constexpr Badge package{"PACKAGE", IM_COL32(255, 255, 255, 22), color::muted};
 inline constexpr Badge cannot_start{"CANNOT START", IM_COL32(236, 54, 48, 60),
                                     IM_COL32(255, 150, 140, 255)};
+inline constexpr Badge compat_playable{"PLAYABLE", IM_COL32(22, 163, 74, 72),
+                                       IM_COL32(134, 239, 172, 255)};
+inline constexpr Badge compat_in_game{"IN-GAME", IM_COL32(13, 148, 136, 72),
+                                      IM_COL32(153, 246, 228, 255)};
+inline constexpr Badge compat_menu{"MENU", IM_COL32(37, 99, 235, 72), IM_COL32(147, 197, 253, 255)};
+inline constexpr Badge compat_intro{"INTRO", IM_COL32(202, 138, 4, 72),
+                                    IM_COL32(253, 224, 71, 255)};
+inline constexpr Badge compat_boots{"BOOTS", IM_COL32(234, 88, 12, 72),
+                                    IM_COL32(253, 186, 116, 255)};
+inline constexpr Badge compat_nothing{"NOTHING", IM_COL32(220, 38, 38, 72),
+                                      IM_COL32(252, 165, 165, 255)};
 } // namespace badges
 inline constexpr float badge_height = 19;
 // draws it with its top left corner at `at`; returns its width

@@ -39,6 +39,7 @@ What has to be translated is what differs from a PC:
 How far titles get when they are started. Every title that was tried, its state and what
 the states mean are in [COMPATIBILITY.md](COMPATIBILITY.md).
 
+<!-- compat:begin -->
 **Xbox One**
 
 <table>
@@ -58,14 +59,14 @@ the states mean are in [COMPATIBILITY.md](COMPATIBILITY.md).
   </tr>
   <tr>
     <td align="center">Playable</td>
-    <td align="center">Menu</td>
+    <td align="center">Playable</td>
     <td align="center">Playable</td>
     <td align="center">Menu</td>
-    <td align="center">Menu</td>
+    <td align="center">Playable</td>
   </tr>
 </table>
 
-[+36 titles](COMPATIBILITY.md#xbox-one)
+[+37 titles](COMPATIBILITY.md#xbox-one)
 
 **Xbox Series X|S**
 
@@ -85,7 +86,7 @@ the states mean are in [COMPATIBILITY.md](COMPATIBILITY.md).
     <td><img src="docs/img/compat/the-game.webp" alt="&quot;The Game&quot;" width="170"></td>
   </tr>
   <tr>
-    <td align="center">Menu</td>
+    <td align="center">Intro</td>
     <td align="center">Playable</td>
     <td align="center">Playable</td>
     <td align="center">Intro</td>
@@ -95,7 +96,8 @@ the states mean are in [COMPATIBILITY.md](COMPATIBILITY.md).
 
 [+3 titles](COMPATIBILITY.md#xbox-series-xs)
 
-49 titles tried: **8** playable · **12** menu · **3** intro · **19** boots · **7** nothing
+50 titles tried: **15** playable · **1** in-game · **16** menu · **6** intro · **5** boots · **7** nothing
+<!-- compat:end -->
 
 ## Status
 
