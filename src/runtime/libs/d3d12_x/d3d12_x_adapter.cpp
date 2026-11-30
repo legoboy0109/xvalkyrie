@@ -378,46 +378,15 @@ D3D12_HEAP_PROPERTIES *STDMETHODCALLTYPE custom_heap_properties(D3D12_HEAP_PROPE
     return original<Get>(self, 26)(self, properties, node, type);
 }
 HRESULT STDMETHODCALLTYPE no_console_method(void *) { return E_NOTIMPL; }
-std::mutex live_resource_mutex;
-std::set<const void *> tracked_resources;
-std::set<const void *> destroyed_resources;
 bool is_live_resource(const void *resource) {
     if (!resource)
         return false;
-    {
-        const std::lock_guard lock(live_resource_mutex);
-        if (destroyed_resources.contains(resource))
-            return false;
-    }
     MEMORY_BASIC_INFORMATION info{};
     return VirtualQuery(resource, &info, sizeof info) && info.State == MEM_COMMIT &&
            !(info.Protect & (PAGE_NOACCESS | PAGE_GUARD));
 }
 void console_resource(void *resource) {
-    if (!resource)
-        return;
-    bool register_cb = false;
-    {
-        const std::lock_guard lock(live_resource_mutex);
-        destroyed_resources.erase(resource);
-        register_cb = tracked_resources.insert(resource).second;
-    }
-    if (register_cb) {
-        if (ID3DDestructionNotifier *notifier = nullptr;
-            SUCCEEDED(static_cast<IUnknown *>(resource)->QueryInterface(IID_PPV_ARGS(&notifier))) &&
-            notifier) {
-            UINT id = 0;
-            notifier->RegisterDestructionCallback(
-                [](void *gone) {
-                    const std::lock_guard lock(live_resource_mutex);
-                    tracked_resources.erase(gone);
-                    destroyed_resources.insert(gone);
-                },
-                resource, &id);
-            notifier->Release();
-        }
-    }
-    if (std::getenv("XV_PATCH_RESOURCES"))
+    if (resource && std::getenv("XV_PATCH_RESOURCES"))
         console_vtable<Family::resource>(resource, 15, 17,
                                          {{15, reinterpret_cast<Slot>(&no_console_method)},
                                           {16, reinterpret_cast<Slot>(&no_console_method)}});
