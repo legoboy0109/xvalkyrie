@@ -221,6 +221,22 @@ void WINAPI free_library_when_callback_returns(PTP_CALLBACK_INSTANCE instance, H
         return;
     FreeLibraryWhenCallbackReturns(instance, module);
 }
+SIZE_T WINAPI guest_virtual_query_ex(HANDLE process, LPCVOID address,
+                                     PMEMORY_BASIC_INFORMATION info, SIZE_T length) {
+    const auto bytes = VirtualQueryEx(process, address, info, length);
+    if (bytes >= sizeof(MEMORY_BASIC_INFORMATION) && info &&
+        (process == GetCurrentProcess() || GetProcessId(process) == GetCurrentProcessId())) {
+        if (auto *const base = detail::title_image_base(info->BaseAddress)) {
+            info->AllocationBase = base;
+            if (info->State != MEM_FREE)
+                info->Type = MEM_IMAGE;
+        }
+    }
+    return bytes;
+}
+SIZE_T WINAPI guest_virtual_query(LPCVOID address, PMEMORY_BASIC_INFORMATION info, SIZE_T length) {
+    return guest_virtual_query_ex(GetCurrentProcess(), address, info, length);
+}
 struct Override {
     std::string_view symbol;
     void *function;
@@ -341,6 +357,8 @@ const Override overrides[] = {
     {"GetModuleFileNameA", erase(get_module_file_name_a)},
     {"_CxxThrowException", erase(cxx_throw_exception)},
     {"FreeLibraryWhenCallbackReturns", erase(free_library_when_callback_returns)},
+    {"VirtualQuery", erase(guest_virtual_query)},
+    {"VirtualQueryEx", erase(guest_virtual_query_ex)},
     {"GetCommandLineW", erase(get_command_line_w)},
     {"GetCommandLineA", erase(get_command_line_a)},
     {"__p___argc", erase(argc_pointer)},
@@ -725,9 +743,9 @@ void NTAPI on_thread(void *, DWORD reason, void *) {
             library.entry(library.base, reason, nullptr);
 }
 DWORD run_guest(const Start &start) {
-    start_static_tls();
     for (const auto &[entry, base] : start.libraries)
         attach(reinterpret_cast<std::uint64_t>(entry), base);
+    start_static_tls();
     return reinterpret_cast<DWORD (*)()>(start.entry)();
 }
 #ifdef _MSC_VER

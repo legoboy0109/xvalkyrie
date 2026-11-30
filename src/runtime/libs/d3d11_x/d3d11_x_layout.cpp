@@ -324,21 +324,52 @@ std::map<ID3D11VertexShader *, ID3D11GeometryShader *> rect_geometry_shaders;
 std::map<ID3D11VertexShader *, ID3D11GeometryShader *> quad_geometry_shaders;
 std::map<void *, bool> rect_gs_bound;
 
-HRESULT STDMETHODCALLTYPE create_vertex_shader(void *self, const void *code, SIZE_T size,
-                                               void *linkage, ID3D11VertexShader **shader) {
+template <class Shader, modules::ShaderStage Stage,
+          HRESULT (STDMETHODCALLTYPE ID3D11Device::*Create)(const void *, SIZE_T,
+                                                            ID3D11ClassLinkage *, Shader **)>
+HRESULT STDMETHODCALLTYPE create_shader(void *self, const void *code, SIZE_T size, void *linkage,
+                                        Shader **shader) {
     auto *const device = static_cast<ID3D11Device *>(unwrap(self));
-    ID3D11VertexShader *created = nullptr;
-    const auto result =
-        device->CreateVertexShader(code, size, static_cast<ID3D11ClassLinkage *>(unwrap(linkage)),
-                                   shader ? &created : nullptr);
+    auto *const host_linkage = static_cast<ID3D11ClassLinkage *>(unwrap(linkage));
+    Shader *created = nullptr;
+    const void *used_code = code;
+    SIZE_T used_size = size;
+    auto result = (device->*Create)(code, size, host_linkage, shader ? &created : nullptr);
+    if (FAILED(result) && code && size) {
+        const auto translated = modules::host_shader(
+            Stage, {static_cast<const std::uint8_t *>(code), size}, modules::HostShaderModel::sm5);
+        if (!translated.empty()) {
+            used_code = translated.data();
+            used_size = translated.size();
+            result =
+                (device->*Create)(used_code, used_size, host_linkage, shader ? &created : nullptr);
+        }
+    }
+    if (FAILED(result)) {
+        std::span<const std::uint8_t> standin;
+        if constexpr (Stage == modules::ShaderStage::vertex)
+            standin = modules::empty_vertex_shader();
+        else if constexpr (Stage == modules::ShaderStage::pixel)
+            standin = modules::empty_pixel_shader();
+        else if constexpr (Stage == modules::ShaderStage::compute)
+            standin = modules::empty_compute_shader();
+        if (!standin.empty()) {
+            used_code = standin.data();
+            used_size = standin.size();
+            result =
+                (device->*Create)(used_code, used_size, host_linkage, shader ? &created : nullptr);
+        }
+    }
     if (SUCCEEDED(result) && created) {
-        if (code && size) {
-            const auto *const p = static_cast<const std::uint8_t *>(code);
-            const std::lock_guard lock(rect_gs_mutex);
-            vs_bytecodes[created].assign(p, p + size);
+        if constexpr (Stage == modules::ShaderStage::vertex) {
+            if (used_code && used_size) {
+                const auto *const p = static_cast<const std::uint8_t *>(used_code);
+                const std::lock_guard lock(rect_gs_mutex);
+                vs_bytecodes[created].assign(p, p + used_size);
+            }
         }
         if (shader)
-            *shader = static_cast<ID3D11VertexShader *>(wrap(created, Kind::child));
+            *shader = static_cast<Shader *>(wrap(created, Kind::child));
     }
     return result;
 }
@@ -446,6 +477,26 @@ HRESULT STDMETHODCALLTYPE create_input_layout(void *self, const D3D11_INPUT_ELEM
         if (host.size() > count)
             result = device->CreateInputLayout(host.data(), static_cast<UINT>(host.size()), code,
                                                size, layout ? &created : nullptr);
+    }
+    if (FAILED(result) && code && size) {
+        const auto translated = modules::host_shader(
+            modules::ShaderStage::vertex, {static_cast<const std::uint8_t *>(code), size},
+            modules::HostShaderModel::sm5);
+        if (!translated.empty()) {
+            host.assign(elements, elements + (elements ? count : 0));
+            for (auto &element : host)
+                if (element.Format == static_cast<DXGI_FORMAT>(189))
+                    element.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+            result = device->CreateInputLayout(host.data(), count, translated.data(),
+                                               translated.size(), layout ? &created : nullptr);
+            if (result == E_INVALIDARG) {
+                add_missing_inputs(host, translated.data(), translated.size());
+                if (host.size() > count)
+                    result = device->CreateInputLayout(host.data(), static_cast<UINT>(host.size()),
+                                                       translated.data(), translated.size(),
+                                                       layout ? &created : nullptr);
+            }
+        }
     }
     if (FAILED(result)) {
         std::fprintf(stderr,
@@ -1421,10 +1472,18 @@ Layout device() {
     result.vtable[9] = custom(&create_render_target_view);
     result.vtable[10] = custom(&create_depth_stencil_view);
     result.vtable[11] = custom(&create_input_layout);
-    for (std::size_t slot : {12, 13, 15, 16, 17, 18}) // shaders
+    result.vtable[12] = custom(&create_shader<ID3D11VertexShader, modules::ShaderStage::vertex,
+                                              &ID3D11Device::CreateVertexShader>);
+    result.vtable[13] =
+        custom(&create_shader<ID3D11GeometryShader, modules::ShaderStage::geometry_triangles,
+                              &ID3D11Device::CreateGeometryShader>);
+    set(14, {in(8), created(9, Kind::child)}); // geometry shader with stream output
+    result.vtable[15] = custom(&create_shader<ID3D11PixelShader, modules::ShaderStage::pixel,
+                                              &ID3D11Device::CreatePixelShader>);
+    for (std::size_t slot : {16, 17})
         set(slot, {in(3), created(4, Kind::child)});
-    result.vtable[12] = custom(&create_vertex_shader);
-    set(14, {in(8), created(9, Kind::child)});      // geometry shader with stream output
+    result.vtable[18] = custom(&create_shader<ID3D11ComputeShader, modules::ShaderStage::compute,
+                                              &ID3D11Device::CreateComputeShader>);
     set(19, {created(1, Kind::state)});             // class linkage
     for (std::size_t slot = 20; slot <= 26; ++slot) // states, queries, counters
         set(slot, {created(2, Kind::state)});
@@ -1758,11 +1817,60 @@ HRESULT console_present_result(HRESULT result, UINT interval) {
     }
     return S_OK;
 }
+template <class PresentFn>
+HRESULT present_preserving_targets(IDXGISwapChain *host, PresentFn &&do_present) {
+    ID3D11Device *device = nullptr;
+    ID3D11DeviceContext *context = nullptr;
+    ID3D11RenderTargetView *rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+    ID3D11DepthStencilView *dsv = nullptr;
+    bool saved = false;
+    if (SUCCEEDED(host->GetDevice(IID_PPV_ARGS(&device))) && device) {
+        device->GetImmediateContext(&context);
+        if (context) {
+            context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
+            for (auto *rtv : rtvs)
+                if (rtv)
+                    saved = true;
+            if (dsv)
+                saved = true;
+        }
+        device->Release();
+    }
+    const auto result = do_present();
+    if (context) {
+        if (saved) {
+            ID3D11RenderTargetView *after_rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+            ID3D11DepthStencilView *after_dsv = nullptr;
+            context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, after_rtvs,
+                                        &after_dsv);
+            bool any_after = after_dsv != nullptr;
+            for (auto *rtv : after_rtvs) {
+                if (rtv) {
+                    any_after = true;
+                    rtv->Release();
+                }
+            }
+            if (after_dsv)
+                after_dsv->Release();
+            if (!any_after)
+                context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv);
+        }
+        for (auto *rtv : rtvs)
+            if (rtv)
+                rtv->Release();
+        if (dsv)
+            dsv->Release();
+        context->Release();
+    }
+    return result;
+}
+
 HRESULT STDMETHODCALLTYPE present(void *self, UINT interval, UINT flags) {
     auto *const host = static_cast<IDXGISwapChain *>(unwrap(self));
     probe(host);
     graphics::d3d11::frame_presented(host);
-    const auto result = host->Present(interval, flags);
+    const auto result =
+        present_preserving_targets(host, [&] { return host->Present(interval, flags); });
     presented();
     return console_present_result(result, interval);
 }
@@ -1773,7 +1881,8 @@ HRESULT STDMETHODCALLTYPE present1(void *self, UINT interval, UINT flags,
     probe(host);
     graphics::d3d11::frame_presented(host);
     const DXGI_PRESENT_PARAMETERS whole{};
-    const auto result = host->Present1(interval, flags, parameters ? parameters : &whole);
+    const auto result = present_preserving_targets(
+        host, [&] { return host->Present1(interval, flags, parameters ? parameters : &whole); });
     presented();
     return console_present_result(result, interval);
 }

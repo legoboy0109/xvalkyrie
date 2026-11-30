@@ -62,7 +62,7 @@ struct TextureDescription {
 // with per-plane and per-mip tables, 0xd40 bytes in all, which are left zeroed but for the
 // row pitch of the first mip in bytes, at 0x5c: a title multiplies it by the height to
 // size a copy of the texture.
-constexpr std::size_t layout_bytes = 0xd40, first_pitch = 0x5c;
+constexpr std::size_t layout_bytes = 0x1740, first_pitch = 0x5c;
 struct Computer {
     void *const *vtable;
     std::atomic<std::uint32_t> references;
@@ -78,11 +78,15 @@ std::uint32_t release(Computer *self) {
 struct MipLayout {
     std::uint64_t size, offset, slice_size;
     std::uint32_t pitch_pixels, pitch_bytes, alignment, padded_width, padded_height, padded_depth,
-        width, height, depth, samples;
+        width, height, depth, samples, tile_mode, pad0;
+    std::uint64_t bank_rotation_mask, bank_rotation_bytes;
+    std::uint32_t slice_depth, pad1;
 };
-constexpr std::size_t plane_size = 0x20, bytes_per_element = 0x38, first_mip = 0x40,
-                      mip_bytes = 0x60;
-std::int32_t texture2d_layout(const TextureDescription *description, void *layout) {
+static_assert(sizeof(MipLayout) == 0x60);
+constexpr std::size_t plane_usage_offset = 0x18, plane_size = 0x20, bytes_per_element = 0x38,
+                      first_mip = 0x40, mip_bytes = 0x60, dimension_offset = 0x1738;
+std::int32_t texture2d_layout_dim(const TextureDescription *description, void *layout,
+                                  std::uint32_t dimension) {
     if (!description || !layout)
         return static_cast<std::int32_t>(0x80070057); // E_INVALIDARG
     std::memset(layout, 0, layout_bytes);
@@ -108,10 +112,12 @@ std::int32_t texture2d_layout(const TextureDescription *description, void *layou
         level.pitch_pixels = size.blocks ? across * 4 : across;
         level.pitch_bytes = across * size.bytes;
         level.alignment = 256;
-        level.padded_width = level.width = w;
-        level.padded_height = level.height = h;
-        level.padded_depth = level.depth = 1;
+        level.padded_width = level.width = across;
+        level.padded_height = level.height = down;
+        level.padded_depth = level.depth = slices;
         level.samples = std::max(d.sample_count, 1u);
+        level.tile_mode = d.tile_mode;
+        level.slice_depth = 1;
         std::memcpy(base + first_mip + mip * mip_bytes, &level, sizeof level);
         slice_total += level.slice_size;
     }
@@ -120,13 +126,20 @@ std::int32_t texture2d_layout(const TextureDescription *description, void *layou
     std::memcpy(base, header, sizeof header);
     const std::uint32_t counts[2] = {mips, 1}; // mip levels, planes
     std::memcpy(base + sizeof header, counts, sizeof counts);
+    const std::uint32_t usage = 1;
+    std::memcpy(base + plane_usage_offset, &usage, sizeof usage);
     const std::uint64_t plane[3] = {total, 0, 4096}; // size, offset, alignment
     std::memcpy(base + plane_size, plane, sizeof plane);
     std::memcpy(base + bytes_per_element, &size.bytes, sizeof(std::uint32_t));
+    std::memcpy(base + dimension_offset, &dimension, sizeof dimension);
     return 0;
 }
+std::int32_t texture2d_layout(const TextureDescription *description, void *layout) {
+    return texture2d_layout_dim(description, layout, 3);
+}
 std::int32_t resource_layout(Computer *self, void *layout) {
-    return texture2d_layout(&self->description, layout);
+    return texture2d_layout_dim(&self->description, layout,
+                                self->description.misc_flags == 1 ? 4 : 3);
 }
 // XG_TEXTURE3D_DESC, and the part of XG_MIPLEVEL_LAYOUT that says where a mip level is.
 struct VolumeDescription {
@@ -144,7 +157,7 @@ std::int32_t texture3d_layout(const VolumeDescription *description, void *layout
         for (auto side = std::max({d.width, d.height, d.depth}); side; side >>= 1)
             ++mips;
     }
-    mips = std::min(mips, 15u);
+    mips = std::clamp(mips, 1u, 15u);
     const auto base = static_cast<char *>(layout);
     std::uint64_t total = 0;
     for (std::uint32_t mip = 0; mip < mips; ++mip) {
@@ -158,11 +171,13 @@ std::int32_t texture3d_layout(const VolumeDescription *description, void *layout
         level.offset = total;
         level.pitch_pixels = size.blocks ? across * 4 : across;
         level.pitch_bytes = across * size.bytes;
-        level.alignment = 1;
+        level.alignment = 256;
         level.padded_width = level.width = across;
         level.padded_height = level.height = down;
         level.padded_depth = level.depth = depth;
         level.samples = 1;
+        level.tile_mode = d.tile_mode;
+        level.slice_depth = depth;
         std::memcpy(base + first_mip + mip * mip_bytes, &level, sizeof level);
         total += level.size;
     }
@@ -171,9 +186,13 @@ std::int32_t texture3d_layout(const VolumeDescription *description, void *layout
     std::memcpy(base, header, sizeof header);
     const std::uint32_t counts[2] = {mips, 1}; // mip levels, planes
     std::memcpy(base + sizeof header, counts, sizeof counts);
+    const std::uint32_t usage = 1;
+    std::memcpy(base + plane_usage_offset, &usage, sizeof usage);
     const std::uint64_t plane[3] = {total, 0, 4096}; // size, offset, alignment
     std::memcpy(base + plane_size, plane, sizeof plane);
     std::memcpy(base + bytes_per_element, &size.bytes, sizeof(std::uint32_t));
+    const std::uint32_t dim = 4;
+    std::memcpy(base + dimension_offset, &dim, sizeof dim);
     return 0;
 }
 template <int Slot> std::int32_t unknown(Computer *) {
@@ -800,10 +819,13 @@ std::int32_t buffer_layout(const BufferDescription *description, void *layout) {
     std::memcpy(base, header, sizeof header);
     const std::uint32_t counts[2] = {1, 1};
     std::memcpy(base + sizeof header, counts, sizeof counts);
+    const std::uint32_t usage = 1, dim = 1;
+    std::memcpy(base + plane_usage_offset, &usage, sizeof usage);
     const std::uint64_t plane[3] = {total, 0, 65536};
     std::memcpy(base + plane_size, plane, sizeof plane);
     const std::uint32_t bpe = 1;
     std::memcpy(base + bytes_per_element, &bpe, sizeof bpe);
+    std::memcpy(base + dimension_offset, &dim, sizeof dim);
     return 0;
 }
 std::int32_t series_buffer_layout(const BufferDescription *description, SeriesLayout *out) {
@@ -850,7 +872,73 @@ std::int32_t texture1d_layout(const Texture1DDescription *description, void *lay
     if (!description || !layout)
         return static_cast<std::int32_t>(0x80070057);
     const auto d = expand_1d(*description);
-    return texture2d_layout(&d, layout);
+    return texture2d_layout_dim(&d, layout, 2);
+}
+std::int32_t compute_series_resource_layout(const ResourceDescription &d, SeriesLayout *out) {
+    void *computer = nullptr;
+    const auto hr = create_series_texture_computer(&d, &computer);
+    if (hr < 0 || !computer)
+        return hr;
+    auto **const vtable = *static_cast<void ***>(computer);
+    const auto result =
+        reinterpret_cast<std::int32_t (*)(void *, SeriesLayout *)>(vtable[2])(computer, out);
+    reinterpret_cast<std::uint32_t (*)(void *)>(vtable[1])(computer);
+    return result;
+}
+std::int32_t series_texture1d_layout(const Texture1DDescription *description, SeriesLayout *out) {
+    if (!description || !out)
+        return static_cast<std::int32_t>(0x80070057);
+    ResourceDescription r{2,
+                          0,
+                          0,
+                          description->width,
+                          1,
+                          static_cast<std::uint16_t>(std::max(description->array_size, 1u)),
+                          static_cast<std::uint16_t>(description->mips),
+                          description->format,
+                          1,
+                          0,
+                          0,
+                          0};
+    return compute_series_resource_layout(r, out);
+}
+std::int32_t series_texture2d_layout(const TextureDescription *description, SeriesLayout *out) {
+    if (!description || !out)
+        return static_cast<std::int32_t>(0x80070057);
+    ResourceDescription r{3,
+                          0,
+                          0,
+                          description->width,
+                          description->height,
+                          static_cast<std::uint16_t>(std::max(description->array_size, 1u)),
+                          static_cast<std::uint16_t>(description->mips),
+                          description->format,
+                          std::max(description->sample_count, 1u),
+                          description->sample_quality,
+                          0,
+                          0};
+    return compute_series_resource_layout(r, out);
+}
+std::int32_t series_texture3d_layout(const VolumeDescription *description, SeriesLayout *out) {
+    if (!description || !out)
+        return static_cast<std::int32_t>(0x80070057);
+    ResourceDescription r{4,
+                          0,
+                          0,
+                          description->width,
+                          description->height,
+                          static_cast<std::uint16_t>(std::max(description->depth, 1u)),
+                          static_cast<std::uint16_t>(description->mips),
+                          description->format,
+                          1,
+                          0,
+                          0,
+                          0};
+    return compute_series_resource_layout(r, out);
+}
+std::int32_t create_series_texture_computer_with_pitch(const ResourceDescription *description,
+                                                       std::uint32_t, void **computer) {
+    return create_series_texture_computer(description, computer);
 }
 std::int32_t create_texture1d_computer(const Texture1DDescription *description,
                                        Computer **computer) {
@@ -1152,15 +1240,22 @@ void install_xg(Registry &registry, std::string_view module) {
                  series ? reinterpret_cast<void *>(&create_series_texture_computer)
                         : reinterpret_cast<void *>(&create_texture_computer));
     registry.add(module, "XGCreateTextureComputerWithPitch",
-                 reinterpret_cast<void *>(&create_texture_computer_with_pitch));
+                 series ? reinterpret_cast<void *>(&create_series_texture_computer_with_pitch)
+                        : reinterpret_cast<void *>(&create_texture_computer_with_pitch));
     registry.add(module, "XGCreateTextureComputerFromDescriptor",
                  reinterpret_cast<void *>(&create_texture_computer_from_descriptor));
     registry.add(module, "XGComputeBufferLayout",
                  series ? reinterpret_cast<void *>(&series_buffer_layout)
                         : reinterpret_cast<void *>(&buffer_layout));
-    registry.add(module, "XGComputeTexture1DLayout", reinterpret_cast<void *>(&texture1d_layout));
-    registry.add(module, "XGComputeTexture2DLayout", reinterpret_cast<void *>(&texture2d_layout));
-    registry.add(module, "XGComputeTexture3DLayout", reinterpret_cast<void *>(&texture3d_layout));
+    registry.add(module, "XGComputeTexture1DLayout",
+                 series ? reinterpret_cast<void *>(&series_texture1d_layout)
+                        : reinterpret_cast<void *>(&texture1d_layout));
+    registry.add(module, "XGComputeTexture2DLayout",
+                 series ? reinterpret_cast<void *>(&series_texture2d_layout)
+                        : reinterpret_cast<void *>(&texture2d_layout));
+    registry.add(module, "XGComputeTexture3DLayout",
+                 series ? reinterpret_cast<void *>(&series_texture3d_layout)
+                        : reinterpret_cast<void *>(&texture3d_layout));
     registry.add(module, "XGComputeTileShape", reinterpret_cast<void *>(&compute_tile_shape));
     registry.add(module, "XGComputeOptimalTileMode", reinterpret_cast<void *>(&optimal_tile_mode));
     registry.add(module, "XGSuggestSwizzleMode",

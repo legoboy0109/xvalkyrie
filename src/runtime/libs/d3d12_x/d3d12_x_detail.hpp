@@ -403,6 +403,7 @@ std::uint64_t STDMETHODCALLTYPE moved_method(void *self, std::uint64_t a, std::u
 }
 HRESULT STDMETHODCALLTYPE no_console_method(void *);
 void console_resource(void *resource);
+bool is_live_resource(const void *resource);
 extern std::mutex scratch_mutex;
 struct Scratch {
     void *memory = nullptr;

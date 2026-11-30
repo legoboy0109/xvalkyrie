@@ -67,11 +67,19 @@ UINT host_subresource(const void *resource, UINT index) {
 }
 void STDMETHODCALLTYPE create_srv(ID3D12Device *self, ID3D12Resource *resource, const void *desc,
                                   Handle handle) {
+    if (resource && !is_live_resource(resource))
+        resource = nullptr;
     D3D12_SHADER_RESOURCE_VIEW_DESC view{};
     const auto of = resource ? resource->GetDesc() : D3D12_RESOURCE_DESC{};
     std::uint64_t copied = 0; // the title's address of a raw view copied (copy_raw_view)
     if (desc) {
         std::memcpy(&view, desc, sizeof view);
+        if (resource && view.ViewDimension == D3D12_SRV_DIMENSION_UNKNOWN &&
+            of.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+            view = whole_shader_view(
+                of, view.Format != DXGI_FORMAT_UNKNOWN ? view.Format : typed_format(of.Format));
+            desc = &view;
+        }
         // the console's own formats as the host has them (see host_format): the stencil of its
         // depth is the second plane of the host's
         if (const auto format = host_format(self, view.Format, FormatUse::shader_view);
@@ -265,6 +273,34 @@ void STDMETHODCALLTYPE create_srv(ID3D12Device *self, ID3D12Resource *resource, 
             }
         }
     }
+    if (!resource) {
+        if (!desc) {
+            view = {};
+            view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            view.Texture2D.MipLevels = 1;
+            desc = &view;
+        } else {
+            if (view.ViewDimension == D3D12_SRV_DIMENSION_UNKNOWN) {
+                view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                view.Texture2D.MipLevels = 1;
+            }
+            if (!view.Shader4ComponentMapping)
+                view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            if (view.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+                if (view.Buffer.StructureByteStride)
+                    view.Format = DXGI_FORMAT_UNKNOWN;
+                else if (view.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW)
+                    view.Format = DXGI_FORMAT_R32_TYPELESS;
+                else if (view.Format == DXGI_FORMAT_UNKNOWN)
+                    view.Format = DXGI_FORMAT_R32_UINT;
+            } else if (view.Format == DXGI_FORMAT_UNKNOWN) {
+                view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            }
+            desc = &view;
+        }
+    }
     original<void(STDMETHODCALLTYPE *)(void *, void *, const void *, Handle)>(self, 18)(
         self, resource, desc, host_handle(handle));
     mark_host(handle);
@@ -305,6 +341,10 @@ void STDMETHODCALLTYPE create_srv(ID3D12Device *self, ID3D12Resource *resource, 
 thread_local char lost_last[640];
 void STDMETHODCALLTYPE create_uav(ID3D12Device *self, ID3D12Resource *resource,
                                   ID3D12Resource *counter, const void *desc, Handle handle) {
+    if (resource && !is_live_resource(resource))
+        resource = nullptr;
+    if (counter && !is_live_resource(counter))
+        counter = nullptr;
     // A resource the host could not make writable this way (a depth buffer that is one on
     // the console, see host_rules): the host drops the device over a view of it. The
     // descriptor is one of nothing, which reads zeros and takes writes.
@@ -486,6 +526,28 @@ void STDMETHODCALLTYPE create_uav(ID3D12Device *self, ID3D12Resource *resource,
             heap ? heap->host_count : 0u,
             heap ? static_cast<unsigned long long>(host_slot(*heap, handle.ptr).ptr) : 0ull, 10);
     }
+    if (!resource) {
+        if (!desc) {
+            view = {};
+            view.Format = DXGI_FORMAT_R32_UINT;
+            view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            desc = &view;
+        } else {
+            if (view.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN)
+                view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            if (view.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+                if (view.Buffer.StructureByteStride)
+                    view.Format = DXGI_FORMAT_UNKNOWN;
+                else if (view.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW)
+                    view.Format = DXGI_FORMAT_R32_TYPELESS;
+                else if (view.Format == DXGI_FORMAT_UNKNOWN)
+                    view.Format = DXGI_FORMAT_R32_UINT;
+            } else if (view.Format == DXGI_FORMAT_UNKNOWN) {
+                view.Format = DXGI_FORMAT_R32_UINT;
+            }
+            desc = &view;
+        }
+    }
     original<void(STDMETHODCALLTYPE *)(void *, void *, void *, const void *, Handle)>(self, 19)(
         self, resource, counter, desc, host_handle(handle));
     mark_host(handle);
@@ -501,8 +563,12 @@ void STDMETHODCALLTYPE create_uav(ID3D12Device *self, ID3D12Resource *resource,
 }
 void STDMETHODCALLTYPE create_placed_srv(ID3D12Device *self, ID3D12Resource *resource,
                                          const void *desc, Handle handle) {
-    if (!resource)
+    if (resource && !is_live_resource(resource))
+        resource = nullptr;
+    if (!resource) {
+        create_srv(self, nullptr, desc, handle);
         return;
+    }
     // the number format after the host's fields and the memory's address: 9 is sRGB
     D3D12_SHADER_RESOURCE_VIEW_DESC view{};
     if (desc) {
@@ -578,9 +644,21 @@ DXGI_FORMAT depth_view_format(DXGI_FORMAT resource) {
 template <std::size_t Index>
 void STDMETHODCALLTYPE create_target_view(ID3D12Device *self, ID3D12Resource *resource,
                                           const void *desc, Handle handle) {
+    if (resource && !is_live_resource(resource))
+        resource = nullptr;
     using View = std::conditional_t<Index == 20, D3D12_RENDER_TARGET_VIEW_DESC,
                                     D3D12_DEPTH_STENCIL_VIEW_DESC>;
     View view{};
+    if (!resource && !desc) {
+        if constexpr (Index == 20) {
+            view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        } else {
+            view.Format = DXGI_FORMAT_D32_FLOAT;
+            view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        }
+        desc = &view;
+    }
     const auto depth = Index == 21 && resource ? depth_view_format(resource->GetDesc().Format)
                                                : DXGI_FORMAT_UNKNOWN;
     if (desc) {

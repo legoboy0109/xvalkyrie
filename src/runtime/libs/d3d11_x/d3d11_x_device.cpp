@@ -82,6 +82,10 @@ HRESULT make_swap_chain(IDXGIFactory2 *factory, IUnknown *device,
     host.Scaling = DXGI_SCALING_STRETCH;
     if (host.AlphaMode != DXGI_ALPHA_MODE_UNSPECIFIED && host.AlphaMode != DXGI_ALPHA_MODE_IGNORE)
         host.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    if (graphics::effective_backend() == graphics::Backend::d3d12 &&
+        host.SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL &&
+        host.SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD && host.SampleDesc.Count <= 1)
+        host.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     const bool flip = host.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL ||
                       host.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD;
     if (flip) {
