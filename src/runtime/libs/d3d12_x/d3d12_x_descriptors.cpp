@@ -13,8 +13,10 @@ UINT texture_lod() {
 }
 UINT drop_levels(D3D12_RESOURCE_DESC &host) {
     const auto levels = texture_lod();
-    if (!levels || host.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-        host.SampleDesc.Count > 1 || host.Width % (4u << levels) || host.Height % (4u << levels))
+    if (!levels || console == Target::durango ||
+        host.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || host.SampleDesc.Count > 1 ||
+        host.Width < 256 || host.Height < 256 || host.Width % (4u << levels) ||
+        host.Height % (4u << levels))
         return 0;
     UINT mips = host.MipLevels;
     if (!mips)

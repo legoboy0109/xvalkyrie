@@ -378,6 +378,7 @@ constexpr Row rows[] = {
      guid("9776ff56-9bfd-4581-ad45-b645bba526d6"),
      8,
      {Inert::shared, L"Windows.Xbox.System.User"}},
+    {L"Windows.Xbox.System.User", direct, 6, {Inert::one32}},
     {L"Windows.Xbox.System.User", direct, 11, {Inert::true8}},
     {L"Windows.Xbox.System.User", direct, 10, {Inert::console8, L"is_guest"}},
     {L"Windows.Xbox.System.User", direct, 15, {Inert::console_string, L"xbox_user_id"}},
