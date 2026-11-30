@@ -66,7 +66,7 @@ the states mean are in [COMPATIBILITY.md](COMPATIBILITY.md).
   </tr>
 </table>
 
-[+37 titles](COMPATIBILITY.md#xbox-one)
+[+39 titles](COMPATIBILITY.md#xbox-one)
 
 **Xbox Series X|S**
 
@@ -96,7 +96,7 @@ the states mean are in [COMPATIBILITY.md](COMPATIBILITY.md).
 
 [+3 titles](COMPATIBILITY.md#xbox-series-xs)
 
-50 titles tried: **15** playable · **1** in-game · **16** menu · **6** intro · **5** boots · **7** nothing
+52 titles tried: **15** playable · **1** in-game · **19** menu · **6** intro · **9** boots · **2** nothing
 <!-- compat:end -->
 
 ## Status

@@ -21,31 +21,33 @@ id,console,state,title,notes
 27EDC966,durango,menu,DARK SOULS: REMASTERED NETWORK TEST VER.,
 64B02253,durango,intro,FIFA 15,"First kits. Flashes the main menu briefly after loading, then goes blank and softlocks"
 3C646A12,durango,intro,FRU,Unity. Initial loading screen is graphically glitched and does not advance (Kinect title)
-61BEB2FD,durango,nothing,FUSER Demo,Unreal Engine 4 on Direct3D 12. Crashes on startup after initializing FMOD audio (1 blank frame)
+61BEB2FD,durango,boots,FUSER Demo,"Unreal Engine 4 on Direct3D 12. Initializes FMOD/XAudio2/WASAPI audio and presents frames continuously on a black screen"
 13E02891,durango,menu,Just Dance 2020,Direct3D 11.X. Black intro after loading; reaches menu with missing button glyphs and does not respond to gamepad input
 781521BD,durango,menu,Minecraft Story Mode,"Direct3D 11.X. Title screen, DLC check, and interactive 3D main menu (""Play / Episodes"") render (dimmed gamma, no audio)"
 32966611,durango,playable,Peggle 2,"Launch kit, Direct3D 11. Plays, with the right picture"
 30D1E0F7,durango,menu,Pixel Piracy,"Unity. Animated title and main menu (""Press A to start"") with pirates, water, audio, and gamepad input"
 60D19E14,durango,playable,Project Spark,Playable with minor glitches (some features want fuller online/network emulation)
-6DBB4B4C,durango,nothing,Promenade (Demo),"GDK title on Direct3D 12. Driver faults on a pipeline (`image+0x7d3cb5`), then guest code faults jumping to `0x0`"
+6DBB4B4C,durango,boots,Promenade (Demo),"GDK title on Direct3D 12. Initializes FMOD audio, XGameSave, and uploads textures without pipeline or guest faults; window stays blank"
 27BDEA18,durango,playable,Rayman Legends,"Launch kit, Direct3D 11. Playable at 60 FPS with intro/cutscene audio; real-time gameplay lacks BGM/SFX"
 65D9BC13,durango,nothing,Saints Row Boss Factory,"GDK title on Direct3D 12. Faults while it waits for its files, before its device"
 30AD5A99,durango,menu,Seasons after Fall,Unity. Illustrated intro and main menu at 1080p
-36773C0D,durango,nothing,Shadow of the Tomb Raider,Access violation writing `0x31aba0000` on startup (sizes texture memory by the console's tiled layouts)
+36773C0D,durango,boots,Shadow of the Tomb Raider,"Direct3D 11.X. Creates device and swap chains, translates/stubs console shaders, and presents frames on a black screen"
 458E04D7,durango,playable,Slender - The Arrival,Unity. Plays from its opening on
 07B5597E,durango,playable,SONIC FORCES,Plays well; the in-game HUD is glitched with alpha/blending issues
 6346E6A1,durango,boots,Infinity Blade Saga,"Unreal Engine 3. Presents 1 frame with partial intro audio, then faults (`Fetch4PCF` global shader missing / `image+0x145e38`)"
 334CB9F9,durango,menu,Plants vs. Zombies Garden Warfare,Direct3D 11.X. Loading screen is right; welcome screen glitches black and the 3D background behind the main menu is black (regression after `15ae175`)
 34BA1DE0,durango,playable,Sonic Mania,
-1240B5DA,durango,nothing,Stardew Valley,Faults in its own garbage collector before its device
+1240B5DA,durango,menu,Stardew Valley,"Direct3D 11.X. Animated title screen (""Press A to Start"") at 1080p with XAudio2 audio, gamepad input, and connected storage"
 4D046B58,durango,boots,Titanfall,"First kits, Source engine. Flashing color glitches on boot and goes no further"
 700107ED,durango,menu,Trackmania,GDK title on Direct3D 12. Intro video and title screen with SRV range overlap and dynamic-resolution `PresentX` fixed
 62F67ADD,durango,playable,UNDERTALE,"Plays from its opening on, with the right picture"
+1A77B741,durango,menu,Halo Wars: Definitive Edition Closed Beta,"Direct3D 11.X. Intro splash and animated main menu render with WASAPI/XAudio2 audio, gamepad input, and connected storage"
+6CBA2518,durango,boots,Mirror's Edge™ Catalyst,"ERA Direct3D 12.X. Creates D3D12 device and swap chain, initializes XAudio2 and connected storage, and presents frames (white screen)"
 639AA8DD,scarlett,playable,Minecraft Preview,Plays at low framerate; menu starts black with visible buttons while the 3D panorama and assets take time to load
 6897AC80,scarlett,playable,Unicorn Overlord,
 0FF4B5BD,scarlett,intro,Fortnite,"Unreal Engine. Regression: crashes during intro (previously reached the ""connecting"" loading screen)"
 68076383,scarlett,intro,Psychonauts 2,"Unreal Engine 4. First frames, then the host drops the Direct3D 12 device"
 799B973E,scarlett,boots,XDefiant,"Sustains `PresentX` without dropping the Direct3D 12 device; 2,039 of its 2,040 shaders translate; picture is black"
 72A634A4,scarlett,in-game,Concept Destruction,Unity. Gets into gameplay with intact 3D geometry; 2D and surface textures are corrupted
-6322C08F,scarlett,nothing,Dynacat,Exits with code `0x1` after `0.5 s` right after resolving `xgameruntime.dll` exports
+6322C08F,scarlett,menu,Dynacat,"GDK title on Direct3D 12. Main menu, save-slot selection, and loading screen render with XAudio2 audio, XGameSave, and gamepad input"
 7D3CD3FE,scarlett,boots,The Matrix Awakens: An Unreal Engine 5 Experience,
