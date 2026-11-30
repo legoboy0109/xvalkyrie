@@ -550,7 +550,11 @@ struct HeapProxy {
     Slot *vtable;
     ID3D12DescriptorHeap *host;
     std::atomic<ULONG> references;
+    D3D12_DESCRIPTOR_HEAP_DESC desc{};
+    std::uint64_t suballocated_gpu = 0;
 };
+void release_suballocated_visible_heap(ID3D12DescriptorHeap *backing, std::uint64_t gpu,
+                                       UINT count);
 extern std::mutex heap_proxy_mutex;
 extern std::atomic<unsigned> shadows_released;
 extern std::set<const void *> heap_proxies;
@@ -1705,4 +1709,29 @@ inline constexpr GUID dma_command_list{
     0x30bc77b9, 0x8379, 0x4b25, {0x95, 0xde, 0xb8, 0x58, 0x8c, 0x42, 0x27, 0x5d}};
 inline constexpr GUID debug_object_name{
     0x4cca5fd8, 0x921f, 0x42c8, {0x85, 0x66, 0x70, 0xca, 0xf2, 0xa9, 0xb7, 0x41}};
+inline constexpr GUID era_d3d12_device{
+    0x13f7b9bd, 0x7113, 0x46ff, {0xac, 0x01, 0xb3, 0xe1, 0x09, 0x21, 0xf2, 0x3d}};
+inline constexpr GUID era_d3d12_command_queue{
+    0xc93c8c3d, 0xbf95, 0x441a, {0xb0, 0xcd, 0x56, 0xea, 0x3c, 0x32, 0x87, 0xf1}};
+inline constexpr GUID era_d3d12_descriptor_heap{
+    0x3c2922d5, 0xf9eb, 0x41a8, {0x9a, 0x15, 0x9e, 0x70, 0x76, 0x10, 0x98, 0x4a}};
+inline constexpr GUID era_d3d12_graphics_command_list{
+    0x4d7c95e8, 0xb784, 0x418b, {0x8a, 0x05, 0xa7, 0x0b, 0xd4, 0xc6, 0xfa, 0x55}};
+inline constexpr GUID durango_d3d12_device3{
+    0x4609acf9, 0xab9d, 0x4392, {0x97, 0x1d, 0xa5, 0xe2, 0x59, 0xca, 0x4d, 0x98}};
+inline REFIID host_d3d12_iid(REFIID iid) {
+    if (iid == era_d3d12_device)
+        return __uuidof(ID3D12Device);
+    if (iid == durango_d3d12_device3)
+        return __uuidof(ID3D12Device3);
+    if (iid == era_d3d12_command_queue)
+        return __uuidof(ID3D12CommandQueue);
+    if (iid == era_d3d12_descriptor_heap)
+        return __uuidof(ID3D12DescriptorHeap);
+    if (iid == era_d3d12_graphics_command_list)
+        return __uuidof(ID3D12GraphicsCommandList);
+    if (iid == graphics_unknown)
+        return __uuidof(IUnknown);
+    return iid;
+}
 } // namespace xv::runtime::modules::d3d12x::impl

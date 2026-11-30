@@ -149,6 +149,7 @@ GEOID WINAPI user_geo_id(GEOCLASS geo_class) {
         return id;
     return GetUserGeoID(geo_class);
 }
+UINT WINAPI active_code_page() { return CP_UTF8; }
 } // namespace
 
 const std::wstring &console_language() { return language().name; }
@@ -157,6 +158,8 @@ void install_locale(Registry &registry) {
     const auto add = [&](const char *name, auto *function) {
         registry.add_api(name, reinterpret_cast<void *>(function));
     };
+    add("GetACP", &active_code_page);
+    add("GetOEMCP", &active_code_page);
     add("GetUserDefaultLocaleName", &user_locale_name);
     add("GetSystemDefaultLocaleName", &system_locale_name);
     add("GetUserDefaultLCID", &user_lcid);

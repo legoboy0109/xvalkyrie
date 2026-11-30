@@ -103,6 +103,28 @@ HRESULT STDMETHODCALLTYPE mix_format(Forwarder *self, WAVEFORMATEX **format) {
     return S_OK;
 }
 HRESULT STDMETHODCALLTYPE client_properties(Forwarder *, const void *) { return S_OK; }
+HRESULT STDMETHODCALLTYPE audio_client_ignored(Forwarder *) { return S_OK; }
+HRESULT STDMETHODCALLTYPE audio_client_set_event(Forwarder *self, HANDLE event) {
+    if (!event) {
+        static const HANDLE fallback = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        event = fallback;
+    }
+    return static_cast<IAudioClient *>(forwarder_host(self))->SetEventHandle(event);
+}
+HRESULT STDMETHODCALLTYPE audio_client_start(Forwarder *self) {
+    __try {
+        return static_cast<IAudioClient *>(forwarder_host(self))->Start();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return S_OK;
+    }
+}
+HRESULT STDMETHODCALLTYPE audio_client_stop(Forwarder *self) {
+    __try {
+        return static_cast<IAudioClient *>(forwarder_host(self))->Stop();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return S_OK;
+    }
+}
 HRESULT audio_client_query(Forwarder *self, REFIID iid, void **object) {
     if (iid == __uuidof(IUnknown) || iid == __uuidof(IAudioClient) ||
         iid == __uuidof(IAudioClient2) || iid == __uuidof(IAudioClient3)) {
@@ -112,17 +134,92 @@ HRESULT audio_client_query(Forwarder *self, REFIID iid, void **object) {
     }
     return forwarder_host(self)->QueryInterface(iid, object);
 }
-IUnknown *audio_client(IUnknown *host) {
+IUnknown *audio_client(IUnknown *host, bool client3 = false) {
     IAudioClient3 *client = nullptr;
     if (!host || FAILED(host->QueryInterface(IID_PPV_ARGS(&client))))
         return host;
     host->Release();
-    return reinterpret_cast<IUnknown *>(
-        make_forwarder(client, 21, &audio_client_query,
-                       {{3, reinterpret_cast<void *>(&initialize)},
-                        {7, reinterpret_cast<void *>(&format_supported)},
-                        {8, reinterpret_cast<void *>(&mix_format)},
-                        {16, reinterpret_cast<void *>(&client_properties)}}));
+    std::vector<SlotOverride> overrides{{3, reinterpret_cast<void *>(&initialize)},
+                                        {7, reinterpret_cast<void *>(&format_supported)},
+                                        {8, reinterpret_cast<void *>(&mix_format)},
+                                        {10, reinterpret_cast<void *>(&audio_client_start)},
+                                        {11, reinterpret_cast<void *>(&audio_client_stop)},
+                                        {13, reinterpret_cast<void *>(&audio_client_set_event)},
+                                        {16, reinterpret_cast<void *>(&client_properties)}};
+    if (!client3) {
+        for (const std::size_t slot : {17u, 18u, 19u, 20u})
+            overrides.push_back({slot, reinterpret_cast<void *>(&audio_client_ignored)});
+    }
+    return reinterpret_cast<IUnknown *>(make_forwarder(client, 21, &audio_client_query, overrides));
+}
+
+HRESULT try_host_activate(IMMDevice *device, REFIID iid, DWORD clsctx, PROPVARIANT *params,
+                          void **out) {
+    __try {
+        return device->Activate(iid, clsctx, params, out);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (out)
+            *out = nullptr;
+        return E_FAIL;
+    }
+}
+
+HRESULT STDMETHODCALLTYPE mm_device_activate(Forwarder *self, REFIID iid, DWORD clsctx,
+                                             PROPVARIANT *params, void **out) {
+    if (!out)
+        return E_POINTER;
+    *out = nullptr;
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    auto *const host = static_cast<IMMDevice *>(forwarder_host(self));
+    HRESULT result = try_host_activate(host, iid, clsctx, params, out);
+    if (FAILED(result)) {
+        IMMDeviceEnumerator *devices = nullptr;
+        if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                       IID_PPV_ARGS(&devices))) &&
+            devices) {
+            IMMDevice *fallback = nullptr;
+            if (SUCCEEDED(devices->GetDefaultAudioEndpoint(eRender, eConsole, &fallback)) &&
+                fallback) {
+                result = try_host_activate(fallback, iid, clsctx, nullptr, out);
+                fallback->Release();
+            }
+            devices->Release();
+        }
+    }
+    if (SUCCEEDED(result) && *out &&
+        (iid == __uuidof(IAudioClient) || iid == __uuidof(IAudioClient2) ||
+         iid == __uuidof(IAudioClient3)))
+        *out = audio_client(static_cast<IUnknown *>(*out), iid == __uuidof(IAudioClient3));
+    return result;
+}
+HRESULT mm_device_query(Forwarder *self, REFIID iid, void **object) {
+    if (!object)
+        return E_POINTER;
+    if (iid == __uuidof(IUnknown) || iid == __uuidof(IMMDevice)) {
+        forwarder_add_ref(self);
+        *object = self;
+        return S_OK;
+    }
+    return forwarder_host(self)->QueryInterface(iid, object);
+}
+HRESULT STDMETHODCALLTYPE mm_collection_item(Forwarder *self, UINT index, IMMDevice **device) {
+    if (!device)
+        return E_POINTER;
+    *device = nullptr;
+    const auto hr = static_cast<IMMDeviceCollection *>(forwarder_host(self))->Item(index, device);
+    if (SUCCEEDED(hr) && *device)
+        *device = static_cast<IMMDevice *>(wrap_mm_device(*device));
+    return hr;
+}
+HRESULT mm_collection_query(Forwarder *self, REFIID iid, void **object) {
+    if (!object)
+        return E_POINTER;
+    if (iid == __uuidof(IUnknown) || iid == __uuidof(IMMDeviceCollection)) {
+        forwarder_add_ref(self);
+        *object = self;
+        return S_OK;
+    }
+    return forwarder_host(self)->QueryInterface(iid, object);
 }
 IMMDevice *endpoint(IMMDeviceEnumerator *devices, const wchar_t *path) {
     IMMDevice *device = nullptr;
@@ -166,7 +263,7 @@ HRESULT WINAPI activate_audio_interface(const wchar_t *path, const GUID &iid, PR
                      static_cast<unsigned long>(result));
         if (SUCCEEDED(result) && (iid == __uuidof(IAudioClient) || iid == __uuidof(IAudioClient2) ||
                                   iid == __uuidof(IAudioClient3)))
-            audio = audio_client(audio);
+            audio = audio_client(audio, iid == __uuidof(IAudioClient3));
         shared->finish(result, audio);
         handler->ActivateCompleted(shared);
         shared->Release();
@@ -181,6 +278,20 @@ HRESULT WINAPI enable_spatial_audio() { return S_OK; }
 void WINAPI nothing() {}
 template <class F> void *erase(F *function) { return reinterpret_cast<void *>(function); }
 } // namespace
+
+void *wrap_mm_device(void *device) {
+    if (!device)
+        return nullptr;
+    return make_forwarder(static_cast<IUnknown *>(device), 7, &mm_device_query,
+                          {{3, reinterpret_cast<void *>(&mm_device_activate)}});
+}
+
+void *wrap_mm_device_collection(void *collection) {
+    if (!collection)
+        return nullptr;
+    return make_forwarder(static_cast<IUnknown *>(collection), 5, &mm_collection_query,
+                          {{4, reinterpret_cast<void *>(&mm_collection_item)}});
+}
 
 void install_mmdevapi(Registry &registry) {
     registry.forward("mmdevapi.dll", "mmdevapi.dll");

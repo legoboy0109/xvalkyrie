@@ -238,14 +238,21 @@ HRESULT STDMETHODCALLTYPE query(void *self, REFIID iid, void **object) {
     const bool same =
         known && (kind == info->kind || (kind == Kind::resource && info->kind >= Kind::buffer &&
                                          info->kind <= Kind::texture3d));
+    constexpr GUID graphics_unknown{
+        0xaceeea63, 0xe0a9, 0x4a1c, {0xbb, 0xec, 0x71, 0xb2, 0xf4, 0x85, 0xf7, 0x58}};
+    constexpr GUID device_2{
+        0x9d06dffa, 0xd1e5, 0x4d07, {0x83, 0xa8, 0x1b, 0xb1, 0x23, 0xf2, 0xf8, 0x41}};
+    constexpr GUID context_2{
+        0x420d5b32, 0xb90c, 0x4da4, {0xbe, 0xf0, 0x35, 0x9f, 0x6a, 0x24, 0xa8, 0x3a}};
     // the launch kit's console interfaces are objects of their own
     if (same && launch_kit() && (info->kind == Kind::device || info->kind == Kind::context) &&
-        iid != __uuidof(ID3D11Device) && iid != __uuidof(ID3D11Device1) &&
-        iid != __uuidof(ID3D11DeviceContext) && iid != __uuidof(ID3D11DeviceContext1)) {
+        iid != __uuidof(ID3D11Device) && iid != __uuidof(ID3D11Device1) && iid != device_2 &&
+        iid != __uuidof(ID3D11DeviceContext) && iid != __uuidof(ID3D11DeviceContext1) &&
+        iid != context_2) {
         *object = facet(info->host, info->kind == Kind::device ? Kind::device_x : Kind::context_x);
         return S_OK;
     }
-    if (same || iid == __uuidof(IUnknown) ||
+    if (same || iid == __uuidof(IUnknown) || iid == graphics_unknown ||
         (iid == __uuidof(ID3D11DeviceChild) && info->kind != Kind::device &&
          info->kind != Kind::swap_chain)) {
         if (same &&
@@ -270,7 +277,7 @@ HRESULT STDMETHODCALLTYPE query(void *self, REFIID iid, void **object) {
     }
     if (info->kind == Kind::device &&
         (iid == __uuidof(IDXGIDevice) || iid == __uuidof(IDXGIDevice1) ||
-         iid == __uuidof(IDXGIObject)))
+         iid == __uuidof(IDXGIDevice2) || iid == __uuidof(IDXGIObject)))
         return device_dxgi(info->host, iid, object);
     // the debug layer is ours (XV_D3D_DEBUG), not the title's, which would call it with
     // console layouts

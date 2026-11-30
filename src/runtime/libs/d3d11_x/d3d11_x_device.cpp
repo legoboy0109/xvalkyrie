@@ -87,13 +87,18 @@ HRESULT make_swap_chain(IDXGIFactory2 *factory, IUnknown *device,
     if (flip) {
         host.BufferCount = std::max(host.BufferCount, 2u);
         host.SampleDesc = {1, 0};
+        host.BufferUsage &= DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT |
+                            DXGI_USAGE_SHARED | DXGI_USAGE_BACK_BUFFER;
     }
-    host.BufferUsage |= DXGI_USAGE_SHADER_INPUT;
+    host.BufferUsage |= DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT;
     host.Flags &= DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH | DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE |
                   DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
                   DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     // the title's object for the device, or one of the DXGI interfaces of it
     auto *presenter = unwrap_forwarder(static_cast<IUnknown *>(d3d11x::unwrap(device)));
+    if (presenter)
+        presenter = reinterpret_cast<IUnknown *>(modules::d3d12x::unwrap_command_queue(
+            reinterpret_cast<ID3D12CommandQueue *>(presenter)));
     if (ID3D12Device *d3d12 = nullptr;
         presenter && SUCCEEDED(presenter->QueryInterface(IID_PPV_ARGS(&d3d12)))) {
         d3d12->Release();
@@ -556,6 +561,8 @@ void install_d3d11x(Registry &registry) {
         {"DXGIXGetFrameStatistics", reinterpret_cast<void *>(&frame_statistics)},
         {"D3DMapEsramMemory", reinterpret_cast<void *>(&map_esram)},
         {"D3DUnmapEsramMemory", reinterpret_cast<void *>(&unmap_esram)},
+        {"D3DConfigureVirtualMemory", reinterpret_cast<void *>(&ignored)},
+        {"D3DFlushEntireCpuCache", reinterpret_cast<void *>(&ignored)},
         {"D3DUploadCustomMicrocode", reinterpret_cast<void *>(&upload_custom_microcode)},
         {"DXGIXSetVLineNotification", reinterpret_cast<void *>(&set_vline_notification)},
         {"DXGIXSetFrameNotification", reinterpret_cast<void *>(&set_frame_notification)}};
@@ -566,59 +573,143 @@ void install_d3d11x(Registry &registry) {
         static const GUID value = __uuidof(Interface);
         return const_cast<GUID *>(&value);
     };
+    static constexpr GUID dxgi_debug_all{
+        0xe48ae283, 0xda80, 0x490b, {0x87, 0xe6, 0x43, 0xe9, 0xa9, 0xcf, 0xda, 0x08}};
+    static constexpr GUID dxgi_debug_app{
+        0x06cd6e01, 0x4219, 0x4ebd, {0x87, 0x09, 0x27, 0xed, 0x23, 0x36, 0x0c, 0x62}};
+    static constexpr GUID dxgi_debug_d3d11{
+        0x4b99317b, 0xac39, 0x4aa6, {0xbb, 0x0b, 0xba, 0xa0, 0x47, 0x84, 0x79, 0x8f}};
+    static constexpr GUID dxgi_debug_dx{
+        0x35cdd7fc, 0x13b2, 0x421d, {0xa5, 0xd7, 0x7e, 0x44, 0x51, 0x28, 0x7d, 0x64}};
+    static constexpr GUID dxgi_debug_dxgi{
+        0x25cddaa4, 0xb1c6, 0x47e1, {0xac, 0x3e, 0x98, 0x87, 0x5b, 0x5a, 0x2e, 0x2a}};
+    static constexpr GUID iid_d2d_private_info{
+        0xb79cc8da, 0x337f, 0x400f, {0xb0, 0x9d, 0xb2, 0xed, 0xf8, 0xa8, 0x4e, 0x47}};
+    static constexpr GUID iid_counter_sample_x{
+        0x806ceee4, 0x280b, 0x43d9, {0x90, 0x08, 0xb4, 0xfd, 0xf7, 0xfe, 0xbe, 0xe2}};
+    static constexpr GUID iid_counter_set_x{
+        0xf9f6a732, 0xc5f8, 0x4a57, {0xba, 0x36, 0xea, 0xe7, 0xc2, 0x7b, 0xa7, 0x4a}};
+    static constexpr GUID iid_device_2{
+        0x9d06dffa, 0xd1e5, 0x4d07, {0x83, 0xa8, 0x1b, 0xb1, 0x23, 0xf2, 0xf8, 0x41}};
+    static constexpr GUID iid_device_context_2{
+        0x420d5b32, 0xb90c, 0x4da4, {0xbe, 0xf0, 0x35, 0x9f, 0x6a, 0x24, 0xa8, 0x3a}};
+    static constexpr GUID iid_device_context_x{
+        0x48800095, 0x7134, 0x4be7, {0x91, 0x86, 0xb8, 0x6b, 0xec, 0xb2, 0x64, 0x77}};
+    static constexpr GUID iid_device_x{
+        0x177700f9, 0x876a, 0x4436, {0xb3, 0x68, 0x36, 0xa6, 0x04, 0xf8, 0x2c, 0xef}};
+    static constexpr GUID iid_dma_engine_context_x{
+        0xa6332ddb, 0x8e02, 0x427d, {0xb0, 0xb7, 0x34, 0xa1, 0xe6, 0x1a, 0x64, 0x88}};
+    static constexpr GUID iid_compute_context_x{
+        0x17c3009b, 0xd76d, 0x45a2, {0xad, 0xb3, 0x15, 0xd8, 0x3e, 0x79, 0xa0, 0x31}};
+    static constexpr GUID iid_pix_playback_context_x{
+        0xc9225b7a, 0x4d50, 0x4ee0, {0x8e, 0x02, 0x28, 0x4d, 0x18, 0xf8, 0x39, 0x5d}};
+    static constexpr GUID iid_performance_context_x{
+        0x9458fe06, 0xc78d, 0x47f7, {0x96, 0xa0, 0xec, 0x7b, 0x72, 0x7b, 0xe1, 0xe9}};
+    static constexpr GUID iid_performance_device_x{
+        0x88671610, 0x712e, 0x4f1e, {0x84, 0xab, 0x01, 0xb5, 0x94, 0x8b, 0xd3, 0x73}};
+    static constexpr GUID iid_scratch{
+        0x758ae3bb, 0xebec, 0x4c81, {0x82, 0x7c, 0xeb, 0x9b, 0x7a, 0xcd, 0x57, 0x4a}};
+    static constexpr GUID iid_user_defined_annotation_x{
+        0xb2daad8b, 0x03d4, 0x4dbf, {0x95, 0xeb, 0x32, 0xab, 0x4b, 0x63, 0xd0, 0xab}};
+    static constexpr GUID iid_dxgi_info_queue{
+        0xd67441c7, 0x672a, 0x476f, {0x9e, 0x82, 0xcd, 0x55, 0xb4, 0x49, 0x49, 0xce}};
+    static constexpr GUID iid_dxgi_info_queue_1{
+        0x2852dd88, 0xb484, 0x4c0c, {0xb6, 0xb1, 0x67, 0x16, 0x85, 0x00, 0xe6, 0x00}};
+    static constexpr GUID iid_graphics_unknown{
+        0xaceeea63, 0xe0a9, 0x4a1c, {0xbb, 0xec, 0x71, 0xb2, 0xf4, 0x85, 0xf7, 0x58}};
+    static constexpr GUID iid_private_data{
+        0x34dc21a0, 0x5dfc, 0x4c03, {0xb6, 0xa9, 0x8f, 0x75, 0x30, 0x5b, 0x85, 0xe6}};
 #define XV_IID(Interface) {"IID_" #Interface, iid(static_cast<const Interface *>(nullptr))}
-    const std::pair<const char *, void *> ids[] = {XV_IID(IDXGIObject),
-                                                   XV_IID(IDXGIDeviceSubObject),
-                                                   XV_IID(IDXGIResource),
-                                                   XV_IID(IDXGISurface),
-                                                   XV_IID(IDXGISurface1),
-                                                   XV_IID(IDXGIAdapter),
-                                                   XV_IID(IDXGIAdapter1),
-                                                   XV_IID(IDXGIAdapter2),
-                                                   XV_IID(IDXGIOutput),
-                                                   XV_IID(IDXGISwapChain),
-                                                   XV_IID(IDXGISwapChain1),
-                                                   XV_IID(IDXGIFactory),
-                                                   XV_IID(IDXGIFactory1),
-                                                   XV_IID(IDXGIFactory2),
-                                                   XV_IID(IDXGIDevice),
-                                                   XV_IID(IDXGIDevice1),
-                                                   XV_IID(IDXGIDevice2),
-                                                   XV_IID(ID3D11Device),
-                                                   XV_IID(ID3D11Device1),
-                                                   XV_IID(ID3D11DeviceContext),
-                                                   XV_IID(ID3D11DeviceContext1),
-                                                   XV_IID(ID3D11DeviceChild),
-                                                   XV_IID(ID3D11Resource),
-                                                   XV_IID(ID3D11Buffer),
-                                                   XV_IID(ID3D11Texture1D),
-                                                   XV_IID(ID3D11Texture2D),
-                                                   XV_IID(ID3D11Texture3D),
-                                                   XV_IID(ID3D11View),
-                                                   XV_IID(ID3D11ShaderResourceView),
-                                                   XV_IID(ID3D11RenderTargetView),
-                                                   XV_IID(ID3D11DepthStencilView),
-                                                   XV_IID(ID3D11UnorderedAccessView),
-                                                   XV_IID(ID3D11VertexShader),
-                                                   XV_IID(ID3D11PixelShader),
-                                                   XV_IID(ID3D11GeometryShader),
-                                                   XV_IID(ID3D11HullShader),
-                                                   XV_IID(ID3D11DomainShader),
-                                                   XV_IID(ID3D11ComputeShader),
-                                                   XV_IID(ID3D11InputLayout),
-                                                   XV_IID(ID3D11SamplerState),
-                                                   XV_IID(ID3D11BlendState),
-                                                   XV_IID(ID3D11DepthStencilState),
-                                                   XV_IID(ID3D11RasterizerState),
-                                                   XV_IID(ID3D11Query),
-                                                   XV_IID(ID3D11Predicate),
-                                                   XV_IID(ID3D11Counter),
-                                                   XV_IID(ID3D11CommandList),
-                                                   XV_IID(ID3D11ClassLinkage),
-                                                   XV_IID(ID3D11ClassInstance),
-                                                   XV_IID(ID3D11Asynchronous),
-                                                   XV_IID(ID3D11Debug),
-                                                   XV_IID(ID3D11InfoQueue)};
+    const std::pair<const char *, void *> ids[] = {
+        {"DXGI_DEBUG_ALL", const_cast<GUID *>(&dxgi_debug_all)},
+        {"DXGI_DEBUG_APP", const_cast<GUID *>(&dxgi_debug_app)},
+        {"DXGI_DEBUG_D3D11", const_cast<GUID *>(&dxgi_debug_d3d11)},
+        {"DXGI_DEBUG_DX", const_cast<GUID *>(&dxgi_debug_dx)},
+        {"DXGI_DEBUG_DXGI", const_cast<GUID *>(&dxgi_debug_dxgi)},
+        {"IID_ID2DPrivateInfo", const_cast<GUID *>(&iid_d2d_private_info)},
+        {"IID_ID3D11CounterSampleX", const_cast<GUID *>(&iid_counter_sample_x)},
+        {"IID_ID3D11CounterSetX", const_cast<GUID *>(&iid_counter_set_x)},
+        {"IID_ID3D11Device2", const_cast<GUID *>(&iid_device_2)},
+        {"IID_ID3D11DeviceContext2", const_cast<GUID *>(&iid_device_context_2)},
+        {"IID_ID3D11DeviceContextX", const_cast<GUID *>(&iid_device_context_x)},
+        {"IID_ID3D11DeviceX", const_cast<GUID *>(&iid_device_x)},
+        {"IID_ID3D11DmaEngineContextX", const_cast<GUID *>(&iid_dma_engine_context_x)},
+        {"IID_ID3D11ComputeContextX", const_cast<GUID *>(&iid_compute_context_x)},
+        {"IID_ID3D11PIXPlaybackContextX", const_cast<GUID *>(&iid_pix_playback_context_x)},
+        {"IID_ID3D11PerformanceContextX", const_cast<GUID *>(&iid_performance_context_x)},
+        {"IID_ID3D11PerformanceDeviceX", const_cast<GUID *>(&iid_performance_device_x)},
+        {"IID_ID3D11Scratch", const_cast<GUID *>(&iid_scratch)},
+        {"IID_ID3D11UserDefinedAnnotationX", const_cast<GUID *>(&iid_user_defined_annotation_x)},
+        {"IID_IDXGIInfoQueue", const_cast<GUID *>(&iid_dxgi_info_queue)},
+        {"IID_IDXGIInfoQueue1", const_cast<GUID *>(&iid_dxgi_info_queue_1)},
+        {"IID_IGraphicsUnknown", const_cast<GUID *>(&iid_graphics_unknown)},
+        {"IID_IPrivateData", const_cast<GUID *>(&iid_private_data)},
+        XV_IID(ID3D10Blob),
+        XV_IID(IDXGIObject),
+        XV_IID(IDXGIDeviceSubObject),
+        XV_IID(IDXGIResource),
+        XV_IID(IDXGISurface),
+        XV_IID(IDXGISurface1),
+        XV_IID(IDXGIAdapter),
+        XV_IID(IDXGIAdapter1),
+        XV_IID(IDXGIAdapter2),
+        XV_IID(IDXGIOutput),
+        XV_IID(IDXGISwapChain),
+        XV_IID(IDXGISwapChain1),
+        XV_IID(IDXGIFactory),
+        XV_IID(IDXGIFactory1),
+        XV_IID(IDXGIFactory2),
+        XV_IID(IDXGIDevice),
+        XV_IID(IDXGIDevice1),
+        XV_IID(IDXGIDevice2),
+        XV_IID(ID3D11Device),
+        XV_IID(ID3D11Device1),
+        XV_IID(ID3D11DeviceContext),
+        XV_IID(ID3D11DeviceContext1),
+        XV_IID(ID3DDeviceContextState),
+        XV_IID(ID3D11DeviceChild),
+        XV_IID(ID3D11Resource),
+        XV_IID(ID3D11Buffer),
+        XV_IID(ID3D11Texture1D),
+        XV_IID(ID3D11Texture2D),
+        XV_IID(ID3D11Texture3D),
+        XV_IID(ID3D11View),
+        XV_IID(ID3D11ShaderResourceView),
+        XV_IID(ID3D11RenderTargetView),
+        XV_IID(ID3D11DepthStencilView),
+        XV_IID(ID3D11UnorderedAccessView),
+        XV_IID(ID3D11VertexShader),
+        XV_IID(ID3D11PixelShader),
+        XV_IID(ID3D11GeometryShader),
+        XV_IID(ID3D11HullShader),
+        XV_IID(ID3D11DomainShader),
+        XV_IID(ID3D11ComputeShader),
+        XV_IID(ID3D11InputLayout),
+        XV_IID(ID3D11SamplerState),
+        XV_IID(ID3D11BlendState),
+        XV_IID(ID3D11BlendState1),
+        XV_IID(ID3D11DepthStencilState),
+        XV_IID(ID3D11RasterizerState),
+        XV_IID(ID3D11RasterizerState1),
+        XV_IID(ID3D11Query),
+        XV_IID(ID3D11Predicate),
+        XV_IID(ID3D11Counter),
+        XV_IID(ID3D11CommandList),
+        XV_IID(ID3D11ClassLinkage),
+        XV_IID(ID3D11ClassInstance),
+        XV_IID(ID3D11Asynchronous),
+        XV_IID(ID3D11AuthenticatedChannel),
+        XV_IID(ID3D11CryptoSession),
+        XV_IID(ID3D11VideoContext),
+        XV_IID(ID3D11VideoDecoder),
+        XV_IID(ID3D11VideoDecoderOutputView),
+        XV_IID(ID3D11VideoProcessor),
+        XV_IID(ID3D11VideoProcessorEnumerator),
+        XV_IID(ID3D11VideoProcessorInputView),
+        XV_IID(ID3D11VideoProcessorOutputView),
+        XV_IID(ID3D11VideoDevice),
+        XV_IID(ID3D11Debug),
+        XV_IID(ID3D11InfoQueue)};
 #undef XV_IID
     for (const auto &[name, value] : ids)
         registry.add("d3d11_x.dll", name, value);

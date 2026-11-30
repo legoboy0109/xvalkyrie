@@ -19,6 +19,19 @@ HRESULT WINAPI dxc_create_instance(const GUID *class_id, const GUID *iid, void *
                              "is no dxcompiler.dll next to xvboot or in the system\n");
     return result;
 }
+HRESULT WINAPI dxc_create_instance_2(void *, const GUID *class_id, const GUID *iid, void **object) {
+    return dxc_create_instance(class_id, iid, object);
+}
+HRESULT WINAPI create_xdxr_compiler(const GUID *, const GUID *, void **object) {
+    if (object)
+        *object = nullptr;
+    return CLASS_E_CLASSNOTAVAILABLE;
+}
+HRESULT WINAPI create_xdxr_compiler_2(void *, const GUID *, const GUID *, void **object) {
+    if (object)
+        *object = nullptr;
+    return CLASS_E_CLASSNOTAVAILABLE;
+}
 } // namespace
 
 HRESULT host_dxc_create_instance(REFCLSID class_id, REFIID iid, void **object) {
@@ -38,5 +51,10 @@ HRESULT host_dxc_create_instance(REFCLSID class_id, REFIID iid, void **object) {
 
 void install_shader_compiler(Registry &registry, std::string_view module) {
     registry.add(module, "DxcCreateInstance", reinterpret_cast<void *>(&dxc_create_instance));
+    registry.add(module, "DxcCreateInstance2", reinterpret_cast<void *>(&dxc_create_instance_2));
+    registry.add(module, "?CreateXdxrCompiler@@YAJAEBU_GUID@@0PEAPEAX@Z",
+                 reinterpret_cast<void *>(&create_xdxr_compiler));
+    registry.add(module, "?CreateXdxrCompiler2@@YAJPEAUIMalloc@@AEBU_GUID@@1PEAPEAX@Z",
+                 reinterpret_cast<void *>(&create_xdxr_compiler_2));
 }
 } // namespace xv::runtime::modules

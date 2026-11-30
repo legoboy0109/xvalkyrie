@@ -3039,6 +3039,13 @@ HRESULT WINAPI no_debug_interface(REFIID, void **debug) {
         *debug = nullptr;
     return E_NOINTERFACE;
 }
+UINT WINAPI framebuffer_preserve_bytes() { return 0; }
+HRESULT WINAPI pix_entry_points(void *) { return E_NOINTERFACE; }
+HRESULT WINAPI dxgix_frame_statistics(UINT count, void *statistics) {
+    if (statistics)
+        std::memset(statistics, 0, std::size_t{count} * 0x70);
+    return S_OK;
+}
 template <class Interface> void *iid_of() {
     static const GUID iid = __uuidof(Interface);
     return const_cast<GUID *>(&iid);
@@ -3062,7 +3069,15 @@ void install(Registry &registry, std::string_view module, Target target) {
         {"D3D10CreateBlob", reinterpret_cast<void *>(&create_blob)},
         {"D3D12EnableExperimentalFeatures", reinterpret_cast<void *>(&succeeded)},
         {"D3D12UploadCustomMicrocodeX", reinterpret_cast<void *>(&succeeded)},
+        {"?D3DUploadCustomMicrocode@@YAJI_KPEBX0101@Z", reinterpret_cast<void *>(&succeeded)},
         {"D3D12ZeroMemoryX", reinterpret_cast<void *>(&zero_memory_x)},
+        {"?D3D12ZeroMemoryX@@YAJIPEBUD3D12XBOX_ZERO_MEMORY_RANGE@@"
+         "PEBUD3D12XBOX_ZERO_MEMORY_BUFFERS@@W4D3D12XBOX_ZERO_MEMORY_FLAGS@@@Z",
+         reinterpret_cast<void *>(&zero_memory_x)},
+        {"?GetFrameBufferPreserveMemorySizeBytes@@YAIXZ",
+         reinterpret_cast<void *>(&framebuffer_preserve_bytes)},
+        {"?PixGetPixieEntryPoints@@YAJPEAX@Z", reinterpret_cast<void *>(&pix_entry_points)},
+        {"InternalDriverCallX", reinterpret_cast<void *>(&succeeded)},
         {"D3D12CreateRootSignatureDeserializer",
          reinterpret_cast<void *>(&root_signature_deserializer)},
         {"D3D12CreateVersionedRootSignatureDeserializer",
@@ -3104,5 +3119,12 @@ void install(Registry &registry, std::string_view module, Target target) {
         {"IID_IDXGISwapChain1", iid_of<IDXGISwapChain1>()}};
     for (const auto &[name, function] : functions)
         registry.add(module, name, function);
+    if (target == Target::scarlett) {
+        registry.add(module, "DXGIXGetFrameStatistics",
+                     reinterpret_cast<void *>(&dxgix_frame_statistics));
+        registry.add(module, "DXGIXPresentArray", reinterpret_cast<void *>(&succeeded));
+        registry.add(module, "DXGIXSetFrameNotification", reinterpret_cast<void *>(&succeeded));
+        registry.add(module, "DXGIXSetVLineNotification", reinterpret_cast<void *>(&succeeded));
+    }
 }
 } // namespace xv::runtime::modules::d3d12x

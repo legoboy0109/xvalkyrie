@@ -323,7 +323,7 @@ void mappable_resource(void *resource) {
                                       {11, reinterpret_cast<Slot>(&resource_address)}});
 }
 HRESULT STDMETHODCALLTYPE device_query(ID3D12Device *self, REFIID iid, void **object) {
-    if (object && is_any<IDXGIObject, IDXGIDevice, IDXGIDevice1>(iid)) {
+    if (object && is_any<IDXGIObject, IDXGIDevice, IDXGIDevice1, IDXGIDevice2>(iid)) {
         *object = static_cast<IDXGIDevice1 *>(
             Microsoft::WRL::Make<D3D12DxgiDevice>(self->GetAdapterLuid()).Detach());
         return S_OK;
@@ -332,7 +332,8 @@ HRESULT STDMETHODCALLTYPE device_query(ID3D12Device *self, REFIID iid, void **ob
     static constexpr GUID kit_device8{
         0x728f1fa2, 0xea11, 0x4a9f, {0x9b, 0x52, 0x9b, 0x42, 0xa4, 0x84, 0xd5, 0xc9}};
     const auto query = original<HRESULT(STDMETHODCALLTYPE *)(void *, REFIID, void **)>(self, 0);
-    const auto result = query(self, iid == kit_device8 ? __uuidof(ID3D12Device8) : iid, object);
+    const GUID &mapped = iid == kit_device8 ? __uuidof(ID3D12Device8) : host_d3d12_iid(iid);
+    const auto result = query(self, mapped, object);
     // ID3D12Device9 to 11 of the later kits, where the host has no such device: the same
     // object, whose methods past ID3D12Device8's say which they are when called
     static constexpr GUID later_devices[]{
@@ -808,13 +809,14 @@ std::uint64_t STDMETHODCALLTYPE heap_method(void *self, std::uint64_t a, std::ui
 HRESULT STDMETHODCALLTYPE heap_query(void *self, REFIID iid, void **object) {
     if (!object)
         return E_POINTER;
+    const auto &mapped = host_d3d12_iid(iid);
     if (is_any<IUnknown, ID3D12Object, ID3D12DeviceChild, ID3D12Pageable, ID3D12DescriptorHeap>(
-            iid)) {
+            mapped)) {
         ++static_cast<HeapProxy *>(self)->references;
         *object = self;
         return S_OK;
     }
-    return static_cast<HeapProxy *>(self)->host->QueryInterface(iid, object);
+    return static_cast<HeapProxy *>(self)->host->QueryInterface(mapped, object);
 }
 ULONG STDMETHODCALLTYPE heap_add_ref(void *self) {
     return ++static_cast<HeapProxy *>(self)->references;
@@ -838,16 +840,25 @@ ULONG STDMETHODCALLTYPE heap_release(void *self) {
                 ++shadows_released;
             }
         }
+        if (proxy->suballocated_gpu)
+            release_suballocated_visible_heap(proxy->host, proxy->suballocated_gpu,
+                                              proxy->desc.NumDescriptors);
         proxy->host->Release();
         delete proxy;
     }
     return left;
+}
+D3D12_DESCRIPTOR_HEAP_DESC *STDMETHODCALLTYPE heap_get_desc(void *self,
+                                                            D3D12_DESCRIPTOR_HEAP_DESC *out) {
+    *out = static_cast<HeapProxy *>(self)->desc;
+    return out;
 }
 template <std::size_t... Index> std::array<Slot, 11> heap_vtable_of(std::index_sequence<Index...>) {
     std::array<Slot, 11> vtable{reinterpret_cast<Slot>(&heap_method<Index>)...};
     vtable[0] = reinterpret_cast<Slot>(&heap_query);
     vtable[1] = reinterpret_cast<Slot>(&heap_add_ref);
     vtable[2] = reinterpret_cast<Slot>(&heap_release);
+    vtable[8] = reinterpret_cast<Slot>(&heap_get_desc);
     vtable[9] = reinterpret_cast<Slot>(&cpu_heap_start);
     vtable[10] = reinterpret_cast<Slot>(&gpu_heap_start);
     return vtable;

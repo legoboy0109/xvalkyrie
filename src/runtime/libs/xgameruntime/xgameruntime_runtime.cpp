@@ -114,6 +114,10 @@ HRESULT WINAPI initialize_ex(std::uint64_t, std::uint64_t, std::uint64_t) {
     build_tables();
     return S_OK;
 }
+HRESULT WINAPI initialize_ex2(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t) {
+    build_tables();
+    return S_OK;
+}
 void WINAPI uninitialize() {}
 // what the title's half reports when one of its own checks fails
 void WINAPI error_report(HRESULT result, const char *message) {
@@ -149,6 +153,7 @@ void install_gameruntime(Registry &registry) {
     registry.add(module, "QueryApiImpl", reinterpret_cast<void *>(&query_api));
     registry.add(module, "InitializeApiImpl", reinterpret_cast<void *>(&initialize));
     registry.add(module, "InitializeApiImplEx", reinterpret_cast<void *>(&initialize_ex));
+    registry.add(module, "InitializeApiImplEx2", reinterpret_cast<void *>(&initialize_ex2));
     registry.add(module, "UninitializeApiImpl", reinterpret_cast<void *>(&uninitialize));
     registry.add(module, "XErrorReport", reinterpret_cast<void *>(&error_report));
     registry.add(module, "DllCanUnloadNow", reinterpret_cast<void *>(&can_unload));

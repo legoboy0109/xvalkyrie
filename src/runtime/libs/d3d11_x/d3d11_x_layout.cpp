@@ -3501,10 +3501,14 @@ bool launch_kit() { return kit_layout == 2; }
 
 // Console-only interface IDs, as the system's d3d11_x.dll exports them. Titles use the
 // "performance" ones as the device and the context themselves.
+constexpr GUID device_2{
+    0x9d06dffa, 0xd1e5, 0x4d07, {0x83, 0xa8, 0x1b, 0xb1, 0x23, 0xf2, 0xf8, 0x41}};
 constexpr GUID device_x{
     0x177700f9, 0x876a, 0x4436, {0xb3, 0x68, 0x36, 0xa6, 0x04, 0xf8, 0x2c, 0xef}};
 constexpr GUID performance_device_x{
     0x88671610, 0x712e, 0x4f1e, {0x84, 0xab, 0x01, 0xb5, 0x94, 0x8b, 0xd3, 0x73}};
+constexpr GUID context_2{
+    0x420d5b32, 0xb90c, 0x4da4, {0xbe, 0xf0, 0x35, 0x9f, 0x6a, 0x24, 0xa8, 0x3a}};
 constexpr GUID context_x{
     0x48800095, 0x7134, 0x4be7, {0x91, 0x86, 0xb8, 0x6b, 0xec, 0xb2, 0x64, 0x77}};
 constexpr GUID performance_context_x{
@@ -3521,11 +3525,11 @@ bool kind_of(const GUID &iid, Kind &kind) {
         kind = Kind::buffer;
     else if (iid == __uuidof(ID3D11Resource))
         kind = Kind::resource;
-    else if (iid == __uuidof(ID3D11Device) || iid == __uuidof(ID3D11Device1) || iid == device_x ||
-             iid == performance_device_x)
+    else if (iid == __uuidof(ID3D11Device) || iid == __uuidof(ID3D11Device1) || iid == device_2 ||
+             iid == device_x || iid == performance_device_x)
         kind = Kind::device;
     else if (iid == __uuidof(ID3D11DeviceContext) || iid == __uuidof(ID3D11DeviceContext1) ||
-             iid == context_x || iid == performance_context_x)
+             iid == context_2 || iid == context_x || iid == performance_context_x)
         kind = Kind::context;
     else if (iid == __uuidof(IDXGISwapChain) || iid == __uuidof(IDXGISwapChain1))
         kind = Kind::swap_chain;

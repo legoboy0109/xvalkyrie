@@ -829,6 +829,113 @@ void STDMETHODCALLTYPE copy_descriptors_simple(ID3D12Device *self, UINT count, H
     original<Copy>(self, 24)(self, count, host_handle(destination), host_handle(source), type);
     wrote(destination, count);
 }
+struct VisibleHeapArena {
+    ID3D12Device *device = nullptr;
+    D3D12_DESCRIPTOR_HEAP_TYPE type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    ID3D12DescriptorHeap *heap = nullptr;
+    UINT capacity = 0;
+    UINT used = 0;
+    UINT host_stride = 0;
+    std::uint64_t gpu_start = 0;
+    std::vector<std::pair<UINT, UINT>> free_ranges;
+};
+std::mutex visible_arena_mutex;
+std::vector<VisibleHeapArena> visible_arenas;
+
+void release_suballocated_visible_heap(ID3D12DescriptorHeap *backing, std::uint64_t gpu,
+                                       UINT count) {
+    if (!backing || !gpu || !count)
+        return;
+    const std::lock_guard lock(visible_arena_mutex);
+    for (auto &arena : visible_arenas) {
+        if (arena.heap != backing || !arena.host_stride || gpu < arena.gpu_start)
+            continue;
+        const UINT offset = static_cast<UINT>((gpu - arena.gpu_start) / arena.host_stride);
+        if (offset + count > arena.capacity)
+            continue;
+        arena.free_ranges.emplace_back(offset, count);
+        std::ranges::sort(arena.free_ranges);
+        std::size_t out = 0;
+        for (const auto &[start, len] : arena.free_ranges) {
+            if (out &&
+                arena.free_ranges[out - 1].first + arena.free_ranges[out - 1].second == start)
+                arena.free_ranges[out - 1].second += len;
+            else
+                arena.free_ranges[out++] = {start, len};
+        }
+        arena.free_ranges.resize(out);
+        if (!arena.free_ranges.empty() &&
+            arena.free_ranges.back().first + arena.free_ranges.back().second == arena.used) {
+            arena.used = arena.free_ranges.back().first;
+            arena.free_ranges.pop_back();
+        }
+        return;
+    }
+}
+
+bool suballocate_visible_heap(ID3D12Device *device, const D3D12_DESCRIPTOR_HEAP_DESC &desc,
+                              ID3D12DescriptorHeap *&out_heap, D3D12_CPU_DESCRIPTOR_HANDLE &out_cpu,
+                              std::uint64_t &out_gpu) {
+    if (!(desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) || !desc.NumDescriptors)
+        return false;
+    const UINT chunk = desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER       ? 2048u
+                       : desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ? 65536u
+                                                                             : 0u;
+    if (!chunk || desc.NumDescriptors > chunk / 2)
+        return false;
+    const UINT host_stride = device->GetDescriptorHandleIncrementSize(desc.Type);
+    const std::lock_guard lock(visible_arena_mutex);
+    for (auto &arena : visible_arenas) {
+        if (arena.device != device || arena.type != desc.Type)
+            continue;
+        for (auto it = arena.free_ranges.begin(); it != arena.free_ranges.end(); ++it) {
+            if (it->second >= desc.NumDescriptors) {
+                const UINT offset = it->first;
+                if (it->second == desc.NumDescriptors)
+                    arena.free_ranges.erase(it);
+                else {
+                    it->first += desc.NumDescriptors;
+                    it->second -= desc.NumDescriptors;
+                }
+                arena.heap->AddRef();
+                out_heap = arena.heap;
+                out_cpu = {arena.heap->GetCPUDescriptorHandleForHeapStart().ptr +
+                           std::uint64_t{offset} * host_stride};
+                out_gpu = arena.gpu_start + std::uint64_t{offset} * host_stride;
+                return true;
+            }
+        }
+        if (arena.used + desc.NumDescriptors <= arena.capacity) {
+            const UINT offset = arena.used;
+            arena.used += desc.NumDescriptors;
+            arena.heap->AddRef();
+            out_heap = arena.heap;
+            out_cpu = {arena.heap->GetCPUDescriptorHandleForHeapStart().ptr +
+                       std::uint64_t{offset} * host_stride};
+            out_gpu = arena.gpu_start + std::uint64_t{offset} * host_stride;
+            return true;
+        }
+    }
+    D3D12_DESCRIPTOR_HEAP_DESC arena_desc = desc;
+    arena_desc.NumDescriptors = chunk;
+    void *made = nullptr;
+    using Create =
+        HRESULT(STDMETHODCALLTYPE *)(void *, const D3D12_DESCRIPTOR_HEAP_DESC *, REFIID, void **);
+    if (FAILED(original<Create>(device, 14)(device, &arena_desc, __uuidof(ID3D12DescriptorHeap),
+                                            &made)) ||
+        !made)
+        return false;
+    auto *const created = static_cast<ID3D12DescriptorHeap *>(made);
+    const auto gpu_start = created->GetGPUDescriptorHandleForHeapStart().ptr;
+    visible_arenas.push_back(
+        {device, desc.Type, created, chunk, desc.NumDescriptors, host_stride, gpu_start, {}});
+    created->AddRef();
+    out_heap = created;
+    out_cpu = created->GetCPUDescriptorHandleForHeapStart();
+    out_gpu = gpu_start;
+    return true;
+}
+
 HRESULT STDMETHODCALLTYPE create_descriptor_heap(ID3D12Device *self,
                                                  const D3D12_DESCRIPTOR_HEAP_DESC *desc, REFIID iid,
                                                  void **heap) {
@@ -860,11 +967,30 @@ HRESULT STDMETHODCALLTYPE create_descriptor_heap(ID3D12Device *self,
     // (a host that makes a larger one is given the title's: that is tried first)
     constexpr UINT default_visible_limit = 1'000'000;
     const UINT title_count = desc ? desc->NumDescriptors : 0;
+    const auto &mapped_iid = host_d3d12_iid(iid);
+    ID3D12DescriptorHeap *suballocated_heap = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE suballocated_cpu{};
+    std::uint64_t suballocated_gpu = 0;
+    if (heap && desc && console == Target::durango && desc->NumDescriptors <= 128 &&
+        suballocate_visible_heap(self, *desc, suballocated_heap, suballocated_cpu,
+                                 suballocated_gpu)) {
+        auto *const proxy =
+            new HeapProxy{heap_vtable.data(), suballocated_heap, 1, *desc, suballocated_gpu};
+        {
+            const std::lock_guard lock(heap_proxy_mutex);
+            heap_proxies.insert(proxy);
+        }
+        *heap = proxy;
+        register_shadow(self, proxy, *desc, suballocated_cpu, suballocated_gpu,
+                        title_bytes ? title_heap_memory(caller, title_bytes) : nullptr,
+                        desc->NumDescriptors);
+        return S_OK;
+    }
     auto result = E_FAIL;
     if (desc && desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
         desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE &&
         desc->NumDescriptors > default_visible_limit &&
-        FAILED(result = original<Create>(self, 14)(self, desc, iid, heap))) {
+        FAILED(result = original<Create>(self, 14)(self, desc, mapped_iid, heap))) {
         // The adapter's own limit where it tells one (OPTIONS19) that is under what the title
         // asked for. Binding tier alone cannot determine it: WARP and hardware can report
         // different limits at the same tier.
@@ -890,7 +1016,22 @@ HRESULT STDMETHODCALLTYPE create_descriptor_heap(ID3D12Device *self,
         desc = &changed;
     }
     if (FAILED(result))
-        result = original<Create>(self, 14)(self, desc, iid, heap);
+        result = original<Create>(self, 14)(self, desc, mapped_iid, heap);
+    if (FAILED(result) && heap && desc &&
+        suballocate_visible_heap(self, *desc, suballocated_heap, suballocated_cpu,
+                                 suballocated_gpu)) {
+        auto *const proxy =
+            new HeapProxy{heap_vtable.data(), suballocated_heap, 1, *desc, suballocated_gpu};
+        {
+            const std::lock_guard lock(heap_proxy_mutex);
+            heap_proxies.insert(proxy);
+        }
+        *heap = proxy;
+        register_shadow(self, proxy, *desc, suballocated_cpu, suballocated_gpu,
+                        title_bytes ? title_heap_memory(caller, title_bytes) : nullptr,
+                        desc->NumDescriptors);
+        return S_OK;
+    }
     if (FAILED(result) && desc) {
         std::fprintf(stderr,
                      "[Runtime] CreateDescriptorHeap type %d, %u descriptors, flags 0x%x, node "
@@ -906,7 +1047,7 @@ HRESULT STDMETHODCALLTYPE create_descriptor_heap(ID3D12Device *self,
     const auto gpu = desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE
                          ? host_heap_object->GetGPUDescriptorHandleForHeapStart().ptr
                          : 0;
-    auto *const proxy = new HeapProxy{heap_vtable.data(), host_heap_object, 1};
+    auto *const proxy = new HeapProxy{heap_vtable.data(), host_heap_object, 1, *desc};
     {
         const std::lock_guard lock(heap_proxy_mutex);
         heap_proxies.insert(proxy);

@@ -112,7 +112,7 @@ HRESULT STDMETHODCALLTYPE list_query(void *self, REFIID iid, void **object) {
         0xee936ef9, 0x599d, 0x4d28, {0x93, 0x8e, 0x23, 0xc4, 0xad, 0x05, 0xce, 0x51}};
     const auto &host_iid = iid == kit_list5   ? __uuidof(ID3D12GraphicsCommandList5)
                            : iid == kit_list6 ? __uuidof(ID3D12GraphicsCommandList6)
-                                              : iid;
+                                              : host_d3d12_iid(iid);
     bool ours = is_any<IUnknown, ID3D12Object, ID3D12DeviceChild, ID3D12CommandList,
                        ID3D12GraphicsCommandList>(host_iid) ||
                 iid == kit_list8;
@@ -1560,7 +1560,6 @@ void STDMETHODCALLTYPE set_pipeline_state(void *self, ID3D12PipelineState *state
             std::fflush(stderr);
         }
         list->no_pipeline = true;
-        list->broken = true;
     }
 }
 void lost_draw(void *self, const char *method, UINT count) {

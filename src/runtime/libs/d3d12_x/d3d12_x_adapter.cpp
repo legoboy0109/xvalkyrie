@@ -125,13 +125,16 @@ HRESULT WINAPI versioned_root_signature_deserializer(const void *blob, SIZE_T si
     const auto create = host_d3d12<Create>("D3D12CreateVersionedRootSignatureDeserializer");
     return create ? create(blob, size, iid, reader) : E_NOTIMPL;
 }
-HRESULT WINAPI create_device_12(void *adapter, UINT level, REFIID iid, void **device) {
-    if (device)
-        *device = nullptr;
-    std::fprintf(stderr, "[Runtime] D3D12CreateDevice(%p, 0x%x): Direct3D 12.X is not there yet\n",
-                 adapter, level);
-    std::fflush(stderr);
-    return E_NOTIMPL;
+HRESULT WINAPI create_device_12(void *adapter, UINT, REFIID iid, void **device) {
+    if (!device) {
+        IUnknown *probe = nullptr;
+        const auto hr =
+            xbox_create_device(adapter, nullptr, iid, reinterpret_cast<void **>(&probe));
+        if (probe)
+            probe->Release();
+        return SUCCEEDED(hr) ? S_FALSE : hr;
+    }
+    return xbox_create_device(adapter, nullptr, iid, device);
 }
 Slot *original_vtable(void *object) {
     return static_cast<Slot *>((*static_cast<Slot **>(object))[-1]);

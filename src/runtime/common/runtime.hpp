@@ -153,6 +153,7 @@ bool title_provides(const Registry &registry, const std::filesystem::path &direc
 // offset of an address inside the running guest image, 0 if it is not in it
 std::uint64_t guest_offset(const void *address);
 bool in_title(const void *address);
+bool is_own_handle(const void *handle);
 // "image+0x...", "<dll>+0x..." or the address
 // the base of the title's image or DLL `address` is in, null for anything else
 void *title_image_base(const void *address);

@@ -40,6 +40,7 @@ void install(Registry &registry) {
     modules::install_pixevt(registry);
     modules::install_dstorage(registry);
     modules::install_shader_compiler(registry, "dxcompiler_xs.dll");
+    modules::install_shader_compiler(registry, "xdxcompiler_xs.dll");
     modules::install_xg(registry, "xg_xs.dll");
     modules::d3d12x::install(registry, "d3d12_xs.dll", Target::scarlett);
 }

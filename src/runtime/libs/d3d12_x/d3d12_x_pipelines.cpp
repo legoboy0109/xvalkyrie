@@ -382,6 +382,25 @@ HRESULT STDMETHODCALLTYPE create_graphics_pipeline(ID3D12Device *self,
         heap_shaders_refused = false;
         return result;
     }
+    if (SUCCEEDED(result) && state && *state && desc &&
+        faults_when_set(self, static_cast<ID3D12PipelineState *>(*state), host.pRootSignature,
+                        true)) {
+        const auto vs = modules::empty_vertex_shader();
+        const auto ps = modules::empty_pixel_shader();
+        if (!vs.empty() && (!host.PS.pShaderBytecode || !ps.empty())) {
+            static_cast<IUnknown *>(*state)->Release();
+            *state = nullptr;
+            host.VS = {vs.data(), vs.size()};
+            if (host.PS.pShaderBytecode)
+                host.PS = {ps.data(), ps.size()};
+            host.GS = {};
+            host.HS = {};
+            host.DS = {};
+            host.InputLayout = {};
+            uses.reset();
+            result = original<Create>(self, 10)(self, &host, host_d3d12_iid(iid), state);
+        }
+    }
     if (SUCCEEDED(result) && state)
         lost_pipeline(from_shader ? "graphics, signature from its shaders" : "graphics", state,
                       host.pRootSignature);
@@ -673,13 +692,14 @@ std::uint64_t STDMETHODCALLTYPE queue_method(void *self, std::uint64_t a, std::u
 HRESULT STDMETHODCALLTYPE queue_query(void *self, REFIID iid, void **object) {
     if (!object)
         return E_POINTER;
+    const auto &mapped = host_d3d12_iid(iid);
     if (is_any<IUnknown, ID3D12Object, ID3D12DeviceChild, ID3D12Pageable, ID3D12CommandQueue>(
-            iid)) {
+            mapped)) {
         ++static_cast<QueueProxy *>(self)->references;
         *object = self;
         return S_OK;
     }
-    return queue_host(self)->QueryInterface(iid, object);
+    return queue_host(self)->QueryInterface(mapped, object);
 }
 ULONG STDMETHODCALLTYPE queue_add_ref(void *self) {
     return ++static_cast<QueueProxy *>(self)->references;
@@ -864,7 +884,8 @@ HRESULT STDMETHODCALLTYPE create_command_queue(ID3D12Device *self,
         host_desc = *desc;
         host_desc.Type = host_list_type(static_cast<UINT>(desc->Type));
     }
-    const auto result = original<Create>(self, 8)(self, desc ? &host_desc : nullptr, iid, queue);
+    const auto result =
+        original<Create>(self, 8)(self, desc ? &host_desc : nullptr, host_d3d12_iid(iid), queue);
     if ((FAILED(result) || std::getenv("XV_D3D_TRACE")) && desc) {
         std::fprintf(stderr,
                      "[Runtime] CreateCommandQueue type %d (host %d) priority %d flags 0x%x node "

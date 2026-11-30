@@ -2,6 +2,7 @@
 #include "runtime/common/runtime.hpp"
 #include "runtime/libs/kernelx/kernelx.hpp"
 #include "runtime/libs/kernelx/kernelx_locale.hpp"
+#include "runtime/libs/mmdevapi/mmdevapi.hpp"
 #include "runtime/libs/winhttp/winhttp.hpp"
 #include "runtime/libs/xmem/xmem_placement.hpp"
 #include <algorithm>
@@ -572,7 +573,7 @@ FARPROC WINAPI get_proc_address_of(HMODULE module, const char *name) {
 }
 // a library of ours has nothing to free, and the host knows nothing of the title's
 BOOL WINAPI free_library(HMODULE module) {
-    if (!detail::in_title(module))
+    if (!detail::in_title(module) && !detail::is_own_handle(module))
         FreeLibrary(module);
     return TRUE;
 }
@@ -654,11 +655,51 @@ struct ConsoleAudioOutput {
                                        IID_PPV_ARGS(&devices));
         if (SUCCEEDED(result)) {
             result = devices->GetDefaultAudioEndpoint(eRender, eConsole, device);
+            if (SUCCEEDED(result) && *device)
+                *device = static_cast<IMMDevice *>(wrap_mm_device(*device));
             devices->Release();
         }
         return result;
     }
 };
+HRESULT STDMETHODCALLTYPE mm_enum_endpoints(Forwarder *self, EDataFlow flow, DWORD mask,
+                                            IMMDeviceCollection **devices) {
+    if (!devices)
+        return E_POINTER;
+    *devices = nullptr;
+    const auto hr =
+        static_cast<IMMDeviceEnumerator *>(forwarder_host(self))
+            ->EnumAudioEndpoints(flow,
+                                 (mask & DEVICE_STATEMASK_ALL) ? (mask & DEVICE_STATEMASK_ALL)
+                                                               : DEVICE_STATE_ACTIVE,
+                                 devices);
+    if (SUCCEEDED(hr) && *devices)
+        *devices = static_cast<IMMDeviceCollection *>(wrap_mm_device_collection(*devices));
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE mm_default_endpoint(Forwarder *self, EDataFlow flow, ERole role,
+                                              IMMDevice **device) {
+    if (!device)
+        return E_POINTER;
+    *device = nullptr;
+    const auto hr = static_cast<IMMDeviceEnumerator *>(forwarder_host(self))
+                        ->GetDefaultAudioEndpoint(flow, role, device);
+    if (SUCCEEDED(hr) && *device)
+        *device = static_cast<IMMDevice *>(wrap_mm_device(*device));
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE mm_get_device(Forwarder *self, LPCWSTR id, IMMDevice **device) {
+    if (!device)
+        return E_POINTER;
+    *device = nullptr;
+    auto *const enumerator = static_cast<IMMDeviceEnumerator *>(forwarder_host(self));
+    auto hr = enumerator->GetDevice(id, device);
+    if (FAILED(hr))
+        hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, device);
+    if (SUCCEEDED(hr) && *device)
+        *device = static_cast<IMMDevice *>(wrap_mm_device(*device));
+    return hr;
+}
 constexpr GUID console_audio_output{
     0x15b673d7, 0xbd21, 0x4441, {0xa3, 0x0e, 0x58, 0xea, 0xaa, 0xd3, 0x1e, 0x73}};
 HRESULT WINAPI co_create_instance(const GUID *class_id, IUnknown *outer, DWORD context,
@@ -715,7 +756,9 @@ HRESULT WINAPI co_create_instance(const GUID *class_id, IUnknown *outer, DWORD c
                                      *out = self;
                                      return S_OK;
                                  },
-                                 {});
+                                 {{3, reinterpret_cast<void *>(&mm_enum_endpoints)},
+                                  {4, reinterpret_cast<void *>(&mm_default_endpoint)},
+                                  {5, reinterpret_cast<void *>(&mm_get_device)}});
     }
     if (FAILED(result) || std::getenv("XV_COM_TRACE")) {
         wchar_t text[64] = L"", wanted[64] = L"";
@@ -817,6 +860,9 @@ void install_kernel(Registry &registry, Target target) {
     // for a reason not looked into
     if (target == Target::scarlett)
         registry.add_api("RtlPcToFileHeader", erase(pc_to_file_header));
+    else
+        registry.add("api-ms-win-core-rtlsupport-l1-1-0.dll", "RtlPcToFileHeader",
+                     erase(pc_to_file_header));
     // system DLLs the libraries a GDK title ships with (its HTTP client, the C++ runtime)
     // use more of than the list of functions a title itself may import
     for (const auto *module :

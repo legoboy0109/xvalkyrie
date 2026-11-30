@@ -46,6 +46,7 @@ struct Guest {
     std::uint64_t base = 0, size = 0;
     std::wstring path;
     std::filesystem::path directory;
+    std::map<std::string, std::uint64_t> exports;
     std::deque<TitleModule> modules; // dependencies before what needs them
     Resolver resolve;                // imports of the title's DLLs loaded while it runs
     const Registry *registry = nullptr;
@@ -84,12 +85,49 @@ const std::wstring *guest_path(HMODULE module) {
     return title && title->base == reinterpret_cast<std::uint64_t>(module) ? &title->path : nullptr;
 }
 
-// The process is xvalkyrie.exe, but the guest expects to be the main module.
-HMODULE WINAPI get_module_handle_w(LPCWSTR name) {
-    return name ? GetModuleHandleW(name) : guest_module();
+std::string lower(std::string_view text);
+
+HMODULE find_loaded_module_w(LPCWSTR name) {
+    if (!name)
+        return guest_module();
+    if (!guest)
+        return GetModuleHandleW(name);
+    const std::filesystem::path requested(name);
+    auto filename = lower(requested.filename().string());
+    if (!filename.empty()) {
+        const auto exe_name = lower(std::filesystem::path(guest->path).filename().string());
+        const auto exe_stem = lower(std::filesystem::path(guest->path).stem().string());
+        if (filename == exe_name || filename == exe_stem)
+            return guest_module();
+        const auto dll_name =
+            filename.find('.') == std::string::npos ? filename + ".dll" : filename;
+        const std::lock_guard lock(guest->loading);
+        for (const auto &module : guest->modules)
+            if (module.name == dll_name)
+                return reinterpret_cast<HMODULE>(module.base);
+        if (const auto handle = guest->own_handles.find(dll_name);
+            handle != guest->own_handles.end() && handle->second)
+            return reinterpret_cast<HMODULE>(handle->second.get());
+        if (guest->registry && guest->registry->has(dll_name) &&
+            guest->registry->forwarded(dll_name).empty()) {
+            auto &slot = guest->own_handles[dll_name];
+            if (!slot)
+                slot = std::make_unique<std::string>(dll_name);
+            return reinterpret_cast<HMODULE>(slot.get());
+        }
+    }
+    return GetModuleHandleW(name);
 }
+
+// The process is xvalkyrie.exe, but the guest expects to be the main module.
+HMODULE WINAPI get_module_handle_w(LPCWSTR name) { return find_loaded_module_w(name); }
 HMODULE WINAPI get_module_handle_a(LPCSTR name) {
-    return name ? GetModuleHandleA(name) : guest_module();
+    if (!name)
+        return guest_module();
+    const int needed = MultiByteToWideChar(CP_ACP, 0, name, -1, nullptr, 0);
+    std::wstring wide(static_cast<std::size_t>(std::max(needed, 1)), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, name, -1, wide.data(), needed);
+    return find_loaded_module_w(wide.c_str());
 }
 BOOL WINAPI get_module_handle_ex_w(DWORD flags, LPCWSTR name, HMODULE *module) {
     const bool by_address = flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS;
@@ -101,7 +139,28 @@ BOOL WINAPI get_module_handle_ex_w(DWORD flags, LPCWSTR name, HMODULE *module) {
         *module = reinterpret_cast<HMODULE>(title->base);
         return TRUE;
     }
+    if (!by_address && name && module) {
+        if (const auto found = find_loaded_module_w(name)) {
+            if (!(flags & GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT) &&
+                !detail::in_title(found) && !detail::is_own_handle(found)) {
+                HMODULE pinned = nullptr;
+                return GetModuleHandleExW(flags, name, &pinned) ? (*module = pinned, TRUE) : FALSE;
+            }
+            *module = found;
+            return TRUE;
+        }
+    }
     return GetModuleHandleExW(flags, name, module);
+}
+BOOL WINAPI get_module_handle_ex_a(DWORD flags, LPCSTR name, HMODULE *module) {
+    if (flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS)
+        return get_module_handle_ex_w(flags, reinterpret_cast<LPCWSTR>(name), module);
+    if (!name)
+        return get_module_handle_ex_w(flags, nullptr, module);
+    const int needed = MultiByteToWideChar(CP_ACP, 0, name, -1, nullptr, 0);
+    std::wstring wide(static_cast<std::size_t>(std::max(needed, 1)), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, name, -1, wide.data(), needed);
+    return get_module_handle_ex_w(flags, wide.c_str(), module);
 }
 DWORD WINAPI get_module_file_name_w(HMODULE module, LPWSTR buffer, DWORD size) {
     const auto *path = guest_path(module);
@@ -277,6 +336,7 @@ const Override overrides[] = {
     {"GetModuleHandleW", erase(get_module_handle_w)},
     {"GetModuleHandleA", erase(get_module_handle_a)},
     {"GetModuleHandleExW", erase(get_module_handle_ex_w)},
+    {"GetModuleHandleExA", erase(get_module_handle_ex_a)},
     {"GetModuleFileNameW", erase(get_module_file_name_w)},
     {"GetModuleFileNameA", erase(get_module_file_name_a)},
     {"_CxxThrowException", erase(cxx_throw_exception)},
@@ -1048,6 +1108,16 @@ bool detail::in_title(const void *address) {
     return guest && (is_guest(address) || module_at(address));
 }
 
+bool detail::is_own_handle(const void *handle) {
+    if (!guest || !handle)
+        return false;
+    const std::lock_guard lock(guest->loading);
+    for (const auto &[name, entry] : guest->own_handles)
+        if (entry.get() == handle)
+            return true;
+    return false;
+}
+
 std::string detail::guest_location(const void *address) {
     char text[300];
     const auto value = reinterpret_cast<unsigned long long>(address);
@@ -1162,6 +1232,11 @@ void *detail::guest_symbol(void *module, const char *symbol) {
         for (const auto &[name, handle] : guest->own_handles)
             if (handle.get() == module)
                 return guest->registry->find(name, label);
+    }
+    if (module == guest_module()) {
+        const auto exported = guest->exports.find(label);
+        return exported == guest->exports.end() ? nullptr
+                                                : reinterpret_cast<void *>(exported->second);
     }
     const auto *library = module_at(module);
     return library && library->base == reinterpret_cast<std::uint64_t>(module)
@@ -1287,6 +1362,16 @@ std::uint32_t execute(const std::filesystem::path &path, std::span<const std::ui
         throw std::runtime_error("Cannot protect import stubs");
     state.base = image.guest_base();
     state.size = layout.at("size_of_image");
+    if (contents.contains("exports"))
+        for (const auto &symbol : contents.at("exports").at("symbols")) {
+            if (symbol.contains("forwarder"))
+                continue;
+            const auto address = state.base + symbol.at("rva").get<std::uint64_t>();
+            state.exports["#" + std::to_string(symbol.at("ordinal").get<std::uint64_t>())] =
+                address;
+            for (const auto &exported : symbol.at("names"))
+                state.exports[exported.get<std::string>()] = address;
+        }
     if (contents.contains("tls"))
         install_static_tls(contents.at("tls"), state.base, pe.at("image_base"), true);
 
