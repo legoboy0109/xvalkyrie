@@ -283,6 +283,10 @@ HRESULT STDMETHODCALLTYPE query(void *self, REFIID iid, void **object) {
     // console layouts
     if (iid == __uuidof(ID3D11Debug) || iid == __uuidof(ID3D11InfoQueue))
         return E_NOINTERFACE;
+    if (graphics::effective_backend() == graphics::Backend::d3d12 &&
+        (iid == __uuidof(ID3D11VideoDevice) || iid == __uuidof(ID3D11VideoContext) ||
+         iid == __uuidof(ID3D11VideoContext1)))
+        return E_NOINTERFACE;
     const auto result = info->host->QueryInterface(iid, object);
     if (SUCCEEDED(result) && iid == __uuidof(ID3D11VideoDevice)) {
         *object = video_device(static_cast<ID3D11VideoDevice *>(*object));

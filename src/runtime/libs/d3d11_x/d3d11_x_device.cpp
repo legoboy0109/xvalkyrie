@@ -299,14 +299,14 @@ HRESULT WINAPI create_device(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT flag
     }
     // Console-only flag bits and single-threaded mode are dropped; multithread protection is
     // turned on so background streaming threads and placement uploads share the device safely.
+    const bool vulkan = backend == graphics::Backend::vulkan;
+    const bool d3d12 = backend == graphics::Backend::d3d12;
     const UINT host_flags = (flags & (D3D11_CREATE_DEVICE_BGRA_SUPPORT |
                                       D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS |
-                                      D3D11_CREATE_DEVICE_VIDEO_SUPPORT)) |
+                                      (d3d12 ? 0u : D3D11_CREATE_DEVICE_VIDEO_SUPPORT))) |
                             D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     ID3D11Device1 *latest = nullptr;
     bool debug_layer = false;
-    const bool vulkan = backend == graphics::Backend::vulkan;
-    const bool d3d12 = backend == graphics::Backend::d3d12;
     const bool want_debug = std::getenv("XV_D3D_DEBUG") != nullptr;
     const auto result =
         vulkan  ? graphics::dxvk::create_device(host_flags, levels, level_count, &latest, level,
