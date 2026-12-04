@@ -2180,6 +2180,10 @@ const D3D12_CLEAR_VALUE *host_clear(const D3D12_CLEAR_VALUE *clear, D3D12_CLEAR_
 thread_local void *copying_for = nullptr;
 std::uint64_t readable_bytes(const void *address, std::uint64_t bytes) {
     const auto start = reinterpret_cast<std::uint64_t>(address);
+    if (start && bytes)
+        modules::materialize_title_memory(
+            static_cast<std::uintptr_t>(start),
+            static_cast<std::size_t>(std::min<std::uint64_t>(bytes, 64ull << 20)));
     std::uint64_t readable = 0;
     while (readable < bytes) {
         MEMORY_BASIC_INFORMATION info{};

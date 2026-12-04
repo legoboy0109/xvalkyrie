@@ -466,7 +466,6 @@ HRESULT present_x(ID3D12CommandQueue *queue, UINT planes, const void *plane_para
     if (const auto result = prepare(queue, desc); FAILED(result))
         return result;
     probe(picture);
-    capture_frame(picture);
     auto &state = presenter;
     wait_for(state.fence, state.value);
     match_fullscreen(state);
@@ -524,6 +523,7 @@ HRESULT present_x(ID3D12CommandQueue *queue, UINT planes, const void *plane_para
         ID3D12CommandList *const lists[] = {state.list};
         queue->ExecuteCommandLists(1, lists);
         queue->Signal(state.fence, ++state.value);
+        capture_frame(back ? back : picture);
         // one display refresh per frame interval of the title's
         const UINT refreshes = std::clamp((interval_microseconds.load() + 8333) / 16667, 1u, 4u);
         result = state.chain->Present(refreshes, 0);

@@ -2071,9 +2071,7 @@ void make_pipelines() {
             std::fflush(stderr);
         }
         // taken, so that a list that has just found it not made is waiting when told
-        {
-            const std::lock_guard lock(making_mutex);
-        }
+        { const std::lock_guard lock(making_mutex); }
         pipeline_made.notify_all();
         deferred_release(pipeline);
     }

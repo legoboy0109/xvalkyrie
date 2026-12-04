@@ -21,6 +21,7 @@ void install_xmem(Registry &registry);
 void *allocate_aligned(std::size_t size, std::uint64_t alignment, void *address);
 // VirtualAlloc(MEM_COMMIT) as a title's own call does it, physical page reservations included
 void *commit_title_memory(void *address, std::size_t size);
+bool materialize_title_memory(std::uintptr_t address, std::size_t bytes = 4096);
 // D3DAllocateGraphicsMemory and D3DFreeGraphicsMemory
 HRESULT WINAPI allocate_graphics_memory(SIZE_T size, UINT64 alignment, UINT64 address, UINT flags,
                                         void **result);

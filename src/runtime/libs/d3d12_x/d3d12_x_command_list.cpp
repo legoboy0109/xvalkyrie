@@ -3666,6 +3666,10 @@ void *make_list_proxy(List *host, UINT title_type) {
     return proxy;
 }
 bool title_memory(std::uint64_t address, std::uint64_t size, bool write) {
+    if (address && size)
+        modules::materialize_title_memory(
+            static_cast<std::uintptr_t>(address),
+            static_cast<std::size_t>(std::min<std::uint64_t>(size, 64ull << 20)));
     MEMORY_BASIC_INFORMATION info{};
     if (!address || !VirtualQuery(reinterpret_cast<void *>(address), &info, sizeof info) ||
         info.State != MEM_COMMIT)

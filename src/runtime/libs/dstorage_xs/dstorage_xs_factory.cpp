@@ -482,7 +482,7 @@ HRESULT read(const Request &request) {
     if (options.zlib_decompress) {
         const std::size_t room =
             bc && request.intermediate_size ? request.intermediate_size : request.destination_size;
-        if (!inflate_zlib({data, size}, plain))
+        if (!inflate_zlib({data, size}, plain, room))
             return E_FAIL;
         data = plain.data();
         size = std::min(plain.size(), room);
@@ -688,7 +688,14 @@ class Queue final : public Object<QueueInterface> {
                 std::mutex failing;
                 std::for_each(std::execution::par, entries.begin() + at, entries.begin() + end,
                               [&](Entry &entry) {
-                                  const auto result = finish(std::get<Request>(entry));
+                                  HRESULT result = E_FAIL;
+                                  try {
+                                      result = finish(std::get<Request>(entry));
+                                  } catch (const std::bad_alloc &) {
+                                      result = E_OUTOFMEMORY;
+                                  } catch (...) {
+                                      result = E_FAIL;
+                                  }
                                   if (SUCCEEDED(result))
                                       return;
                                   const std::lock_guard lock(failing);

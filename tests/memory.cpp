@@ -165,3 +165,187 @@ TEST_CASE(
     CHECK(static_cast<std::uint8_t *>(graphics_nc)[0] == 99);
     CHECK(xmem<BOOL WINAPI(void *, SIZE_T, DWORD)>("VirtualFree")(graphics_nc, 0, MEM_RELEASE));
 }
+
+TEST_CASE("large reservations split placeholders lazily and split multi-page views cleanly") {
+    constexpr DWORD large_pages = 0x20000000;
+    constexpr std::size_t page = 1 << 16;
+    constexpr std::size_t reserve_bytes = 2ull << 30;
+    const auto valloc =
+        xmem<void * WINAPI(void *, SIZE_T, DWORD, ULONGLONG, DWORD)>("XMemVirtualAlloc");
+    const auto vfree = xmem<BOOL WINAPI(void *, SIZE_T, DWORD)>("VirtualFree");
+
+    auto *const base = static_cast<std::uint8_t *>(
+        valloc(nullptr, reserve_bytes, MEM_RESERVE | large_pages, 0, PAGE_NOACCESS));
+    REQUIRE(base);
+
+    MEMORY_BASIC_INFORMATION info{};
+    REQUIRE(VirtualQuery(base, &info, sizeof info));
+    CHECK(info.State == MEM_RESERVE);
+    CHECK(info.RegionSize == reserve_bytes);
+
+    constexpr std::size_t mid_offset = 512ull << 20;
+    constexpr std::size_t commit_bytes = 4 * page;
+    REQUIRE(valloc(base + mid_offset, commit_bytes, MEM_COMMIT, 0, PAGE_READWRITE) ==
+            base + mid_offset);
+
+    REQUIRE(VirtualQuery(base, &info, sizeof info));
+    CHECK(info.State == MEM_RESERVE);
+    CHECK(info.RegionSize == mid_offset);
+
+    REQUIRE(VirtualQuery(base + mid_offset, &info, sizeof info));
+    CHECK(info.State == MEM_COMMIT);
+    CHECK(info.RegionSize == commit_bytes);
+
+    REQUIRE(VirtualQuery(base + mid_offset + commit_bytes, &info, sizeof info));
+    CHECK(info.State == MEM_RESERVE);
+    CHECK(info.RegionSize == reserve_bytes - mid_offset - commit_bytes);
+
+    for (std::size_t i = 0; i < 4; ++i)
+        base[mid_offset + i * page + 17] = static_cast<std::uint8_t>(0xa0 + i);
+
+    REQUIRE(vfree(base + mid_offset + page, page, MEM_DECOMMIT));
+    CHECK(base[mid_offset + 17] == 0xa0);
+    CHECK(base[mid_offset + 2 * page + 17] == 0xa2);
+    CHECK(base[mid_offset + 3 * page + 17] == 0xa3);
+    REQUIRE(VirtualQuery(base + mid_offset + page, &info, sizeof info));
+    CHECK(info.State != MEM_COMMIT);
+
+    REQUIRE(valloc(base + mid_offset, commit_bytes, MEM_COMMIT, 0, PAGE_READWRITE) ==
+            base + mid_offset);
+    CHECK(base[mid_offset + 17] == 0xa0);
+    CHECK(base[mid_offset + page + 17] == 0);
+    CHECK(base[mid_offset + 2 * page + 17] == 0xa2);
+
+    REQUIRE(vfree(base, 0, MEM_RELEASE));
+    REQUIRE(VirtualQuery(base, &info, sizeof info));
+    CHECK(info.State == MEM_FREE);
+}
+
+TEST_CASE("contiguous scatter mappings, VirtualProtect across scatter views, and coalesced "
+          "other_views") {
+    constexpr DWORD large_pages = 0x20000000;
+    constexpr std::size_t page = 1 << 16, count = 8;
+    ULONG_PTR pages[count]{}, got = count;
+    REQUIRE(xmem<BOOL WINAPI(ULONGLONG, ULONG_PTR *, ULONG_PTR *)>("XMemAllocatePhysicalPages")(
+        0, &got, pages));
+    REQUIRE(got == count);
+
+    const auto valloc =
+        xmem<void * WINAPI(void *, SIZE_T, DWORD, ULONGLONG, DWORD)>("XMemVirtualAlloc");
+    const auto vfree = xmem<BOOL WINAPI(void *, SIZE_T, DWORD)>("VirtualFree");
+    const auto vprot = xmem<BOOL WINAPI(void *, SIZE_T, DWORD, DWORD *)>("VirtualProtect");
+    const auto scatter =
+        xmem<BOOL WINAPI(void **, ULONG_PTR, ULONG_PTR *)>("XMemMapPhysicalPagesScatter");
+
+    auto *const primary = static_cast<std::uint8_t *>(
+        valloc(nullptr, count * page, MEM_RESERVE | large_pages, 0, PAGE_READWRITE));
+    auto *const alias = static_cast<std::uint8_t *>(
+        valloc(nullptr, count * page, MEM_RESERVE | large_pages, 0, PAGE_READWRITE));
+    REQUIRE(primary);
+    REQUIRE(alias);
+
+    void *primary_addrs[count];
+    for (std::size_t i = 0; i < count; ++i)
+        primary_addrs[i] = primary + i * page;
+    REQUIRE(scatter(primary_addrs, count, pages));
+
+    bool all_consecutive = true;
+    for (std::size_t i = 1; i < count; ++i)
+        all_consecutive &= (pages[i] == pages[i - 1] + 16);
+    if (all_consecutive) {
+        MEMORY_BASIC_INFORMATION info{};
+        REQUIRE(VirtualQuery(primary, &info, sizeof info));
+        CHECK(info.State == MEM_COMMIT);
+        CHECK(info.RegionSize == count * page);
+    }
+
+    const auto at = [](const void *p) { return reinterpret_cast<std::uintptr_t>(p); };
+    REQUIRE(modules::map_alias(at(alias), at(primary), count * page));
+    const auto other = modules::other_views(at(primary), at(primary + count * page));
+    REQUIRE(other.size() == 1);
+    CHECK(other[0].first == at(alias));
+    CHECK(other[0].second == at(alias + count * page));
+
+    ULONG_PTR reversed[count];
+    for (std::size_t i = 0; i < count; ++i)
+        reversed[i] = pages[count - 1 - i];
+    REQUIRE(scatter(primary_addrs, count, reversed));
+    for (std::size_t i = 0; i < count; ++i)
+        primary[i * page] = static_cast<std::uint8_t>(i + 10);
+
+    DWORD prev = 0;
+    REQUIRE(vprot(primary, count * page, PAGE_READONLY, &prev));
+    MEMORY_BASIC_INFORMATION info{};
+    REQUIRE(VirtualQuery(primary + 3 * page, &info, sizeof info));
+    CHECK((info.Protect & 0xff) == PAGE_READONLY);
+    REQUIRE(vprot(primary, count * page, PAGE_READWRITE, &prev));
+
+    for (std::size_t i = 0; i < count; ++i)
+        CHECK(primary[i * page] == static_cast<std::uint8_t>(i + 10));
+
+    CHECK(vfree(alias, 0, MEM_RELEASE));
+    CHECK(vfree(primary, 0, MEM_RELEASE));
+    CHECK(xmem<BOOL WINAPI(ULONG_PTR, ULONG_PTR *)>("XMemFreePhysicalPages")(count, pages));
+}
+
+TEST_CASE("title_memory_section isolates guarded neighbor pages and consolidates mixed regions") {
+    constexpr DWORD large_pages = 0x20000000;
+    constexpr std::size_t page = 1 << 16, count = 12;
+    ULONG_PTR pages[count]{}, got = count;
+    REQUIRE(xmem<BOOL WINAPI(ULONGLONG, ULONG_PTR *, ULONG_PTR *)>("XMemAllocatePhysicalPages")(
+        0, &got, pages));
+    REQUIRE(got == count);
+
+    const auto valloc =
+        xmem<void * WINAPI(void *, SIZE_T, DWORD, ULONGLONG, DWORD)>("XMemVirtualAlloc");
+    const auto vfree = xmem<BOOL WINAPI(void *, SIZE_T, DWORD)>("VirtualFree");
+
+    auto *const base = static_cast<std::uint8_t *>(
+        valloc(nullptr, 16 * page, MEM_RESERVE | large_pages, 0, PAGE_READWRITE));
+    REQUIRE(base);
+    REQUIRE(xmem<void * WINAPI(void *, ULONG_PTR, ULONG_PTR *)>("XMemMapPhysicalPages")(
+                base, count, pages) == base);
+
+    for (std::size_t i = 0; i < count; ++i)
+        *reinterpret_cast<std::uint32_t *>(base + i * page) =
+            static_cast<std::uint32_t>(0x1000 + i);
+
+    DWORD old_prot = 0;
+    REQUIRE(VirtualProtect(base + 6 * page + 4096, 4096, PAGE_READONLY, &old_prot));
+
+    modules::SectionSpan span{};
+    const auto addr = reinterpret_cast<std::uintptr_t>(base);
+    REQUIRE(modules::title_memory_section(addr, span));
+    CHECK(span.section != nullptr);
+    CHECK(span.contiguous == 6 * page);
+    CHECK(*reinterpret_cast<std::uint32_t *>(base) == 0x1000u);
+    CHECK(*reinterpret_cast<std::uint32_t *>(base + 5 * page) == 0x1005u);
+
+    MEMORY_BASIC_INFORMATION guard_info{};
+    REQUIRE(VirtualQuery(base + 6 * page + 4096, &guard_info, sizeof guard_info));
+    CHECK((guard_info.Protect & 0xff) == PAGE_READONLY);
+
+    auto retired_ids = std::make_shared<std::vector<std::uint64_t>>();
+    std::weak_ptr<std::vector<std::uint64_t>> weak_retired = retired_ids;
+    modules::on_section_released([weak_retired](std::uint64_t id) {
+        if (auto live = weak_retired.lock())
+            live->push_back(id);
+    });
+
+    REQUIRE(modules::consolidate_title_memory(addr, 16 * page));
+    modules::SectionSpan consolidated{};
+    REQUIRE(modules::title_memory_section(addr, consolidated));
+    CHECK(consolidated.contiguous == 16 * page);
+    CHECK(std::find(retired_ids->begin(), retired_ids->end(), span.id) != retired_ids->end());
+
+    for (std::size_t i = 0; i < count; ++i)
+        CHECK(*reinterpret_cast<std::uint32_t *>(base + i * page) ==
+              static_cast<std::uint32_t>(0x1000 + i));
+
+    REQUIRE(VirtualQuery(base + 6 * page + 4096, &guard_info, sizeof guard_info));
+    CHECK((guard_info.Protect & 0xff) == PAGE_READONLY);
+
+    REQUIRE(VirtualProtect(base + 6 * page + 4096, 4096, PAGE_READWRITE, &old_prot));
+    CHECK(vfree(base, 0, MEM_RELEASE));
+    CHECK(xmem<BOOL WINAPI(ULONG_PTR, ULONG_PTR *)>("XMemFreePhysicalPages")(count, pages));
+}

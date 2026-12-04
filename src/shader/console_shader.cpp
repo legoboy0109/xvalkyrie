@@ -1563,7 +1563,7 @@ std::shared_ptr<Precompile> precompile_shaders(const std::filesystem::path &cach
         shared->left = count;
         for (unsigned n = 0; n < count; ++n)
             std::thread([work, shared, cache, folder] {
-        // what the title asks for meanwhile goes first, if it was let start
+            // what the title asks for meanwhile goes first, if it was let start
 #ifdef _WIN32
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 #endif

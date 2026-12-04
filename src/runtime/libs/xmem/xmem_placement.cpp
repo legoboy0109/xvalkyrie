@@ -54,17 +54,46 @@ std::uintptr_t page_up(std::uintptr_t address) { return (address + page - 1) & ~
 // region by region: VirtualProtect fails for a range over more than one allocation, and the
 // title's physical memory is mapped as many views
 void protect(std::uintptr_t start, std::uintptr_t end, DWORD protection) {
-    for (auto at = page_down(start); at < page_up(end);) {
+    const auto first = page_down(start), last = page_up(end);
+    std::uintptr_t span_start = 0, span_end = 0;
+    void *span_alloc = nullptr;
+    bool span_differs = false;
+    const auto flush = [&] {
+        if (span_start && span_differs) {
+            DWORD previous = 0;
+            VirtualProtect(reinterpret_cast<void *>(span_start), span_end - span_start, protection,
+                           &previous);
+        }
+        span_start = span_end = 0;
+        span_alloc = nullptr;
+        span_differs = false;
+    };
+    for (auto at = first; at < last;) {
         MEMORY_BASIC_INFORMATION info{};
-        if (!VirtualQuery(reinterpret_cast<void *>(at), &info, sizeof info))
+        if (!VirtualQuery(reinterpret_cast<void *>(at), &info, sizeof info)) {
+            flush();
             return;
-        const auto region_end = std::min(
-            page_up(end), reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize);
-        DWORD previous;
-        if (info.State == MEM_COMMIT)
-            VirtualProtect(reinterpret_cast<void *>(at), region_end - at, protection, &previous);
-        at = region_end;
+        }
+        const auto region_end =
+            std::min(last, reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize);
+        if (info.State != MEM_COMMIT) {
+            flush();
+            at = region_end > at ? region_end : at + page;
+            continue;
+        }
+        if (span_start && info.AllocationBase == span_alloc && span_end == at) {
+            span_end = region_end;
+        } else {
+            flush();
+            span_start = at;
+            span_end = region_end;
+            span_alloc = info.AllocationBase;
+        }
+        if (info.Protect != protection)
+            span_differs = true;
+        at = region_end > at ? region_end : at + page;
     }
+    flush();
 }
 // the placement's memory at every address the title sees it at: a physical page may be mapped
 // at several, and a write through any of them is one to the placement
@@ -175,6 +204,7 @@ std::size_t resource_bytes(ID3D11Resource *resource) {
     return 0;
 }
 bool readable(std::uintptr_t start, std::size_t bytes) {
+    materialize_title_memory(start, bytes);
     for (auto at = page_down(start); at < start + bytes;) {
         MEMORY_BASIC_INFORMATION info{};
         if (!VirtualQuery(reinterpret_cast<void *>(at), &info, sizeof info) ||
