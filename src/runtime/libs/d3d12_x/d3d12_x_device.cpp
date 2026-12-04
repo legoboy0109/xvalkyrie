@@ -610,6 +610,33 @@ void STDMETHODCALLTYPE execute_command_lists(ID3D12CommandQueue *self, UINT coun
         self->ExecuteCommandLists(static_cast<UINT>(host.size()), host.data());
     signal_memory_writes(self, all_writes);
     order_after(self);
+    {
+        ID3D12Fence *sub_fence = nullptr;
+        UINT64 sub_val = 0;
+        {
+            const std::lock_guard lock(order_mutex);
+            if (const auto it = queue_orders.find(self);
+                it != queue_orders.end() && it->second.fence) {
+                sub_fence = it->second.fence;
+                sub_fence->AddRef();
+                sub_val = it->second.submitted;
+            }
+        }
+        if (sub_fence) {
+            const std::lock_guard lock(proxy_mutex);
+            for (UINT i = 0; i < count; ++i) {
+                if (!list_proxies.contains(lists[i]))
+                    continue;
+                auto *const lp = static_cast<ListProxy *>(static_cast<void *>(lists[i]));
+                if (lp->inflight_fence)
+                    lp->inflight_fence->Release();
+                lp->inflight_fence = sub_fence;
+                sub_fence->AddRef();
+                lp->inflight_value = sub_val;
+            }
+            sub_fence->Release();
+        }
+    }
     // the submission the host drops the device at
     if (static std::atomic<bool> told{false}; !told.load())
         if (auto *const device = d3d12_device.load();

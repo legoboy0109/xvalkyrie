@@ -4,7 +4,9 @@ namespace xv::runtime::modules::d3d12x {
 namespace impl {
 std::mutex scratch_mutex;
 std::map<ID3D12Resource *, Scratch> scratch_maps;
+void forget_placed_texture(void *resource);
 void forget_scratch(void *resource) {
+    forget_placed_texture(resource);
     const std::lock_guard lock(scratch_mutex);
     if (const auto found = scratch_maps.find(static_cast<ID3D12Resource *>(resource));
         found != scratch_maps.end()) {
@@ -233,10 +235,20 @@ void STDMETHODCALLTYPE unmap_resource(ID3D12Resource *self, UINT subresource,
 }
 std::mutex placed_texture_mutex;
 std::map<const void *, PlacedTexture> placed_textures;
+std::multimap<std::uint64_t, const void *> placed_textures_by_va;
 void forget_placed_texture(void *resource) {
     {
         const std::lock_guard lock(placed_texture_mutex);
-        placed_textures.erase(resource);
+        if (const auto it = placed_textures.find(resource); it != placed_textures.end()) {
+            const auto va = it->second.address;
+            for (auto [at, stop] = placed_textures_by_va.equal_range(va); at != stop; ++at) {
+                if (at->second == resource) {
+                    placed_textures_by_va.erase(at);
+                    break;
+                }
+            }
+            placed_textures.erase(it);
+        }
     }
     forget_aliased_involving(resource);
 }
@@ -253,7 +265,17 @@ void note_placed_texture(ID3D12Resource *resource, std::uint64_t address,
     if (FAILED(registered))
         return;
     const std::lock_guard lock(placed_texture_mutex);
+    if (const auto prev = placed_textures.find(resource); prev != placed_textures.end()) {
+        for (auto [at, stop] = placed_textures_by_va.equal_range(prev->second.address); at != stop;
+             ++at) {
+            if (at->second == resource) {
+                placed_textures_by_va.erase(at);
+                break;
+            }
+        }
+    }
     placed_textures[resource] = {address, desc};
+    placed_textures_by_va.emplace(address, resource);
 }
 bool placed_texture_address(const void *resource, std::uint64_t &address) {
     const std::lock_guard lock(placed_texture_mutex);
@@ -265,13 +287,15 @@ bool placed_texture_address(const void *resource, std::uint64_t &address) {
 }
 ID3D12Resource *texture_placed_at(std::uint64_t address, const D3D12_RESOURCE_DESC &of) {
     const std::lock_guard lock(placed_texture_mutex);
-    for (const auto &[resource, placed] : placed_textures) {
-        const auto &d = placed.desc;
-        if (placed.address == address && d.Dimension == of.Dimension && d.Width == of.Width &&
-            d.Height == of.Height && d.DepthOrArraySize == of.DepthOrArraySize &&
-            d.MipLevels == of.MipLevels && d.Format == of.Format) {
-            return static_cast<ID3D12Resource *>(const_cast<void *>(resource));
-        }
+    for (auto [at, stop] = placed_textures_by_va.equal_range(address); at != stop; ++at) {
+        const auto pt = placed_textures.find(at->second);
+        if (pt == placed_textures.end())
+            continue;
+        const auto &d = pt->second.desc;
+        if (d.Dimension == of.Dimension && d.Width == of.Width && d.Height == of.Height &&
+            d.DepthOrArraySize == of.DepthOrArraySize && d.MipLevels == of.MipLevels &&
+            d.Format == of.Format)
+            return static_cast<ID3D12Resource *>(const_cast<void *>(at->second));
     }
     return nullptr;
 }
@@ -280,19 +304,53 @@ ID3D12Resource *texture_alias_at(std::uint64_t address, const D3D12_RESOURCE_DES
     if (!elem || of.SampleDesc.Count > 1)
         return nullptr;
     const std::lock_guard lock(placed_texture_mutex);
-    for (const auto &[resource, placed] : placed_textures) {
-        const auto &d = placed.desc;
-        if (placed.address == address && d.Dimension == of.Dimension && d.Width == of.Width &&
-            d.Height == of.Height && d.DepthOrArraySize == of.DepthOrArraySize &&
-            d.MipLevels == of.MipLevels && d.SampleDesc.Count <= 1 && d.Format != of.Format &&
+    for (auto [at, stop] = placed_textures_by_va.equal_range(address); at != stop; ++at) {
+        const auto pt = placed_textures.find(at->second);
+        if (pt == placed_textures.end())
+            continue;
+        const auto &d = pt->second.desc;
+        if (d.Dimension == of.Dimension && d.Width == of.Width && d.Height == of.Height &&
+            d.DepthOrArraySize == of.DepthOrArraySize && d.MipLevels == of.MipLevels &&
+            d.SampleDesc.Count <= 1 && d.Format != of.Format &&
             !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
             (d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) &&
-            element_bytes(d.Format) == elem) {
-            return static_cast<ID3D12Resource *>(const_cast<void *>(resource));
-        }
+            element_bytes(d.Format) == elem)
+            return static_cast<ID3D12Resource *>(const_cast<void *>(at->second));
     }
     return nullptr;
+}
+std::uint64_t synthetic_texture_address(ID3D12Resource *self, const D3D12_RESOURCE_DESC &desc) {
+    static std::mutex syn_mutex;
+    static std::uintptr_t syn_base = 0, syn_end = 0, syn_next = 0;
+    ID3D12Device *device = nullptr;
+    UINT64 raw_bytes = 65536;
+    if (SUCCEEDED(self->GetDevice(IID_PPV_ARGS(&device))) && device) {
+        raw_bytes = std::max<UINT64>(copyable_bytes(device, desc), 65536);
+        device->Release();
+    }
+    const auto span = (raw_bytes + 65535ull) & ~65535ull;
+    const std::lock_guard lock(syn_mutex);
+    if (!syn_base || syn_next + span > syn_end) {
+        constexpr SIZE_T chunk = 4ull << 30;
+        MEM_ADDRESS_REQUIREMENTS req{};
+        req.Alignment = 65536;
+        req.HighestEndingAddress = reinterpret_cast<void *>((1ull << 40) - 1);
+        MEM_EXTENDED_PARAMETER param{};
+        param.Type = MemExtendedParameterAddressRequirements;
+        param.Pointer = &req;
+        void *mem = VirtualAlloc2(GetCurrentProcess(), nullptr, chunk, MEM_RESERVE, PAGE_NOACCESS,
+                                  &param, 1);
+        if (!mem)
+            mem = VirtualAlloc(nullptr, chunk, MEM_RESERVE, PAGE_NOACCESS);
+        if (!mem)
+            return 0;
+        syn_base = syn_next = reinterpret_cast<std::uintptr_t>(mem);
+        syn_end = syn_base + chunk;
+    }
+    const auto out = syn_next;
+    syn_next += span;
+    return out;
 }
 std::uint64_t STDMETHODCALLTYPE resource_address(ID3D12Resource *self) {
     if (std::uint64_t address = 0; mapped_address(self, address))
@@ -301,18 +359,15 @@ std::uint64_t STDMETHODCALLTYPE resource_address(ID3D12Resource *self) {
         return address;
     auto address = original<std::uint64_t(STDMETHODCALLTYPE *)(void *)>(self, 11)(self);
     // the host has no address for a texture; the console's is its memory
-    if (!address)
-        address = reinterpret_cast<std::uint64_t>(scratch_memory(self));
-    // an address outside the title's memory, which a title may check its own are in
-    if (static std::atomic<int> told{0}; told++ < 32) {
+    if (!address) {
         const auto desc = self->GetDesc();
-        std::fprintf(stderr,
-                     "[Runtime] the address of a resource of dimension %d %llux%u format %d flags "
-                     "0x%x, %llx, is none of the title's memory, for %s\n",
-                     desc.Dimension, desc.Width, desc.Height, desc.Format, desc.Flags,
-                     static_cast<unsigned long long>(address),
-                     detail::guest_location(_ReturnAddress()).c_str());
-        std::fflush(stderr);
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+            address = synthetic_texture_address(self, desc);
+            if (address)
+                note_placed_texture(self, address, desc);
+        } else {
+            address = reinterpret_cast<std::uint64_t>(scratch_memory(self));
+        }
     }
     return address;
 }
@@ -480,11 +535,30 @@ void copy_twins() {
         }
     }
 }
+bool safe_shadow_read(std::uintptr_t src, void *dst, std::size_t bytes) {
+    __try {
+        std::memcpy(dst, reinterpret_cast<const void *>(src), bytes);
+        return true;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                                 : EXCEPTION_CONTINUE_SEARCH) {
+        std::memset(dst, 0, bytes);
+        return false;
+    }
+}
+bool safe_shadow_write(std::uintptr_t dst, const void *src, std::size_t bytes) {
+    __try {
+        std::memcpy(reinterpret_cast<void *>(dst), src, bytes);
+        return true;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                                 : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
 void set_mark(const ShadowHeap &heap, std::uintptr_t at) {
     at = heap.base + (at - heap.base) / heap.stride * heap.stride;
-    wrote(heap, at);
     const std::uint64_t words[2]{host_mark, host_slot(heap, at).ptr};
-    std::memcpy(reinterpret_cast<void *>(at), words, sizeof words);
+    if (safe_shadow_write(at, words, sizeof words))
+        wrote(heap, at);
 }
 void mark_host(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
     std::uint64_t slot = 0;
@@ -518,7 +592,8 @@ bool live_slot(D3D12_DESCRIPTOR_HEAP_TYPE type, std::uint64_t handle) {
 void resolve(const ShadowHeap &heap, std::uintptr_t at) {
     at = heap.base + (at - heap.base) / heap.stride * heap.stride;
     std::uint64_t words[2];
-    std::memcpy(words, reinterpret_cast<const void *>(at), sizeof words);
+    if (!safe_shadow_read(at, words, sizeof words))
+        return;
     const auto own = host_slot(heap, at);
     if (words[0] != host_mark || words[1] == own.ptr || words[1] == 0)
         return;
@@ -563,23 +638,21 @@ D3D12_CPU_DESCRIPTOR_HANDLE host_view(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
     return host_slot(heap, handle.ptr);
 }
 bool null_buffer(const std::uint32_t *words) { return words[2] == 1 && words[3] == 0x0002403c; }
-void decode_written(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
-    ShadowHeap found{};
-    {
-        const std::lock_guard lock(shadow_mutex);
-        if (const auto *const live = shadow_heap(handle.ptr))
-            found = *live;
-    }
+void decode_written_in(const ShadowHeap &found, D3D12_CPU_DESCRIPTOR_HANDLE handle) {
     const auto *const heap = found.base ? &found : nullptr;
     if (!heap || heap->type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
         return;
-    std::uint32_t words[4];
-    std::memcpy(words, reinterpret_cast<const void *>(handle.ptr), sizeof words);
+    std::uint32_t words[8]{};
+    const std::size_t copy_len =
+        std::min<std::size_t>(sizeof words, heap->end > handle.ptr ? heap->end - handle.ptr : 16);
+    if (!safe_shadow_read(handle.ptr, words, copy_len))
+        return;
     std::uint64_t first;
     std::memcpy(&first, words, sizeof first);
     if (first == host_mark)
         resolve(*heap, handle.ptr);
-    if (first == host_mark || first == 0 || null_buffer(words) || is_unmarked(handle.ptr, words))
+    if (first == host_mark || (first == 0 && words[2] == 0 && words[3] == 0) ||
+        null_buffer(words) || is_unmarked(handle.ptr, words))
         return;
     // what kinds of descriptors titles write, by the type in the last dword (buffers 0, images
     // 8 and up), once each
@@ -588,6 +661,11 @@ void decode_written(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
         if (!(seen.fetch_or(bit) & bit))
             std::fprintf(stderr, "[Runtime] descriptor written by the title: %08x %08x %08x %08x\n",
                          words[0], words[1], words[2], words[3]);
+    }
+    const unsigned top_nibble = words[3] >> 28;
+    if (top_nibble == 5u || top_nibble >= 8u) {
+        decode_as(*heap, handle.ptr, D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
+        return;
     }
     const std::uint64_t address = first & 0xffff'ffff'ffffull;
     const std::uint32_t stride = (words[1] >> 16) & 0x3fff;
@@ -770,9 +848,19 @@ void decode_written_heaps() {
             for (auto at =
                      heap.base + (first - heap.base + heap.stride - 1) / heap.stride * heap.stride;
                  at + heap.stride <= last; at += heap.stride)
-                decode_written({at});
+                decode_written_in(heap, {at});
         }
     }
+}
+void decode_written(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+    ShadowHeap found{};
+    {
+        const std::lock_guard lock(shadow_mutex);
+        if (const auto *const live = shadow_heap(handle.ptr))
+            found = *live;
+    }
+    if (found.base)
+        decode_written_in(found, handle);
 }
 std::mutex heap_proxy_mutex;
 std::atomic<unsigned> shadows_released{0};
@@ -843,6 +931,7 @@ ULONG STDMETHODCALLTYPE heap_release(void *self) {
         if (proxy->suballocated_gpu)
             release_suballocated_visible_heap(proxy->host, proxy->suballocated_gpu,
                                               proxy->desc.NumDescriptors);
+        note_default_visible_heap(proxy->host, proxy->desc.Type, true);
         proxy->host->Release();
         delete proxy;
     }
@@ -1259,12 +1348,534 @@ bool is_unmarked(std::uintptr_t at, const std::uint32_t *words) {
     const std::lock_guard lock(unmarked_mutex);
     const auto found = unmarked.find(at);
     return found != unmarked.end() &&
-           found->second.words ==
-               std::array<std::uint32_t, 4>{words[0], words[1], words[2], words[3]};
+           found->second.words == std::array<std::uint32_t, 8>{words[0], words[1], words[2],
+                                                               words[3], words[4], words[5],
+                                                               words[6], words[7]};
 }
+
+namespace {
+DXGI_FORMAT gfx10_img_format_to_dxgi(std::uint32_t fmt) {
+    switch (fmt) {
+    case 1:
+        return DXGI_FORMAT_R8_UNORM;
+    case 2:
+        return DXGI_FORMAT_R8_SNORM;
+    case 5:
+        return DXGI_FORMAT_R8_UINT;
+    case 6:
+        return DXGI_FORMAT_R8_SINT;
+    case 9:
+        return DXGI_FORMAT_R16_UNORM;
+    case 10:
+        return DXGI_FORMAT_R16_SNORM;
+    case 13:
+        return DXGI_FORMAT_R16_UINT;
+    case 14:
+        return DXGI_FORMAT_R16_SINT;
+    case 15:
+        return DXGI_FORMAT_R16_FLOAT;
+    case 16:
+        return DXGI_FORMAT_R8G8_UNORM;
+    case 17:
+        return DXGI_FORMAT_R8G8_SNORM;
+    case 20:
+        return DXGI_FORMAT_R8G8_UINT;
+    case 21:
+        return DXGI_FORMAT_R8G8_SINT;
+    case 22:
+        return DXGI_FORMAT_R32_UINT;
+    case 23:
+        return DXGI_FORMAT_R32_SINT;
+    case 24:
+        return DXGI_FORMAT_R32_FLOAT;
+    case 25:
+        return DXGI_FORMAT_R16G16_UNORM;
+    case 26:
+        return DXGI_FORMAT_R16G16_SNORM;
+    case 29:
+        return DXGI_FORMAT_R16G16_UINT;
+    case 30:
+        return DXGI_FORMAT_R16G16_SINT;
+    case 31:
+        return DXGI_FORMAT_R16G16_FLOAT;
+    case 33:
+    case 35:
+        return DXGI_FORMAT_R11G11B10_FLOAT;
+    case 38:
+        return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case 42:
+        return DXGI_FORMAT_R10G10B10A2_UINT;
+    case 44:
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case 45:
+        return DXGI_FORMAT_R8G8B8A8_SNORM;
+    case 48:
+        return DXGI_FORMAT_R8G8B8A8_UINT;
+    case 49:
+        return DXGI_FORMAT_R8G8B8A8_SINT;
+    case 50:
+        return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    case 51:
+        return DXGI_FORMAT_R32G32_UINT;
+    case 52:
+        return DXGI_FORMAT_R32G32_SINT;
+    case 53:
+        return DXGI_FORMAT_R32G32_FLOAT;
+    case 54:
+        return DXGI_FORMAT_R16G16B16A16_UNORM;
+    case 55:
+        return DXGI_FORMAT_R16G16B16A16_SNORM;
+    case 58:
+        return DXGI_FORMAT_R16G16B16A16_UINT;
+    case 59:
+        return DXGI_FORMAT_R16G16B16A16_SINT;
+    case 60:
+        return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case 61:
+        return DXGI_FORMAT_R32G32B32_UINT;
+    case 62:
+        return DXGI_FORMAT_R32G32B32_SINT;
+    case 63:
+        return DXGI_FORMAT_R32G32B32_FLOAT;
+    case 64:
+        return DXGI_FORMAT_R32G32B32A32_UINT;
+    case 65:
+        return DXGI_FORMAT_R32G32B32A32_SINT;
+    case 66:
+        return DXGI_FORMAT_R32G32B32A32_FLOAT;
+    case 73:
+        return DXGI_FORMAT_B5G6R5_UNORM;
+    case 75:
+        return DXGI_FORMAT_B5G5R5A1_UNORM;
+    case 77:
+        return DXGI_FORMAT_B4G4R4A4_UNORM;
+    case 82:
+    case 87:
+        return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    case 89:
+        return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    case 94:
+        return DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+    case 99:
+        return DXGI_FORMAT_BC1_UNORM;
+    case 100:
+        return DXGI_FORMAT_BC1_UNORM_SRGB;
+    case 101:
+        return DXGI_FORMAT_BC2_UNORM;
+    case 102:
+        return DXGI_FORMAT_BC2_UNORM_SRGB;
+    case 103:
+        return DXGI_FORMAT_BC3_UNORM;
+    case 104:
+        return DXGI_FORMAT_BC3_UNORM_SRGB;
+    case 105:
+        return DXGI_FORMAT_BC4_UNORM;
+    case 106:
+        return DXGI_FORMAT_BC4_SNORM;
+    case 107:
+        return DXGI_FORMAT_BC5_UNORM;
+    case 108:
+        return DXGI_FORMAT_BC5_SNORM;
+    case 109:
+        return DXGI_FORMAT_BC6H_UF16;
+    case 110:
+        return DXGI_FORMAT_BC6H_SF16;
+    case 111:
+        return DXGI_FORMAT_BC7_UNORM;
+    case 112:
+        return DXGI_FORMAT_BC7_UNORM_SRGB;
+    default:
+        return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+DXGI_FORMAT gcn_img_format_to_dxgi(std::uint32_t dfmt, std::uint32_t nfmt) {
+    switch (dfmt) {
+    case 1:
+        return nfmt == 1   ? DXGI_FORMAT_R8_SNORM
+               : nfmt == 4 ? DXGI_FORMAT_R8_UINT
+               : nfmt == 5 ? DXGI_FORMAT_R8_SINT
+                           : DXGI_FORMAT_R8_UNORM;
+    case 2:
+        return nfmt == 1   ? DXGI_FORMAT_R16_SNORM
+               : nfmt == 4 ? DXGI_FORMAT_R16_UINT
+               : nfmt == 5 ? DXGI_FORMAT_R16_SINT
+               : nfmt == 7 ? DXGI_FORMAT_R16_FLOAT
+                           : DXGI_FORMAT_R16_UNORM;
+    case 3:
+        return nfmt == 1   ? DXGI_FORMAT_R8G8_SNORM
+               : nfmt == 4 ? DXGI_FORMAT_R8G8_UINT
+               : nfmt == 5 ? DXGI_FORMAT_R8G8_SINT
+                           : DXGI_FORMAT_R8G8_UNORM;
+    case 4:
+        return nfmt == 4   ? DXGI_FORMAT_R32_UINT
+               : nfmt == 5 ? DXGI_FORMAT_R32_SINT
+                           : DXGI_FORMAT_R32_FLOAT;
+    case 5:
+        return nfmt == 1   ? DXGI_FORMAT_R16G16_SNORM
+               : nfmt == 4 ? DXGI_FORMAT_R16G16_UINT
+               : nfmt == 5 ? DXGI_FORMAT_R16G16_SINT
+               : nfmt == 7 ? DXGI_FORMAT_R16G16_FLOAT
+                           : DXGI_FORMAT_R16G16_UNORM;
+    case 6:
+    case 7:
+        return DXGI_FORMAT_R11G11B10_FLOAT;
+    case 9:
+        return nfmt == 4 ? DXGI_FORMAT_R10G10B10A2_UINT : DXGI_FORMAT_R10G10B10A2_UNORM;
+    case 10:
+        return nfmt == 1   ? DXGI_FORMAT_R8G8B8A8_SNORM
+               : nfmt == 4 ? DXGI_FORMAT_R8G8B8A8_UINT
+               : nfmt == 5 ? DXGI_FORMAT_R8G8B8A8_SINT
+               : nfmt == 9 ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                           : DXGI_FORMAT_R8G8B8A8_UNORM;
+    case 11:
+        return nfmt == 4   ? DXGI_FORMAT_R32G32_UINT
+               : nfmt == 5 ? DXGI_FORMAT_R32G32_SINT
+                           : DXGI_FORMAT_R32G32_FLOAT;
+    case 12:
+        return nfmt == 1   ? DXGI_FORMAT_R16G16B16A16_SNORM
+               : nfmt == 4 ? DXGI_FORMAT_R16G16B16A16_UINT
+               : nfmt == 5 ? DXGI_FORMAT_R16G16B16A16_SINT
+               : nfmt == 7 ? DXGI_FORMAT_R16G16B16A16_FLOAT
+                           : DXGI_FORMAT_R16G16B16A16_UNORM;
+    case 13:
+        return nfmt == 4   ? DXGI_FORMAT_R32G32B32_UINT
+               : nfmt == 5 ? DXGI_FORMAT_R32G32B32_SINT
+                           : DXGI_FORMAT_R32G32B32_FLOAT;
+    case 14:
+        return nfmt == 4   ? DXGI_FORMAT_R32G32B32A32_UINT
+               : nfmt == 5 ? DXGI_FORMAT_R32G32B32A32_SINT
+                           : DXGI_FORMAT_R32G32B32A32_FLOAT;
+    case 16:
+        return DXGI_FORMAT_B5G6R5_UNORM;
+    case 17:
+    case 18:
+        return DXGI_FORMAT_B5G5R5A1_UNORM;
+    case 19:
+        return DXGI_FORMAT_B4G4R4A4_UNORM;
+    case 20:
+    case 21:
+        return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    case 22:
+        return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    case 32:
+        return DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+    case 35:
+        return nfmt == 9 ? DXGI_FORMAT_BC1_UNORM_SRGB : DXGI_FORMAT_BC1_UNORM;
+    case 36:
+        return nfmt == 9 ? DXGI_FORMAT_BC2_UNORM_SRGB : DXGI_FORMAT_BC2_UNORM;
+    case 37:
+        return nfmt == 9 ? DXGI_FORMAT_BC3_UNORM_SRGB : DXGI_FORMAT_BC3_UNORM;
+    case 38:
+        return nfmt == 1 ? DXGI_FORMAT_BC4_SNORM : DXGI_FORMAT_BC4_UNORM;
+    case 39:
+        return nfmt == 1 ? DXGI_FORMAT_BC5_SNORM : DXGI_FORMAT_BC5_UNORM;
+    case 40:
+        return nfmt == 1 || nfmt == 5 ? DXGI_FORMAT_BC6H_SF16 : DXGI_FORMAT_BC6H_UF16;
+    case 41:
+        return nfmt == 9 ? DXGI_FORMAT_BC7_UNORM_SRGB : DXGI_FORMAT_BC7_UNORM;
+    default:
+        return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+bool is_bgra_dxgi_format(DXGI_FORMAT fmt) {
+    return fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+           fmt == DXGI_FORMAT_B8G8R8X8_UNORM || fmt == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
+           fmt == DXGI_FORMAT_B5G6R5_UNORM || fmt == DXGI_FORMAT_B5G5R5A1_UNORM ||
+           fmt == DXGI_FORMAT_B4G4R4A4_UNORM;
+}
+
+DXGI_FORMAT srv_compatible_format(DXGI_FORMAT res_fmt, DXGI_FORMAT t_fmt) {
+    switch (res_fmt) {
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT:
+        return DXGI_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_D16_UNORM:
+        return DXGI_FORMAT_R16_UNORM;
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        return t_fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || t_fmt == DXGI_FORMAT_R8G8B8A8_UINT ||
+                       t_fmt == DXGI_FORMAT_R8G8B8A8_SINT || t_fmt == DXGI_FORMAT_R8G8B8A8_SNORM
+                   ? t_fmt
+                   : DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        return t_fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                                                        : DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_BC1_TYPELESS:
+        return t_fmt == DXGI_FORMAT_BC1_UNORM_SRGB ? t_fmt : DXGI_FORMAT_BC1_UNORM;
+    case DXGI_FORMAT_BC2_TYPELESS:
+        return t_fmt == DXGI_FORMAT_BC2_UNORM_SRGB ? t_fmt : DXGI_FORMAT_BC2_UNORM;
+    case DXGI_FORMAT_BC3_TYPELESS:
+        return t_fmt == DXGI_FORMAT_BC3_UNORM_SRGB ? t_fmt : DXGI_FORMAT_BC3_UNORM;
+    case DXGI_FORMAT_BC4_TYPELESS:
+        return t_fmt == DXGI_FORMAT_BC4_SNORM ? t_fmt : DXGI_FORMAT_BC4_UNORM;
+    case DXGI_FORMAT_BC5_TYPELESS:
+        return t_fmt == DXGI_FORMAT_BC5_SNORM ? t_fmt : DXGI_FORMAT_BC5_UNORM;
+    case DXGI_FORMAT_BC6H_TYPELESS:
+        return t_fmt == DXGI_FORMAT_BC6H_SF16 ? t_fmt : DXGI_FORMAT_BC6H_UF16;
+    case DXGI_FORMAT_BC7_TYPELESS:
+        return t_fmt == DXGI_FORMAT_BC7_UNORM_SRGB ? t_fmt : DXGI_FORMAT_BC7_UNORM;
+    default:
+        return res_fmt;
+    }
+}
+
+UINT decode_t_sharp_component_mapping(std::uint32_t w3, bool bgra_resource) {
+    auto map_one = [&](unsigned shift, D3D12_SHADER_COMPONENT_MAPPING fallback) {
+        const unsigned sel = (w3 >> shift) & 7u;
+        D3D12_SHADER_COMPONENT_MAPPING comp = fallback;
+        if (sel == 0u)
+            comp = D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0;
+        else if (sel == 1u)
+            comp = D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1;
+        else if (sel >= 4u && sel <= 7u)
+            comp = static_cast<D3D12_SHADER_COMPONENT_MAPPING>(sel - 4u);
+        if (bgra_resource) {
+            if (comp == D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0)
+                comp = D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2;
+            else if (comp == D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2)
+                comp = D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0;
+        }
+        return comp;
+    };
+    if ((w3 & 0xfffu) == 0u)
+        return D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    return D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
+        map_one(0, D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0),
+        map_one(3, D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1),
+        map_one(6, D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2),
+        map_one(9, D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3));
+}
+
+bool decode_raw_t_sharp(const ShadowHeap &heap, std::uintptr_t at, const std::uint32_t (&twords)[8],
+                        D3D12_DESCRIPTOR_RANGE_TYPE range_type, D3D12_CPU_DESCRIPTOR_HANDLE host) {
+    const unsigned img_type = twords[3] >> 28;
+    if (img_type < 8u || img_type > 15u)
+        return false;
+    const bool scarlett = (console == Target::scarlett);
+    const std::uint64_t addr_mask = scarlett ? 0xffffull : 0xffull;
+    const std::uint64_t base_address =
+        (((std::uint64_t{twords[1] & addr_mask} << 32) | std::uint64_t{twords[0]}) << 8) &
+        ((1ull << 48) - 1);
+    if (!base_address)
+        return false;
+
+    if (scarlett && (((twords[2] >> 12) & 3u) != 0u || (twords[2] >> 31) != 0u))
+        return false;
+    const UINT width = scarlett ? ((((twords[2] & 0xfffu) << 2) | (twords[1] >> 30)) + 1u)
+                                : ((twords[2] & 0x3fffu) + 1u);
+    const UINT height =
+        (img_type == 8u || img_type == 12u) ? 1u : (((twords[2] >> 14) & 0x3fffu) + 1u);
+    const UINT base_level = (twords[3] >> 12) & 0xfu;
+    const UINT last_level = (twords[3] >> 16) & 0xfu;
+    const UINT sw_mode = (twords[3] >> 20) & 0x1fu;
+    const UINT samples = img_type >= 14u ? (1u << std::min<UINT>(last_level, 3u)) : 1u;
+    const UINT mip_count =
+        img_type >= 14u ? 1u : (last_level >= base_level ? last_level - base_level + 1u : 1u);
+    const UINT max_mip_field = scarlett ? ((twords[5] >> 8) & 0xfu) : last_level;
+    const UINT total_mips =
+        img_type >= 14u ? 1u : std::max<UINT>({last_level + 1u, max_mip_field + 1u, 1u});
+
+    UINT first_slice = 0, view_slices = 1, res_depth = 1;
+    if (scarlett) {
+        const UINT depth_field = twords[4] & 0x1fffu;
+        first_slice = (twords[4] >> 16) & 0x1fffu;
+        if (img_type == 10u) {
+            first_slice = 0;
+            view_slices = res_depth = depth_field + 1u;
+        } else if (img_type == 11u) {
+            if (depth_field + 1u >= first_slice + 6u)
+                view_slices = (depth_field + 1u) - first_slice;
+            else
+                view_slices = std::max<UINT>((depth_field + 1u) * 6u, 6u);
+            res_depth = first_slice + view_slices;
+        } else if (img_type == 12u || img_type == 13u || img_type == 15u) {
+            const UINT last_slice = std::max<UINT>(depth_field, first_slice);
+            view_slices = last_slice - first_slice + 1u;
+            res_depth = last_slice + 1u;
+        } else {
+            first_slice = 0;
+        }
+    } else {
+        const UINT depth_field = (twords[4] & 0x1fffu) + 1u;
+        first_slice = twords[5] & 0x1fffu;
+        const UINT last_slice = (twords[5] >> 13) & 0x1fffu;
+        if (img_type == 10u) {
+            first_slice = 0;
+            view_slices = res_depth = depth_field;
+        } else if (img_type == 11u || img_type == 12u || img_type == 13u || img_type == 15u) {
+            view_slices = last_slice >= first_slice ? (last_slice - first_slice + 1u) : depth_field;
+            if (img_type == 11u && view_slices < 6u)
+                view_slices = 6u;
+            res_depth = std::max<UINT>(first_slice + view_slices, depth_field);
+        } else {
+            first_slice = 0;
+        }
+    }
+
+    const UINT max_possible_mips =
+        std::bit_width(std::max<UINT>({width, height, img_type == 10u ? res_depth : 1u}));
+    if (img_type < 14u && (base_level > last_level || total_mips > max_possible_mips))
+        return false;
+
+    const DXGI_FORMAT decoded_fmt =
+        scarlett ? gfx10_img_format_to_dxgi((twords[1] >> 20) & 0x1ffu)
+                 : gcn_img_format_to_dxgi((twords[1] >> 20) & 0x3fu, (twords[1] >> 26) & 0xfu);
+
+    ID3D12Resource *tex = nullptr;
+    {
+        const std::lock_guard lock(placed_texture_mutex);
+        ID3D12Resource *fallback_match = nullptr;
+        for (auto [it, stop] = placed_textures_by_va.equal_range(base_address); it != stop; ++it) {
+            const auto pt = placed_textures.find(it->second);
+            if (pt == placed_textures.end())
+                continue;
+            auto *cand = static_cast<ID3D12Resource *>(const_cast<void *>(it->second));
+            if (pt->second.desc.Width == width && pt->second.desc.Height == height) {
+                tex = cand;
+                break;
+            }
+            if (!fallback_match)
+                fallback_match = cand;
+        }
+        if (!tex)
+            tex = fallback_match;
+    }
+
+    if (!tex && img_type < 14u && decoded_fmt != DXGI_FORMAT_UNKNOWN) {
+        D3D12_RESOURCE_DESC synth{};
+        synth.Dimension = (img_type == 8u || img_type == 12u) ? D3D12_RESOURCE_DIMENSION_TEXTURE1D
+                          : (img_type == 10u)                 ? D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                                                              : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        synth.Width = width;
+        synth.Height = height;
+        synth.DepthOrArraySize = static_cast<UINT16>(std::min<UINT>(res_depth, 0xffffu));
+        synth.MipLevels = static_cast<UINT16>(total_mips);
+        synth.Format = decoded_fmt;
+        synth.SampleDesc = {samples, 0};
+        synth.Layout = scarlett ? static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | sw_mode)
+                                : D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        if (range_type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV)
+            synth.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        tex = texture_at(heap.device, base_address, &synth);
+    }
+
+    if (!tex)
+        return false;
+
+    const auto host_res_desc = tex->GetDesc();
+    const auto dropped = dropped_of(tex);
+    const UINT host_mips = std::max<UINT>(host_res_desc.MipLevels, 1u);
+    const UINT host_slices = host_res_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                                 ? 1u
+                                 : std::max<UINT>(host_res_desc.DepthOrArraySize, 1u);
+    const DXGI_FORMAT view_fmt = srv_compatible_format(
+        host_res_desc.Format,
+        decoded_fmt != DXGI_FORMAT_UNKNOWN ? decoded_fmt : host_res_desc.Format);
+    const float min_lod = static_cast<float>(twords[1] >> 8 & 0xfffu) / 256.0f;
+    UINT adj_base_mip = base_level >= dropped.levels ? base_level - dropped.levels : 0u;
+    if (adj_base_mip >= host_mips)
+        adj_base_mip = host_mips - 1u;
+    const UINT adj_mip_count = std::min<UINT>(mip_count, host_mips - adj_base_mip);
+    const UINT adj_first_slice = std::min<UINT>(first_slice, host_slices - 1u);
+    const UINT adj_slice_count = std::min<UINT>(view_slices, host_slices - adj_first_slice);
+
+    if (range_type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
+        if (!(host_res_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+            return false;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+        uav.Format = view_fmt;
+        if (host_res_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+            uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+            uav.Texture3D = {adj_base_mip, 0u, ~0u};
+        } else if (host_res_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+            if (img_type == 12u || host_slices > 1u) {
+                uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
+                uav.Texture1DArray = {adj_base_mip, adj_first_slice, adj_slice_count};
+            } else {
+                uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
+                uav.Texture1D = {adj_base_mip};
+            }
+        } else if (img_type == 13u || img_type == 11u || adj_first_slice > 0u ||
+                   adj_slice_count > 1u) {
+            uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+            uav.Texture2DArray = {adj_base_mip, adj_first_slice, adj_slice_count, 0u};
+        } else {
+            uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            uav.Texture2D = {adj_base_mip, 0u};
+        }
+        original<void(STDMETHODCALLTYPE *)(void *, void *, void *, const void *,
+                                           D3D12_CPU_DESCRIPTOR_HANDLE)>(heap.device, 19)(
+            heap.device, tex, nullptr, &uav, host);
+        wrote(heap, at);
+        set_mark(heap, at);
+        return true;
+    }
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = view_fmt;
+    srv.Shader4ComponentMapping =
+        decode_t_sharp_component_mapping(twords[3], is_bgra_dxgi_format(host_res_desc.Format));
+    if (host_res_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+        srv.Texture3D = {adj_base_mip, adj_mip_count, min_lod};
+    } else if (host_res_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+        if (img_type == 12u) {
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
+            srv.Texture1DArray = {adj_base_mip, adj_mip_count, adj_first_slice, adj_slice_count,
+                                  min_lod};
+        } else {
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+            srv.Texture1D = {adj_base_mip, adj_mip_count, min_lod};
+        }
+    } else if (host_res_desc.SampleDesc.Count > 1u) {
+        if (img_type == 15u || adj_slice_count > 1u) {
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+            srv.Texture2DMSArray = {adj_first_slice, adj_slice_count};
+        } else {
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+        }
+    } else if (img_type == 11u && adj_first_slice + 6u <= host_slices) {
+        const UINT num_cubes = (host_slices - adj_first_slice) / 6u;
+        const UINT req_cubes = std::max<UINT>(adj_slice_count / 6u, 1u);
+        if (adj_first_slice > 0u || req_cubes > 1u) {
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+            srv.TextureCubeArray = {adj_base_mip, adj_mip_count, adj_first_slice,
+                                    std::min(req_cubes, num_cubes), min_lod};
+        } else {
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+            srv.TextureCube = {adj_base_mip, adj_mip_count, min_lod};
+        }
+    } else if (img_type == 13u || img_type == 11u || adj_first_slice > 0u || adj_slice_count > 1u) {
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        srv.Texture2DArray = {adj_base_mip, adj_mip_count, adj_first_slice, adj_slice_count,
+                              0u,           min_lod};
+    } else {
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Texture2D = {adj_base_mip, adj_mip_count, 0u, min_lod};
+    }
+
+    original<void(STDMETHODCALLTYPE *)(void *, void *, const void *, D3D12_CPU_DESCRIPTOR_HANDLE)>(
+        heap.device, 18)(heap.device, tex, &srv, host);
+    wrote(heap, at);
+    set_mark(heap, at);
+    return true;
+}
+} // namespace
+
 void decode_as(const ShadowHeap &heap, std::uintptr_t at, D3D12_DESCRIPTOR_RANGE_TYPE type) {
-    std::uint32_t words[4];
-    std::memcpy(words, reinterpret_cast<const void *>(at), sizeof words);
+    std::uint32_t words[8]{};
+    const std::size_t copy_len =
+        std::min<std::size_t>(sizeof words, heap.end > at ? heap.end - at : 16);
+    if (!safe_shadow_read(at, words, copy_len))
+        return;
     std::uint64_t first;
     std::memcpy(&first, words, sizeof first);
     if (first == host_mark) {
@@ -1272,7 +1883,8 @@ void decode_as(const ShadowHeap &heap, std::uintptr_t at, D3D12_DESCRIPTOR_RANGE
         return;
     }
     // what was decoded to nothing here before and is still the same is that still
-    const Unmarked seen{{words[0], words[1], words[2], words[3]}, type};
+    const Unmarked seen{
+        {words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]}, type};
     {
         const std::lock_guard lock(unmarked_mutex);
         if (const auto found = unmarked.find(at); found != unmarked.end() && found->second == seen)
@@ -1382,6 +1994,34 @@ void decode_as(const ShadowHeap &heap, std::uintptr_t at, D3D12_DESCRIPTOR_RANGE
     if ((first == 0 && words[2] == 0 && words[3] == 0) || null_buffer(words)) {
         view_nothing(false);
         left_unmarked();
+        return;
+    }
+    if (type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV && (words[3] >> 28) == 5u) {
+        const std::uint64_t guest_bvh_va =
+            ((first & 0x0000'ffff'ffff'ffffull) << 8) & 0xffff'ffff'ff00ull;
+        if (const auto tlas_va = resolve_acceleration_structure_gpu_va(device, guest_bvh_va)) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC rt_srv{};
+            rt_srv.Format = DXGI_FORMAT_UNKNOWN;
+            rt_srv.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
+            rt_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            rt_srv.RaytracingAccelerationStructure.Location = tlas_va;
+            original<void(STDMETHODCALLTYPE *)(void *, void *, const void *,
+                                               D3D12_CPU_DESCRIPTOR_HANDLE)>(device, 18)(
+                device, nullptr, &rt_srv, host);
+            wrote(heap, at);
+            set_mark(heap, at);
+            return;
+        }
+        view_nothing(false);
+        left_unmarked();
+        return;
+    }
+    if ((type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV || type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) &&
+        (words[3] >> 28) >= 8u) {
+        if (!decode_raw_t_sharp(heap, at, words, type, host)) {
+            view_nothing(false);
+            left_unmarked();
+        }
         return;
     }
     const std::uint64_t address = first & 0xffff'ffff'ffffull;

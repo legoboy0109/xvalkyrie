@@ -652,7 +652,7 @@ void keep_raw_copy(D3D12_CPU_DESCRIPTOR_HANDLE handle, D3D12_SHADER_RESOURCE_VIE
                    std::uint64_t address);
 extern std::atomic<std::uint64_t> decoded[4];
 struct Unmarked {
-    std::array<std::uint32_t, 4> words;
+    std::array<std::uint32_t, 8> words;
     D3D12_DESCRIPTOR_RANGE_TYPE type;
     bool operator==(const Unmarked &) const = default;
 };
@@ -1175,6 +1175,10 @@ struct ListProxy {
     std::deque<std::vector<std::wstring>> marks;
     bool clamp_ring_used = false; // the ring of bounded indirect records moved out of common
     UINT title_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ID3D12Fence *inflight_fence = nullptr;
+    UINT64 inflight_value = 0;
+    ID3D12CommandAllocator *private_allocator = nullptr;
+    bool is_dma = false;
     RootArgument &argument(UINT parameter, bool compute = false) {
         auto &arguments = compute ? compute_arguments : graphics_arguments;
         if (arguments.size() <= parameter)
@@ -1453,6 +1457,12 @@ void STDMETHODCALLTYPE flush_pipeline_x(void *self, UINT, std::uint64_t, std::ui
 bool barrier_groups(std::uint64_t count, std::uint64_t address);
 void *list_memory(std::uint64_t size, std::uint64_t alignment);
 void STDMETHODCALLTYPE wait_memory(void *self);
+void note_acceleration_structure_address(std::uint64_t guest_va);
+bool is_known_acceleration_structure(std::uint64_t guest_va);
+std::uint64_t empty_tlas_gpu_va(ID3D12Device *device = nullptr);
+std::uint64_t resolve_acceleration_structure_gpu_va(ID3D12Device *device, std::uint64_t guest_va);
+void note_default_visible_heap(ID3D12DescriptorHeap *host_heap, D3D12_DESCRIPTOR_HEAP_TYPE type,
+                               bool removing = false);
 void configure_lists();
 extern std::array<Slot, list_slots> checked_list_vtable;
 void *make_list_proxy(List *host, UINT title_type = UINT_MAX);

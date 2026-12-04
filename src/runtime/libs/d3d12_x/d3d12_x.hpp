@@ -64,5 +64,6 @@ void report_picture(const std::uint8_t *data, unsigned pitch, unsigned width, un
 void flush_pipeline_library();
 void reload_pipeline_library_for_test();
 std::uint64_t pipeline_library_hits();
+std::size_t built_acceleration_structure_count();
 } // namespace modules::d3d12x
 } // namespace xv::runtime

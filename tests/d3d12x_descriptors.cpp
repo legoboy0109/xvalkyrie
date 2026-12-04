@@ -183,3 +183,87 @@ TEST_CASE("structured buffer views with explicit formats and cross-dimension tex
     tex->Release();
     buf->Release();
 }
+
+TEST_CASE("committed render-target textures queried via GetGPUVirtualAddress resolve raw bindless "
+          "T# descriptors to the live GPU texture") {
+    if (!device())
+        return;
+    const LayoutsShown layouts;
+
+    const D3D12_HEAP_PROPERTIES default_heap{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC rt_desc{};
+    rt_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rt_desc.Width = 16;
+    rt_desc.Height = 16;
+    rt_desc.DepthOrArraySize = 1;
+    rt_desc.MipLevels = 1;
+    rt_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rt_desc.SampleDesc.Count = 1;
+    rt_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+    ID3D12Resource *rt = nullptr;
+    REQUIRE(title().call(device(), 27, &default_heap, D3D12_HEAP_FLAG_NONE, &rt_desc,
+                         D3D12_RESOURCE_STATE_RENDER_TARGET,
+                         static_cast<const D3D12_CLEAR_VALUE *>(nullptr), &__uuidof(ID3D12Resource),
+                         reinterpret_cast<void **>(&rt)) == S_OK);
+    REQUIRE(rt);
+
+    const auto tex_va = title().call<std::uint64_t>(rt, 11);
+    REQUIRE(tex_va != 0);
+    CHECK((tex_va & 0xffull) == 0);
+
+    const Heap rtv_heap(1, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    title().call<void>(device(), 20, rt, static_cast<const void *>(nullptr),
+                       D3D12_CPU_DESCRIPTOR_HANDLE{rtv_heap.cpu});
+
+    const Heap srv_heap(2);
+    std::uint32_t tsharp[8]{};
+    const auto shifted = tex_va >> 8;
+    tsharp[0] = static_cast<std::uint32_t>(shifted);
+    tsharp[1] =
+        static_cast<std::uint32_t>((shifted >> 32) & 0xffffu) | (44u << 20) | ((15u & 3u) << 30);
+    tsharp[2] = (15u >> 2) | (15u << 14);
+    tsharp[3] = (4u) | (5u << 3) | (6u << 6) | (7u << 9) | (9u << 28);
+    std::memcpy(reinterpret_cast<void *>(srv_heap.cpu), tsharp, sizeof tsharp);
+
+    std::uint64_t out_va = 0;
+    auto *const out_buf = buffer(64, out_va);
+    const D3D12_DESCRIPTOR_RANGE srv_range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+    const D3D12_ROOT_PARAMETER params[]{table(&srv_range, 1),
+                                        root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)};
+    auto *const sig = root_signature({2, params});
+    auto *const pipe = compute_pipeline(sig, R"(
+        Texture2D<float4> tex : register(t0);
+        RWByteAddressBuffer dst : register(u0);
+        [numthreads(1, 1, 1)] void main() {
+            float4 c = tex.Load(int3(0, 0, 0));
+            dst.Store2(0, uint2(uint(c.r * 255.0 + 0.5), uint(c.g * 255.0 + 0.5)));
+        })");
+
+    Work work;
+    const FLOAT clear_rgba[4]{0.25f, 0.75f, 0.5f, 1.0f};
+    work.record(52, D3D12_CPU_DESCRIPTOR_HANDLE{rtv_heap.cpu}, clear_rgba, 0u,
+                static_cast<const D3D12_RECT *>(nullptr));
+    D3D12_RESOURCE_BARRIER to_srv{};
+    to_srv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    to_srv.Transition = {rt, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                         D3D12_RESOURCE_STATE_RENDER_TARGET,
+                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    work.record(26, 1u, &to_srv);
+    work.record(32, 1u, &srv_heap.heap);
+    work.record(33, sig);
+    work.record(25, pipe);
+    work.record(35, 0u, srv_heap.gpu);
+    work.record(45, 1u, out_va);
+    work.record(14, 1u, 1u, 1u);
+    work.run();
+
+    CHECK(removed_reason() == S_OK);
+    CHECK(words(out_va)[0] == 64u);
+    CHECK(words(out_va)[1] == 191u);
+
+    pipe->Release();
+    sig->Release();
+    out_buf->Release();
+    rt->Release();
+}

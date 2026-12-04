@@ -76,6 +76,22 @@ void STDMETHODCALLTYPE create_srv(ID3D12Device *self, ID3D12Resource *resource, 
     std::uint64_t copied = 0; // the title's address of a raw view copied (copy_raw_view)
     if (desc) {
         std::memcpy(&view, desc, sizeof view);
+        if (view.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
+            const auto guest_loc = view.RaytracingAccelerationStructure.Location;
+            if (guest_loc)
+                note_acceleration_structure_address(guest_loc);
+            if (const auto tlas_va = resolve_acceleration_structure_gpu_va(self, guest_loc)) {
+                view.Format = DXGI_FORMAT_UNKNOWN;
+                view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                view.RaytracingAccelerationStructure.Location = tlas_va;
+                original<void(STDMETHODCALLTYPE *)(void *, void *, const void *, Handle)>(self, 18)(
+                    self, nullptr, &view, host_handle(handle));
+                mark_host(handle);
+                return;
+            }
+            resource = nullptr;
+            desc = null_view(view, nullptr);
+        }
         if (resource && view.ViewDimension == D3D12_SRV_DIMENSION_UNKNOWN &&
             of.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
             view = whole_shader_view(
@@ -1064,6 +1080,7 @@ HRESULT STDMETHODCALLTYPE create_descriptor_heap(ID3D12Device *self,
         register_shadow(self, proxy, *desc, suballocated_cpu, suballocated_gpu,
                         title_bytes ? title_heap_memory(caller, title_bytes) : nullptr,
                         desc->NumDescriptors);
+        note_default_visible_heap(suballocated_heap, desc->Type, false);
         return S_OK;
     }
     auto result = E_FAIL;
@@ -1110,6 +1127,7 @@ HRESULT STDMETHODCALLTYPE create_descriptor_heap(ID3D12Device *self,
         register_shadow(self, proxy, *desc, suballocated_cpu, suballocated_gpu,
                         title_bytes ? title_heap_memory(caller, title_bytes) : nullptr,
                         desc->NumDescriptors);
+        note_default_visible_heap(suballocated_heap, desc->Type, false);
         return S_OK;
     }
     if (FAILED(result) && desc) {
@@ -1140,6 +1158,8 @@ HRESULT STDMETHODCALLTYPE create_descriptor_heap(ID3D12Device *self,
     register_shadow(self, proxy, shadowed, host, gpu,
                     title_bytes ? title_heap_memory(caller, title_bytes) : nullptr,
                     desc->NumDescriptors);
+    if (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
+        note_default_visible_heap(host_heap_object, desc->Type, false);
     return result;
 }
 std::mutex title_signature_mutex;
@@ -1598,7 +1618,12 @@ void register_aliased_texture(ID3D12Device *device, ID3D12Resource *dest, ID3D12
 }
 ID3D12Resource *texture_at(ID3D12Device *self, std::uint64_t address,
                            const D3D12_RESOURCE_DESC *of) {
-    if (!address || !of || of->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+    if (!address || !of || of->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || !of->Width ||
+        !of->Height || !of->DepthOrArraySize || of->Width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+        of->Height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+        (of->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+             ? of->DepthOrArraySize > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION
+             : of->DepthOrArraySize > D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION))
         return nullptr;
     const std::lock_guard lock(memory_texture_mutex);
     const auto same = [&](const D3D12_RESOURCE_DESC &other) {
@@ -1784,6 +1809,10 @@ void structured_view(ID3D12Device *device, std::uint64_t slot, std::uint32_t str
                                      copy_bytes, stride, &ring, &off))
                 return;
         } else {
+            D3D12_HEAP_PROPERTIES hprops{};
+            if (SUCCEEDED(view.resource->GetHeapProperties(&hprops, nullptr)) &&
+                hprops.Type == D3D12_HEAP_TYPE_DEFAULT)
+                return;
             void *memory = nullptr;
             const D3D12_RANGE read{static_cast<SIZE_T>(start), static_cast<SIZE_T>(start + bytes)};
             if (FAILED(view.resource->Map(0, &read, &memory)) || !memory)

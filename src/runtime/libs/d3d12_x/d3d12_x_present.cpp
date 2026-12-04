@@ -537,8 +537,10 @@ HRESULT present_x(ID3D12CommandQueue *queue, UINT planes, const void *plane_para
     frame_watchdog();
     title_window().show();
     // a hidden window does not wait for the display, and a title that sees a status stops
-    if (result == DXGI_STATUS_OCCLUDED)
+    if (result == DXGI_STATUS_OCCLUDED || result == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE) {
         Sleep(16);
+        return S_OK;
+    }
     if (FAILED(result)) {
         if (static std::atomic<bool> reported{false}; !reported.exchange(true)) {
             std::fprintf(stderr, "[Runtime] PresentX failed on the host: 0x%08lx\n",

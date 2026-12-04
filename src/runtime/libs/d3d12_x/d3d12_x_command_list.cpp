@@ -144,8 +144,20 @@ ULONG STDMETHODCALLTYPE list_release(void *self) {
             const std::lock_guard lock(proxy_mutex);
             list_proxies.erase(proxy);
         }
-        proxy->host->Release();
-        delete proxy;
+        if (proxy->inflight_fence)
+            proxy->inflight_fence->Release();
+        if (proxy->is_dma) {
+            auto *const dma = static_cast<DmaProxy *>(proxy);
+            if (dma->allocator)
+                dma->allocator->Release();
+            dma->host->Release();
+            delete dma;
+        } else {
+            if (proxy->private_allocator)
+                proxy->private_allocator->Release();
+            proxy->host->Release();
+            delete proxy;
+        }
     }
     return left;
 }
@@ -231,6 +243,19 @@ void lost_check(const char *kind, std::size_t index, void *from, void *object) {
     std::fflush(stderr);
 }
 HRESULT STDMETHODCALLTYPE close_list(void *self) {
+    auto *const lp = static_cast<ListProxy *>(self);
+    if (lp->clamp_ring_used && !lp->is_dma) {
+        auto *const host = host_of(self);
+        const int which = host->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE ? 1 : 0;
+        if (ID3D12Resource *ring = clamper.rings[which]) {
+            D3D12_RESOURCE_BARRIER decay{};
+            decay.Transition = {ring, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                                D3D12_RESOURCE_STATE_COMMON};
+            host->ResourceBarrier(1, &decay);
+        }
+        lp->clamp_ring_used = false;
+    }
     const auto result = host_of(self)->Close();
     if (static std::atomic<int> shown{0}; std::getenv("XV_D3D_LOST") && shown++ < 4000) {
         std::fprintf(stderr, "[Lost] thread %lu list %p (type %d) closed: 0x%08lx%c",
@@ -239,6 +264,7 @@ HRESULT STDMETHODCALLTYPE close_list(void *self) {
         std::fflush(stderr);
     }
     if (FAILED(result)) {
+        lp->broken = true;
         // the host drops the device when such a list is executed: what was wrong in it is
         // the debug layer's to say
         if (static std::atomic<int> shown{0}; shown++ < 8) {
@@ -921,6 +947,87 @@ void bind_heap_of(void *self, std::uint64_t handle) {
             bound[count++] = heap;
     host_of(self)->SetDescriptorHeaps(count, bound);
 }
+struct RetiredHostList {
+    ID3D12Device *device = nullptr;
+    D3D12_COMMAND_LIST_TYPE type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ID3D12GraphicsCommandList *host = nullptr;
+    ID3D12CommandAllocator *allocator = nullptr;
+    ID3D12Fence *fence = nullptr;
+    UINT64 value = 0;
+};
+std::mutex retired_list_mutex;
+std::vector<RetiredHostList> retired_host_lists;
+
+HRESULT swap_inflight_host_list(ListProxy *list, ID3D12CommandAllocator *allocator,
+                                ID3D12PipelineState *state, bool retire_current = true) {
+    ID3D12Device *device = nullptr;
+    if (FAILED(list->host->GetDevice(IID_PPV_ARGS(&device))) || !device)
+        return list->host->Reset(allocator, state);
+    const auto htype = list->host->GetType();
+    ID3D12GraphicsCommandList *reused = nullptr;
+    ID3D12CommandAllocator *reused_alloc = nullptr;
+    {
+        const std::lock_guard lock(retired_list_mutex);
+        for (auto it = retired_host_lists.begin(); it != retired_host_lists.end(); ++it) {
+            if (it->device == device && it->type == htype && it->allocator &&
+                (!it->fence || it->fence->GetCompletedValue() >= it->value)) {
+                reused = it->host;
+                reused_alloc = it->allocator;
+                if (it->fence)
+                    it->fence->Release();
+                retired_host_lists.erase(it);
+                break;
+            }
+        }
+        if (retire_current) {
+            retired_host_lists.push_back({device, htype, list->host, list->private_allocator,
+                                          list->inflight_fence, list->inflight_value});
+            list->private_allocator = nullptr;
+            list->inflight_fence = nullptr;
+            list->inflight_value = 0;
+        }
+    }
+    HRESULT hr = E_FAIL;
+    if (reused && reused_alloc) {
+        reused_alloc->Reset();
+        hr = reused->Reset(reused_alloc, state);
+        if (SUCCEEDED(hr)) {
+            if (!retire_current) {
+                if (list->private_allocator)
+                    list->private_allocator->Release();
+                list->host->Release();
+            }
+            list->host = reused;
+            list->private_allocator = reused_alloc;
+            device->Release();
+            return hr;
+        }
+        reused->Release();
+        reused_alloc->Release();
+    }
+    ID3D12CommandAllocator *new_alloc = nullptr;
+    ID3D12GraphicsCommandList *created = nullptr;
+    hr = device->CreateCommandAllocator(htype, IID_PPV_ARGS(&new_alloc));
+    if (SUCCEEDED(hr))
+        hr = device->CreateCommandList(0, htype, new_alloc, state, IID_PPV_ARGS(&created));
+    device->Release();
+    if (SUCCEEDED(hr) && new_alloc && created) {
+        if (!retire_current) {
+            if (list->private_allocator)
+                list->private_allocator->Release();
+            list->host->Release();
+        }
+        list->private_allocator = new_alloc;
+        list->host = created;
+        return hr;
+    }
+    if (new_alloc)
+        new_alloc->Release();
+    if (created)
+        created->Release();
+    return hr;
+}
+
 HRESULT STDMETHODCALLTYPE reset_list(void *self, ID3D12CommandAllocator *allocator,
                                      ID3D12PipelineState *state) {
     auto *const list = static_cast<ListProxy *>(self);
@@ -947,7 +1054,21 @@ HRESULT STDMETHODCALLTYPE reset_list(void *self, ID3D12CommandAllocator *allocat
         if (list->marks.size() > 8)
             list->marks.pop_front();
     }
-    const auto result = host_of(self)->Reset(allocator, state);
+    const bool still_inflight =
+        list->inflight_fence && list->inflight_fence->GetCompletedValue() < list->inflight_value;
+    HRESULT result = E_FAIL;
+    if (still_inflight) {
+        result = swap_inflight_host_list(list, allocator, state, true);
+    } else if (list->private_allocator) {
+        list->private_allocator->Reset();
+        result = host_of(self)->Reset(list->private_allocator, state);
+        if (FAILED(result))
+            result = swap_inflight_host_list(list, allocator, state, false);
+    } else {
+        result = host_of(self)->Reset(allocator, state);
+        if (FAILED(result))
+            result = swap_inflight_host_list(list, allocator, state, false);
+    }
     if (static std::atomic<int> shown{0};
         std::getenv("XV_D3D_LOST") && (FAILED(result) || shown < 80) && shown++ < 200) {
         std::fprintf(stderr, "[Lost] thread %lu list %p reset (allocator %p, state %p): 0x%08lx%c",
@@ -1003,21 +1124,73 @@ UINT table_span(const void *signature, UINT parameter) {
         span = std::max(span, range.offset + range.count);
     return span;
 }
+std::mutex default_heap_mutex;
+ID3D12DescriptorHeap *default_heaps[2]{};
+void note_default_visible_heap(ID3D12DescriptorHeap *host_heap, D3D12_DESCRIPTOR_HEAP_TYPE type,
+                               bool removing) {
+    if (type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+        type != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
+        return;
+    const std::size_t idx = type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? 1 : 0;
+    const std::lock_guard lock(default_heap_mutex);
+    if (removing) {
+        if (default_heaps[idx] == host_heap)
+            default_heaps[idx] = nullptr;
+    } else if (host_heap) {
+        default_heaps[idx] = host_heap;
+    }
+}
+ID3D12DescriptorHeap *default_visible_heap(D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    const std::size_t idx = type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? 1 : 0;
+    const std::lock_guard lock(default_heap_mutex);
+    return default_heaps[idx];
+}
+void ensure_default_heaps_bound(ListProxy *list) {
+    if (!list || !list->host || (list->heaps[0] && list->heaps[1]))
+        return;
+    bool changed = false;
+    if (!list->heaps[0]) {
+        if (auto *h0 = default_visible_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)) {
+            list->heaps[0] = h0;
+            changed = true;
+        }
+    }
+    if (!list->heaps[1]) {
+        if (auto *h1 = default_visible_heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)) {
+            list->heaps[1] = h1;
+            changed = true;
+        }
+    }
+    if (!changed)
+        return;
+    ID3D12DescriptorHeap *bound[2]{};
+    UINT count = 0;
+    for (auto *h : list->heaps)
+        if (h)
+            bound[count++] = h;
+    if (count)
+        list->host->SetDescriptorHeaps(count, bound);
+}
+
 void STDMETHODCALLTYPE set_compute_root_signature(void *self, ID3D12RootSignature *signature) {
     auto *const list = static_cast<ListProxy *>(self);
     list->compute_root = signature;
     list->compute_arguments.clear();
     list->compute_ours_bound = false;
-    if (signature)
+    if (signature) {
+        ensure_default_heaps_bound(list);
         host_of(self)->SetComputeRootSignature(signature);
+    }
 }
 void STDMETHODCALLTYPE set_graphics_root_signature(void *self, ID3D12RootSignature *signature) {
     auto *const list = static_cast<ListProxy *>(self);
     list->graphics_root = signature;
     list->graphics_arguments.clear();
     list->ours_bound = false;
-    if (signature)
+    if (signature) {
+        ensure_default_heaps_bound(list);
         host_of(self)->SetGraphicsRootSignature(signature);
+    }
 }
 void STDMETHODCALLTYPE set_compute_root_table(void *self, UINT parameter,
                                               D3D12_GPU_DESCRIPTOR_HANDLE table) {
@@ -2015,15 +2188,22 @@ void STDMETHODCALLTYPE set_compute_root_srv(void *self, UINT index, std::uint64_
     const CopyingFor copying(self);
     auto *const list = static_cast<ListProxy *>(self);
     list->argument(index, true) = {3, address, {}};
-    if (!list->compute_ours_bound)
-        host_of(self)->SetComputeRootShaderResourceView(index, root_address(address));
+    if (!list->compute_ours_bound) {
+        const auto host = (address && is_known_acceleration_structure(address))
+                              ? resolve_acceleration_structure_gpu_va(d3d12_device.load(), address)
+                              : 0;
+        host_of(self)->SetComputeRootShaderResourceView(index, host ? host : root_address(address));
+    }
 }
 void STDMETHODCALLTYPE set_graphics_root_srv(void *self, UINT index, std::uint64_t address) {
     const CopyingFor copying(self);
     static_cast<ListProxy *>(self)->argument(index) = {3, address, {}};
     if (static_cast<ListProxy *>(self)->ours_bound)
         return;
-    const auto host = root_address(address);
+    const auto tlas = (address && is_known_acceleration_structure(address))
+                          ? resolve_acceleration_structure_gpu_va(d3d12_device.load(), address)
+                          : 0;
+    const auto host = tlas ? tlas : root_address(address);
     if (static std::atomic<int> shown{0}; std::getenv("XV_D3D_LOST") && shown++ < 16) {
         MEMORY_BASIC_INFORMATION info{};
         const bool cpu = VirtualQuery(reinterpret_cast<void *>(address), &info, sizeof info) &&
@@ -2645,12 +2825,519 @@ void STDMETHODCALLTYPE dispatch_mesh(void *self, UINT x, UINT y, UINT z) {
     host->DispatchMesh(x, y, z);
     host->Release();
 }
+std::mutex rt_as_mutex;
+std::set<std::uint64_t> known_as_addresses;
+std::map<ID3D12Device *, ID3D12Resource *> empty_tlas_by_device;
+struct BuiltAccelerationStructure {
+    ID3D12Device *device = nullptr;
+    ID3D12Resource *as_buf = nullptr;
+    UINT64 size_bytes = 0;
+    bool is_tlas = false;
+};
+std::map<std::uint64_t, BuiltAccelerationStructure> built_as_by_guest_va;
+struct RtScratchPool {
+    ID3D12Device *device = nullptr;
+    ID3D12Resource *ring = nullptr;
+    UINT64 ring_size = 0;
+    UINT64 next_offset = 0;
+};
+RtScratchPool rt_scratch_pool;
+
+void note_acceleration_structure_address(std::uint64_t guest_va) {
+    if (!guest_va)
+        return;
+    const std::lock_guard lock(rt_as_mutex);
+    known_as_addresses.insert(guest_va);
+}
+bool is_known_acceleration_structure(std::uint64_t guest_va) {
+    if (!guest_va)
+        return false;
+    const std::lock_guard lock(rt_as_mutex);
+    return known_as_addresses.contains(guest_va) || built_as_by_guest_va.contains(guest_va);
+}
+std::uint64_t empty_tlas_gpu_va(ID3D12Device *device) {
+    if (!device)
+        device = d3d12_device.load();
+    if (!device)
+        return 0;
+    const std::lock_guard lock(rt_as_mutex);
+    if (const auto it = empty_tlas_by_device.find(device); it != empty_tlas_by_device.end())
+        return it->second ? it->second->GetGPUVirtualAddress() : 0;
+
+    using CreateCommittedFn = HRESULT(STDMETHODCALLTYPE *)(
+        void *, const D3D12_HEAP_PROPERTIES *, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC *,
+        D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
+    using CreateQueueFn =
+        HRESULT(STDMETHODCALLTYPE *)(void *, const D3D12_COMMAND_QUEUE_DESC *, REFIID, void **);
+    using CreateAllocFn =
+        HRESULT(STDMETHODCALLTYPE *)(void *, D3D12_COMMAND_LIST_TYPE, REFIID, void **);
+    using CreateListFn = HRESULT(STDMETHODCALLTYPE *)(void *, UINT, D3D12_COMMAND_LIST_TYPE,
+                                                      ID3D12CommandAllocator *,
+                                                      ID3D12PipelineState *, REFIID, void **);
+    using CreateFenceFn =
+        HRESULT(STDMETHODCALLTYPE *)(void *, UINT64, D3D12_FENCE_FLAGS, REFIID, void **);
+
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 opts5{};
+    using CheckFn = HRESULT(STDMETHODCALLTYPE *)(void *, D3D12_FEATURE, void *, UINT);
+    if (FAILED(original<CheckFn>(device, 13)(device, D3D12_FEATURE_D3D12_OPTIONS5, &opts5,
+                                             sizeof opts5)) ||
+        opts5.RaytracingTier == D3D12_RAYTRACING_TIER_NOT_SUPPORTED) {
+        empty_tlas_by_device[device] = nullptr;
+        return 0;
+    }
+
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
+    inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+    inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE;
+    inputs.NumDescs = 0;
+    inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+
+    constexpr UINT64 as_size = 256ull * 1024ull;
+    constexpr UINT64 scratch_size = 256ull * 1024ull;
+    const D3D12_HEAP_PROPERTIES default_heap{D3D12_HEAP_TYPE_DEFAULT};
+    const D3D12_RESOURCE_DESC as_desc{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                      0,
+                                      as_size,
+                                      1,
+                                      1,
+                                      1,
+                                      DXGI_FORMAT_UNKNOWN,
+                                      {1, 0},
+                                      D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    const D3D12_RESOURCE_DESC scr_desc{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                       0,
+                                       scratch_size,
+                                       1,
+                                       1,
+                                       1,
+                                       DXGI_FORMAT_UNKNOWN,
+                                       {1, 0},
+                                       D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                       D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    ID3D12Resource *as_buf = nullptr;
+    ID3D12Resource *scr_buf = nullptr;
+    ID3D12CommandQueue *q = nullptr;
+    ID3D12CommandAllocator *alloc = nullptr;
+    ID3D12GraphicsCommandList4 *list4 = nullptr;
+    ID3D12Fence *fence = nullptr;
+    const D3D12_COMMAND_QUEUE_DESC qdesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 0,
+                                         D3D12_COMMAND_QUEUE_FLAG_NONE, 0};
+    if (SUCCEEDED(original<CreateCommittedFn>(device, 27)(
+            device, &default_heap, D3D12_HEAP_FLAG_NONE, &as_desc,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr,
+            IID_PPV_ARGS(&as_buf))) &&
+        SUCCEEDED(original<CreateCommittedFn>(device, 27)(
+            device, &default_heap, D3D12_HEAP_FLAG_NONE, &scr_desc, D3D12_RESOURCE_STATE_COMMON,
+            nullptr, IID_PPV_ARGS(&scr_buf))) &&
+        SUCCEEDED(original<CreateQueueFn>(device, 8)(device, &qdesc, IID_PPV_ARGS(&q))) &&
+        SUCCEEDED(original<CreateAllocFn>(device, 9)(device, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                     IID_PPV_ARGS(&alloc))) &&
+        SUCCEEDED(original<CreateListFn>(device, 12)(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                     alloc, nullptr, IID_PPV_ARGS(&list4))) &&
+        SUCCEEDED(original<CreateFenceFn>(device, 36)(device, 0, D3D12_FENCE_FLAG_NONE,
+                                                      IID_PPV_ARGS(&fence)))) {
+        D3D12_RESOURCE_BARRIER scr_b{};
+        scr_b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        scr_b.Transition = {scr_buf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        list4->ResourceBarrier(1, &scr_b);
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+        build.DestAccelerationStructureData = as_buf->GetGPUVirtualAddress();
+        build.Inputs = inputs;
+        build.ScratchAccelerationStructureData = scr_buf->GetGPUVirtualAddress();
+        list4->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+        D3D12_RESOURCE_BARRIER uav_b{};
+        uav_b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uav_b.UAV.pResource = as_buf;
+        list4->ResourceBarrier(1, &uav_b);
+        if (SUCCEEDED(list4->Close())) {
+            ID3D12CommandList *const cl = list4;
+            q->ExecuteCommandLists(1, &cl);
+            q->Signal(fence, 1);
+            if (HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr)) {
+                if (SUCCEEDED(fence->SetEventOnCompletion(1, ev)))
+                    WaitForSingleObject(ev, 2000);
+                CloseHandle(ev);
+            }
+        }
+    } else if (as_buf) {
+        as_buf->Release();
+        as_buf = nullptr;
+    }
+    if (fence)
+        fence->Release();
+    if (list4)
+        list4->Release();
+    if (alloc)
+        alloc->Release();
+    if (q)
+        q->Release();
+    if (scr_buf)
+        scr_buf->Release();
+    empty_tlas_by_device[device] = as_buf;
+    return as_buf ? as_buf->GetGPUVirtualAddress() : 0;
+}
+
+namespace {
+bool device_supports_raytracing(ID3D12Device *device) {
+    if (!device)
+        return false;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 opts5{};
+    using CheckFn = HRESULT(STDMETHODCALLTYPE *)(void *, D3D12_FEATURE, void *, UINT);
+    return SUCCEEDED(original<CheckFn>(device, 13)(device, D3D12_FEATURE_D3D12_OPTIONS5, &opts5,
+                                                   sizeof opts5)) &&
+           opts5.RaytracingTier != D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
+}
+
+std::uint64_t lookup_built_as_locked(std::uint64_t guest_va, bool want_tlas) {
+    if (!guest_va)
+        return 0;
+    const std::uint64_t cands[3] = {guest_va, guest_va & ~255ull,
+                                    (guest_va << 8) & 0xffff'ffff'ff00ull};
+    for (const auto c : cands) {
+        if (!c)
+            continue;
+        if (const auto it = built_as_by_guest_va.find(c); it != built_as_by_guest_va.end() &&
+                                                          it->second.as_buf &&
+                                                          it->second.is_tlas == want_tlas)
+            return it->second.as_buf->GetGPUVirtualAddress();
+    }
+    return 0;
+}
+
+std::uint64_t resolve_rt_buffer_va(std::uint64_t guest_va, std::uint64_t byte_len) {
+    if (!guest_va)
+        return 0;
+    ID3D12Resource *res = nullptr;
+    std::uint64_t off = 0, room = 0, tgpu = 0;
+    if (buffer_at(guest_va, res, off, room) && res) {
+        using Fn = D3D12_GPU_VIRTUAL_ADDRESS(STDMETHODCALLTYPE *)(void *);
+        const auto *const vtbl = *reinterpret_cast<const void *const *>(res);
+        const auto base_gpu =
+            console_vtable_at(vtbl) ? original<Fn>(res, 11)(res) : res->GetGPUVirtualAddress();
+        return base_gpu + off;
+    }
+    if (title_memory_buffer(guest_va, res, off, room, tgpu) && tgpu)
+        return tgpu;
+    if (byte_len) {
+        if (const auto avail = readable_bytes(reinterpret_cast<const void *>(guest_va), byte_len))
+            if (const auto copy = ring_copy(reinterpret_cast<const void *>(guest_va), avail))
+                return copy;
+    }
+    return 0;
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS
+allocate_rt_scratch_locked(ID3D12Device *device, ID3D12GraphicsCommandList4 *list4, UINT64 needed) {
+    needed = (std::max<UINT64>(needed, 4096) + 255ull) & ~255ull;
+    constexpr UINT64 min_pool = 16ull << 20;
+    if (rt_scratch_pool.device != device || !rt_scratch_pool.ring ||
+        needed > rt_scratch_pool.ring_size) {
+        if (rt_scratch_pool.ring)
+            rt_scratch_pool.ring->Release();
+        rt_scratch_pool = {device, nullptr, std::max(std::bit_ceil(needed), min_pool), 0};
+        const D3D12_HEAP_PROPERTIES default_heap{D3D12_HEAP_TYPE_DEFAULT};
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                       0,
+                                       rt_scratch_pool.ring_size,
+                                       1,
+                                       1,
+                                       1,
+                                       DXGI_FORMAT_UNKNOWN,
+                                       {1, 0},
+                                       D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                       D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        using CreateCommittedFn = HRESULT(STDMETHODCALLTYPE *)(
+            void *, const D3D12_HEAP_PROPERTIES *, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC *,
+            D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
+        if (FAILED(original<CreateCommittedFn>(device, 27)(
+                device, &default_heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+                nullptr, IID_PPV_ARGS(&rt_scratch_pool.ring))) ||
+            !rt_scratch_pool.ring) {
+            rt_scratch_pool.ring = nullptr;
+            return 0;
+        }
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {rt_scratch_pool.ring, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        list4->ResourceBarrier(1, &b);
+    }
+    if (rt_scratch_pool.next_offset + needed > rt_scratch_pool.ring_size) {
+        D3D12_RESOURCE_BARRIER uav_b{};
+        uav_b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uav_b.UAV.pResource = rt_scratch_pool.ring;
+        list4->ResourceBarrier(1, &uav_b);
+        rt_scratch_pool.next_offset = 0;
+    }
+    const auto va = rt_scratch_pool.ring->GetGPUVirtualAddress() + rt_scratch_pool.next_offset;
+    rt_scratch_pool.next_offset += needed;
+    return va;
+}
+
+ID3D12Resource *ensure_built_as_locked(ID3D12Device *device, std::uint64_t guest_va,
+                                       UINT64 min_bytes, bool is_tlas) {
+    min_bytes = (std::max<UINT64>(min_bytes, 4096) + 255ull) & ~255ull;
+    auto &slot = built_as_by_guest_va[guest_va];
+    if (slot.device == device && slot.as_buf && slot.size_bytes >= min_bytes) {
+        slot.is_tlas = is_tlas;
+        return slot.as_buf;
+    }
+    if (slot.as_buf)
+        slot.as_buf->Release();
+    slot = {device, nullptr, min_bytes, is_tlas};
+    const D3D12_HEAP_PROPERTIES default_heap{D3D12_HEAP_TYPE_DEFAULT};
+    const D3D12_RESOURCE_DESC as_desc{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                      0,
+                                      min_bytes,
+                                      1,
+                                      1,
+                                      1,
+                                      DXGI_FORMAT_UNKNOWN,
+                                      {1, 0},
+                                      D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    using CreateCommittedFn = HRESULT(STDMETHODCALLTYPE *)(
+        void *, const D3D12_HEAP_PROPERTIES *, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC *,
+        D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
+    if (FAILED(original<CreateCommittedFn>(device, 27)(
+            device, &default_heap, D3D12_HEAP_FLAG_NONE, &as_desc,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr,
+            IID_PPV_ARGS(&slot.as_buf))))
+        slot.as_buf = nullptr;
+    return slot.as_buf;
+}
+} // namespace
+
+std::uint64_t resolve_acceleration_structure_gpu_va(ID3D12Device *device, std::uint64_t guest_va) {
+    if (guest_va) {
+        const std::lock_guard lock(rt_as_mutex);
+        if (const auto built = lookup_built_as_locked(guest_va, true))
+            return built;
+    }
+    return empty_tlas_gpu_va(device);
+}
+
 void STDMETHODCALLTYPE ray_tracing_method(void *) {
     if (static std::atomic<bool> shown{false}; !shown.exchange(true)) {
-        std::fprintf(stderr, "[Runtime] the title traces rays, which is not done here: its "
-                             "acceleration structures are not built\n");
+        std::fprintf(stderr, "[Runtime] an unsupported ray-tracing call is ignored\n");
         std::fflush(stderr);
     }
+}
+void STDMETHODCALLTYPE emit_raytracing_postbuild_x(
+    void *self, const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *desc, UINT count,
+    const D3D12_GPU_VIRTUAL_ADDRESS *srcs) {
+    if (srcs)
+        for (UINT i = 0; i < count; ++i)
+            note_acceleration_structure_address(srcs[i]);
+    if (desc && desc->DestBuffer && count) {
+        const auto dst = desc->DestBuffer;
+        std::vector<std::uint64_t> sizes(count, 65536);
+        if (srcs) {
+            const std::lock_guard lock(rt_as_mutex);
+            for (UINT i = 0; i < count; ++i)
+                if (const auto it = built_as_by_guest_va.find(srcs[i]);
+                    it != built_as_by_guest_va.end() && it->second.size_bytes)
+                    sizes[i] = it->second.size_bytes;
+        }
+        when_run(self, [dst, sizes = std::move(sizes)] {
+            for (std::size_t i = 0; i < sizes.size(); ++i) {
+                const auto val = sizes[i];
+                if (title_memory(dst + i * 8, sizeof val, true))
+                    std::memcpy(reinterpret_cast<void *>(dst + i * 8), &val, sizeof val);
+            }
+        });
+    }
+}
+void STDMETHODCALLTYPE build_raytracing_as_x(
+    void *self, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *desc, UINT post_count,
+    const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *post) {
+    if (!desc || !desc->DestAccelerationStructureData)
+        return;
+    const auto dest_guest_va = desc->DestAccelerationStructureData;
+    note_acceleration_structure_address(dest_guest_va);
+
+    auto *const device = d3d12_device.load();
+    UINT64 built_bytes = 65536;
+    ID3D12GraphicsCommandList4 *list4 = nullptr;
+    if (device && device_supports_raytracing(device) &&
+        SUCCEEDED(host_of(self)->QueryInterface(IID_PPV_ARGS(&list4))) && list4) {
+        const CopyingFor copying(self);
+        auto host_inputs = desc->Inputs;
+        host_inputs.Flags &= ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+        std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> host_geoms;
+        bool valid_inputs = true;
+        const bool is_tlas =
+            host_inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+
+        if (!is_tlas) {
+            host_geoms.reserve(host_inputs.NumDescs);
+            for (UINT i = 0; i < host_inputs.NumDescs; ++i) {
+                const auto *const src_g =
+                    host_inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS
+                        ? (host_inputs.ppGeometryDescs ? host_inputs.ppGeometryDescs[i] : nullptr)
+                        : (host_inputs.pGeometryDescs ? &host_inputs.pGeometryDescs[i] : nullptr);
+                if (!src_g) {
+                    valid_inputs = false;
+                    break;
+                }
+                auto g = *src_g;
+                if (g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES) {
+                    if (g.Triangles.Transform3x4) {
+                        g.Triangles.Transform3x4 =
+                            resolve_rt_buffer_va(g.Triangles.Transform3x4, 48);
+                        if (!g.Triangles.Transform3x4 || (g.Triangles.Transform3x4 & 15ull)) {
+                            valid_inputs = false;
+                            break;
+                        }
+                    }
+                    if (g.Triangles.IndexFormat != DXGI_FORMAT_UNKNOWN && g.Triangles.IndexCount) {
+                        const UINT64 ib_bytes =
+                            UINT64{g.Triangles.IndexCount} *
+                            (g.Triangles.IndexFormat == DXGI_FORMAT_R16_UINT ? 2ull : 4ull);
+                        g.Triangles.IndexBuffer =
+                            resolve_rt_buffer_va(g.Triangles.IndexBuffer, ib_bytes);
+                        if (!g.Triangles.IndexBuffer) {
+                            valid_inputs = false;
+                            break;
+                        }
+                    } else {
+                        g.Triangles.IndexBuffer = 0;
+                        g.Triangles.IndexCount = 0;
+                        g.Triangles.IndexFormat = DXGI_FORMAT_UNKNOWN;
+                    }
+                    if (g.Triangles.VertexCount) {
+                        const UINT64 stride =
+                            std::max<UINT64>(g.Triangles.VertexBuffer.StrideInBytes, 4ull);
+                        g.Triangles.VertexBuffer.StartAddress =
+                            resolve_rt_buffer_va(g.Triangles.VertexBuffer.StartAddress,
+                                                 UINT64{g.Triangles.VertexCount} * stride);
+                        if (!g.Triangles.VertexBuffer.StartAddress) {
+                            valid_inputs = false;
+                            break;
+                        }
+                    }
+                } else if (g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS) {
+                    if (g.AABBs.AABBCount) {
+                        const UINT64 stride = std::max<UINT64>(g.AABBs.AABBs.StrideInBytes, 24ull);
+                        g.AABBs.AABBs.StartAddress = resolve_rt_buffer_va(
+                            g.AABBs.AABBs.StartAddress, UINT64{g.AABBs.AABBCount} * stride);
+                        if (!g.AABBs.AABBs.StartAddress) {
+                            valid_inputs = false;
+                            break;
+                        }
+                    }
+                }
+                host_geoms.push_back(g);
+            }
+            host_inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+            host_inputs.pGeometryDescs = host_geoms.data();
+        } else if (host_inputs.NumDescs > 0) {
+            if (!host_inputs.InstanceDescs ||
+                host_inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS) {
+                host_inputs.NumDescs = 0;
+                host_inputs.InstanceDescs = 0;
+            } else {
+                const UINT64 inst_bytes =
+                    UINT64{host_inputs.NumDescs} * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
+                if (readable_bytes(reinterpret_cast<const void *>(host_inputs.InstanceDescs),
+                                   inst_bytes) >= inst_bytes) {
+                    std::vector<D3D12_RAYTRACING_INSTANCE_DESC> insts(host_inputs.NumDescs);
+                    std::memcpy(insts.data(),
+                                reinterpret_cast<const void *>(host_inputs.InstanceDescs),
+                                static_cast<std::size_t>(inst_bytes));
+                    {
+                        const std::lock_guard lock(rt_as_mutex);
+                        for (auto &inst : insts)
+                            inst.AccelerationStructure =
+                                lookup_built_as_locked(inst.AccelerationStructure, false);
+                    }
+                    const auto copied_va = ring_copy(insts.data(), inst_bytes);
+                    if (copied_va) {
+                        host_inputs.InstanceDescs = copied_va;
+                    } else {
+                        host_inputs.NumDescs = 0;
+                        host_inputs.InstanceDescs = 0;
+                    }
+                } else {
+                    host_inputs.NumDescs = 0;
+                    host_inputs.InstanceDescs = 0;
+                }
+            }
+        } else {
+            host_inputs.InstanceDescs = 0;
+        }
+
+        if (valid_inputs) {
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuild{};
+            using PrebuildFn = void(STDMETHODCALLTYPE *)(
+                void *, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *,
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *);
+            original<PrebuildFn>(device, 63)(device, &host_inputs, &prebuild);
+            if (prebuild.ResultDataMaxSizeInBytes) {
+                const std::lock_guard lock(rt_as_mutex);
+                auto *const as_buf = ensure_built_as_locked(
+                    device, dest_guest_va, prebuild.ResultDataMaxSizeInBytes, is_tlas);
+                const auto scratch_va =
+                    allocate_rt_scratch_locked(device, list4, prebuild.ScratchDataSizeInBytes);
+                if (as_buf && scratch_va) {
+                    built_bytes = prebuild.ResultDataMaxSizeInBytes;
+                    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+                    build.DestAccelerationStructureData = as_buf->GetGPUVirtualAddress();
+                    build.Inputs = host_inputs;
+                    build.ScratchAccelerationStructureData = scratch_va;
+                    list4->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+                    D3D12_RESOURCE_BARRIER uav_b{};
+                    uav_b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                    uav_b.UAV.pResource = as_buf;
+                    list4->ResourceBarrier(1, &uav_b);
+                }
+            }
+        }
+        list4->Release();
+    }
+
+    if (post && post_count) {
+        for (UINT i = 0; i < post_count; ++i) {
+            if (const auto dst = post[i].DestBuffer) {
+                when_run(self, [dst, built_bytes] {
+                    if (title_memory(dst, sizeof built_bytes, true))
+                        std::memcpy(reinterpret_cast<void *>(dst), &built_bytes,
+                                    sizeof built_bytes);
+                });
+            }
+        }
+    }
+}
+void STDMETHODCALLTYPE copy_raytracing_as_x(void *self, D3D12_GPU_VIRTUAL_ADDRESS dest,
+                                            D3D12_GPU_VIRTUAL_ADDRESS src, UINT) {
+    note_acceleration_structure_address(dest);
+    note_acceleration_structure_address(src);
+    auto *const device = d3d12_device.load();
+    ID3D12GraphicsCommandList4 *list4 = nullptr;
+    if (!device || !dest || !src || FAILED(host_of(self)->QueryInterface(IID_PPV_ARGS(&list4))) ||
+        !list4)
+        return;
+    {
+        const std::lock_guard lock(rt_as_mutex);
+        const auto sit = built_as_by_guest_va.find(src);
+        if (sit != built_as_by_guest_va.end() && sit->second.as_buf) {
+            const UINT64 sz = sit->second.size_bytes;
+            const bool is_tlas = sit->second.is_tlas;
+            auto *const src_buf = sit->second.as_buf;
+            if (auto *const dst_buf = ensure_built_as_locked(device, dest, sz, is_tlas)) {
+                list4->CopyRaytracingAccelerationStructure(
+                    dst_buf->GetGPUVirtualAddress(), src_buf->GetGPUVirtualAddress(),
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
+                D3D12_RESOURCE_BARRIER uav_b{};
+                uav_b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                uav_b.UAV.pResource = dst_buf;
+                list4->ResourceBarrier(1, &uav_b);
+            }
+        }
+    }
+    list4->Release();
 }
 void when_run(void *self, std::function<void()> work) {
     {
@@ -2904,10 +3591,13 @@ void configure_lists() {
     }
     list_vtable[98] = reinterpret_cast<Slot>(&dispatch_mesh_x);
     list_vtable[127] = reinterpret_cast<Slot>(&dispatch_mesh);
-    for (std::size_t slot = 117; slot <= 121; ++slot)
+    list_vtable[117] = reinterpret_cast<Slot>(&emit_raytracing_postbuild_x);
+    list_vtable[118] = reinterpret_cast<Slot>(&build_raytracing_as_x);
+    list_vtable[119] = reinterpret_cast<Slot>(&copy_raytracing_as_x);
+    for (std::size_t slot = 120; slot <= 121; ++slot)
         list_vtable[slot] = reinterpret_cast<Slot>(&ray_tracing_method);
-    list_vtable[128] = list_vtable[131] = list_vtable[132] =
-        reinterpret_cast<Slot>(&ray_tracing_method);
+    list_vtable[128] = reinterpret_cast<Slot>(&ray_tracing_method);
+    ignore({131, 132});
     list_vtable[130] = reinterpret_cast<Slot>(&flush_pipeline_x);
     list_vtable[135] = reinterpret_cast<Slot>(&write_32_bottom_of_pipe);
     list_vtable[136] = reinterpret_cast<Slot>(&write_64_bottom_of_pipe_2x);
@@ -3004,7 +3694,67 @@ HRESULT STDMETHODCALLTYPE dma_device(void *self, REFIID iid, void **device) {
 HRESULT STDMETHODCALLTYPE dma_reset(void *self, ID3D12CommandAllocator *, ID3D12PipelineState *) {
     auto *const list = static_cast<DmaProxy *>(self);
     list->on_memory.clear();
-    return list->host->Reset(list->allocator, nullptr);
+    list->broken = false;
+    const bool still_inflight =
+        list->inflight_fence && list->inflight_fence->GetCompletedValue() < list->inflight_value;
+    if (!still_inflight) {
+        if (list->allocator)
+            list->allocator->Reset();
+        return list->host->Reset(list->allocator, nullptr);
+    }
+    ID3D12Device *device = nullptr;
+    if (FAILED(list->host->GetDevice(IID_PPV_ARGS(&device))) || !device)
+        return E_FAIL;
+    ID3D12GraphicsCommandList *reused_host = nullptr;
+    ID3D12CommandAllocator *reused_alloc = nullptr;
+    {
+        const std::lock_guard lock(retired_list_mutex);
+        for (auto it = retired_host_lists.begin(); it != retired_host_lists.end(); ++it) {
+            if (it->device == device && it->allocator &&
+                (!it->fence || it->fence->GetCompletedValue() >= it->value)) {
+                reused_host = it->host;
+                reused_alloc = it->allocator;
+                if (it->fence)
+                    it->fence->Release();
+                retired_host_lists.erase(it);
+                break;
+            }
+        }
+        retired_host_lists.push_back({device, D3D12_COMMAND_LIST_TYPE_DIRECT, list->host,
+                                      list->allocator, list->inflight_fence, list->inflight_value});
+        list->inflight_fence = nullptr;
+        list->inflight_value = 0;
+    }
+    if (reused_host && reused_alloc) {
+        reused_alloc->Reset();
+        if (SUCCEEDED(reused_host->Reset(reused_alloc, nullptr))) {
+            list->host = reused_host;
+            list->allocator = reused_alloc;
+            device->Release();
+            return S_OK;
+        }
+        reused_host->Release();
+        reused_alloc->Release();
+    }
+    ID3D12CommandAllocator *new_alloc = nullptr;
+    ID3D12GraphicsCommandList *new_host = nullptr;
+    HRESULT hr =
+        device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&new_alloc));
+    if (SUCCEEDED(hr))
+        hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, new_alloc, nullptr,
+                                       IID_PPV_ARGS(&new_host));
+    device->Release();
+    if (SUCCEEDED(hr) && new_alloc && new_host) {
+        list->allocator = new_alloc;
+        list->host = new_host;
+        return S_OK;
+    }
+    if (new_host)
+        new_host->Release();
+    if (new_alloc)
+        new_alloc->Release();
+    list->broken = true;
+    return hr;
 }
 void STDMETHODCALLTYPE dma_copy_buffer(void *self, ID3D12Resource *target, UINT64 target_offset,
                                        ID3D12Resource *source, UINT64 source_offset, UINT64 bytes) {
@@ -3085,6 +3835,7 @@ HRESULT make_dma_list(ID3D12Device *device, void **list) {
     }
     proxy->vtable = const_cast<Slot *>(dma_vtable.data());
     proxy->references = 1;
+    proxy->is_dma = true;
     const std::lock_guard lock(proxy_mutex);
     list_proxies.insert(proxy);
     *list = proxy;
@@ -3185,4 +3936,9 @@ bool convert_row(DXGI_FORMAT format, const std::uint8_t *source, std::uint8_t *t
     }
 }
 } // namespace impl
+
+std::size_t built_acceleration_structure_count() {
+    const std::lock_guard lock(impl::rt_as_mutex);
+    return impl::built_as_by_guest_va.size();
+}
 } // namespace xv::runtime::modules::d3d12x

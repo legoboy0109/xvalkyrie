@@ -752,6 +752,39 @@ DWORD run_guest(const Start &start) {
 // Threads the title creates itself have no handler of ours around them: this reports
 // their faults the same way before the process ends.
 LONG WINAPI unhandled(EXCEPTION_POINTERS *info) {
+    if (guest && info->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+        info->ExceptionRecord->NumberParameters >= 2 &&
+        info->ExceptionRecord->ExceptionInformation[0] == 1 &&
+        info->ExceptionRecord->ExceptionInformation[1] == 0) {
+        const auto *const ip =
+            static_cast<const std::uint8_t *>(info->ExceptionRecord->ExceptionAddress);
+        if ((is_guest(ip) || module_at(ip)) && ip[0] == 0xc7 && ip[1] == 0x04 && ip[2] == 0x25 &&
+            ip[3] == 0x00 && ip[4] == 0x00 && ip[5] == 0x00 && ip[6] == 0x00) {
+            static std::atomic<int> shown{0};
+            if (shown++ < 16) {
+                std::fprintf(stderr, "[Runtime] skipping guest watchdog trap at %s\n",
+                             detail::guest_location(const_cast<std::uint8_t *>(ip)).c_str());
+                std::fflush(stderr);
+            }
+            const std::size_t step = (ip[11] == 0xcc && ip[12] != 0xcc) ? 12u : 11u;
+            info->ContextRecord->Rip = reinterpret_cast<DWORD64>(ip + step);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+    if (guest && info->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT) {
+        const auto *const ip =
+            static_cast<const std::uint8_t *>(info->ExceptionRecord->ExceptionAddress);
+        if ((is_guest(ip) || module_at(ip)) && ip[0] == 0xcc && ip[1] != 0xcc) {
+            static std::atomic<int> shown{0};
+            if (shown++ < 16) {
+                std::fprintf(stderr, "[Runtime] skipping non-fatal guest debugbreak at %s\n",
+                             detail::guest_location(const_cast<std::uint8_t *>(ip)).c_str());
+                std::fflush(stderr);
+            }
+            info->ContextRecord->Rip = reinterpret_cast<DWORD64>(ip + 1);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
     if (guest) {
         std::fprintf(stderr, "[Runtime] on thread %lu:\n", GetCurrentThreadId());
         report_fault(info);
