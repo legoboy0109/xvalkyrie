@@ -1814,21 +1814,26 @@ HRESULT STDMETHODCALLTYPE create_pipeline_state(ID3D12Device *self,
     }
     // the host driver's blob of it, kept by what the stream is made of
     const auto key = desc == &host ? stream_key(stream) : 0;
-    if (key) {
-        stream.resize(stream.size() + 24);
-        const UINT type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO;
-        std::memcpy(stream.data() + stream.size() - 24, &type, 4);
-        host = {stream.size(), stream.data()};
-    }
-    HRESULT result;
-    {
+    HRESULT result = E_FAIL;
+    if (key && try_load_stream_pso_library(self, key, host, iid, state)) {
+        result = S_OK;
+    } else {
+        if (key) {
+            stream.resize(stream.size() + 24);
+            const UINT type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO;
+            std::memcpy(stream.data() + stream.size() - 24, &type, 4);
+            host = {stream.size(), stream.data()};
+        }
         const HostClock timed{2};
         D3D12_CACHED_PIPELINE_STATE unused{};
         auto &cached = key ? *reinterpret_cast<D3D12_CACHED_PIPELINE_STATE *>(stream.data() +
                                                                               stream.size() - 16)
                            : unused;
-        result = with_driver_blob(
-            key, cached, state, [&] { return original<Create>(self, 47)(self, desc, iid, state); });
+        result = with_driver_blob(key, cached, state, [&] {
+            return original<Create>(self, 47)(self, desc, host_d3d12_iid(iid), state);
+        });
+        if (SUCCEEDED(result) && state && *state && key)
+            store_pso_in_library(self, key, *state);
     }
     if (retry_without_heaps(result, tried_heaps)) {
         if (from_shader)
@@ -2039,7 +2044,9 @@ void make_pipelines() {
             std::fflush(stderr);
         }
         // taken, so that a list that has just found it not made is waiting when told
-        { const std::lock_guard lock(making_mutex); }
+        {
+            const std::lock_guard lock(making_mutex);
+        }
         pipeline_made.notify_all();
         deferred_release(pipeline);
     }
@@ -2055,11 +2062,22 @@ ID3D12PipelineState *list_pipeline(ID3D12PipelineState *state) {
     // where one alone takes a third of a second (the system's memory paged out). The host's
     // driver's blobs, kept (with_driver_blob), make the next run's quick instead.
     static const bool started = [] {
-        unsigned threads = 1;
+        unsigned threads = 2;
         if (const auto *const text = std::getenv("XV_PSO_THREADS"); text && std::atoi(text) > 0)
             threads = static_cast<unsigned>(std::atoi(text));
-        for (unsigned n = 0; n < threads; ++n)
-            std::thread(make_pipelines).detach();
+        for (unsigned n = 0; n < threads; ++n) {
+            HANDLE th = CreateThread(
+                nullptr, 16ull << 20,
+                [](LPVOID) -> DWORD {
+                    make_pipelines();
+                    return 0;
+                },
+                nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+            if (th)
+                CloseHandle(th);
+            else
+                std::thread(make_pipelines).detach();
+        }
         return true;
     }();
     static_cast<void>(started);
@@ -2523,12 +2541,25 @@ std::size_t warm_pipelines(unsigned threads) {
                              static_cast<unsigned long long>(driver_blobs.kept.load()));
         }
     };
-    std::vector<std::thread> workers;
-    for (unsigned n = 1; n < std::max(threads, 1u); ++n)
-        workers.emplace_back(work);
+    std::vector<HANDLE> workers;
+    for (unsigned n = 1; n < std::max(threads, 1u); ++n) {
+        HANDLE th = CreateThread(
+            nullptr, 16ull << 20,
+            [](LPVOID ctx) -> DWORD {
+                (*static_cast<const decltype(work) *>(ctx))();
+                return 0;
+            },
+            const_cast<void *>(static_cast<const void *>(&work)), STACK_SIZE_PARAM_IS_A_RESERVATION,
+            nullptr);
+        if (th)
+            workers.push_back(th);
+    }
     work();
-    for (auto &worker : workers)
-        worker.join();
+    for (HANDLE th : workers) {
+        WaitForSingleObject(th, INFINITE);
+        CloseHandle(th);
+    }
+    flush_pipeline_library();
     device->Release();
     return made;
 }

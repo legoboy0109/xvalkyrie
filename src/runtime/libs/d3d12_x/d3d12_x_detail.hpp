@@ -979,11 +979,22 @@ struct HostClock {
     ~HostClock() { pipeline_times[kind].host += microseconds() - started; }
 };
 struct DriverBlobs {
-    std::atomic<std::uint64_t> given{0}, kept{0}, refused{0};
+    std::atomic<std::uint64_t> given{0}, kept{0}, refused{0}, lib_hits{0}, lib_stored{0};
 };
 extern DriverBlobs driver_blobs;
 std::filesystem::path driver_blob_path(std::uint64_t key);
 HRESULT call_create_pso(HRESULT (*invoke)(void *), void *context);
+bool try_load_graphics_pso_library(ID3D12Device *device, std::uint64_t key,
+                                   const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, REFIID iid,
+                                   void **state);
+bool try_load_compute_pso_library(ID3D12Device *device, std::uint64_t key,
+                                  const D3D12_COMPUTE_PIPELINE_STATE_DESC &desc, REFIID iid,
+                                  void **state);
+bool try_load_stream_pso_library(ID3D12Device *device, std::uint64_t key,
+                                 const D3D12_PIPELINE_STATE_STREAM_DESC &desc, REFIID iid,
+                                 void **state);
+void store_pso_in_library(ID3D12Device *device, std::uint64_t key, void *state);
+std::uint64_t graphics_pipeline_key(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc);
 template <class Create>
 HRESULT with_driver_blob(std::uint64_t key, D3D12_CACHED_PIPELINE_STATE &cached, void **state,
                          Create create) {
@@ -1013,7 +1024,7 @@ HRESULT with_driver_blob(std::uint64_t key, D3D12_CACHED_PIPELINE_STATE &cached,
     const auto started = std::chrono::steady_clock::now();
     const auto result = safe_create();
     if (FAILED(result) || !state || !*state ||
-        std::chrono::steady_clock::now() - started < std::chrono::milliseconds(250))
+        std::chrono::steady_clock::now() - started < std::chrono::milliseconds(15))
         return result;
     ID3D12PipelineState *made = nullptr;
     ID3DBlob *blob = nullptr;

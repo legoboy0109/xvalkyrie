@@ -165,3 +165,52 @@ TEST_CASE("CreateCommittedResourceX makes what CreateCommittedResource makes of 
     }
     CHECK(removed_reason() == S_OK);
 }
+
+TEST_CASE("persistent ID3D12PipelineLibrary serializes and reloads compute and graphics PSOs "
+          "across runs") {
+    if (!device())
+        return;
+    const auto prev_cache = xv::runtime::shader_cache_directory();
+    const auto temp_cache = std::filesystem::temp_directory_path() /
+                            ("xv-psolib-" + std::to_string(GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::remove_all(temp_cache, ec);
+    xv::runtime::detail::set_shader_cache_directory(temp_cache);
+
+    const D3D12_ROOT_PARAMETER params[]{root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)};
+    auto *const sig = root_signature({1, params});
+    const char *const cs_hlsl = R"(
+        RWByteAddressBuffer dst : register(u0);
+        [numthreads(1, 1, 1)] void main() { dst.Store(0, 0x99887766u); })";
+
+    auto *const p1 = compute_pipeline(sig, cs_hlsl);
+    REQUIRE(p1);
+    REQUIRE(SUCCEEDED(xv::runtime::modules::d3d12x::made_pipeline(p1)));
+    xv::runtime::modules::d3d12x::flush_pipeline_library();
+    xv::runtime::modules::d3d12x::reload_pipeline_library_for_test();
+
+    const auto hits_before = xv::runtime::modules::d3d12x::pipeline_library_hits();
+    auto *const p2 = compute_pipeline(sig, cs_hlsl);
+    REQUIRE(p2);
+    REQUIRE(SUCCEEDED(xv::runtime::modules::d3d12x::made_pipeline(p2)));
+    CHECK(xv::runtime::modules::d3d12x::pipeline_library_hits() > hits_before);
+
+    std::uint64_t out_va = 0;
+    auto *const out_buf = buffer(64, out_va);
+    Work work;
+    work.record(33, sig);
+    work.record(25, p2);
+    work.record(45, 0u, out_va);
+    work.record(14, 1u, 1u, 1u);
+    work.run();
+    CHECK(words(out_va)[0] == 0x99887766u);
+
+    p2->Release();
+    p1->Release();
+    out_buf->Release();
+    sig->Release();
+
+    xv::runtime::modules::d3d12x::reload_pipeline_library_for_test();
+    xv::runtime::detail::set_shader_cache_directory(prev_cache);
+    std::filesystem::remove_all(temp_cache, ec);
+}

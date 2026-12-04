@@ -61,5 +61,8 @@ std::uint64_t draws_into_target(ID3D12Resource *target);
 // 32-bit BMP named after `what` in the temporary folder
 void report_picture(const std::uint8_t *data, unsigned pitch, unsigned width, unsigned height,
                     DXGI_FORMAT format, const char *what);
+void flush_pipeline_library();
+void reload_pipeline_library_for_test();
+std::uint64_t pipeline_library_hits();
 } // namespace modules::d3d12x
 } // namespace xv::runtime

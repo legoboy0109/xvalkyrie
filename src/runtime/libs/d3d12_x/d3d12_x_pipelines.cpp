@@ -228,7 +228,20 @@ HRESULT STDMETHODCALLTYPE create_derived_graphics_pipeline(ID3D12Device *self,
         else if (states[i].type == 3)
             desc.SampleMask = states[i].sample_mask;
     ID3D12PipelineState *made_host = nullptr;
-    const auto result = original<Create>(self, 10)(self, &desc, IID_PPV_ARGS(&made_host));
+    desc.CachedPSO = {};
+    const auto pso_key = graphics_pipeline_key(desc);
+    HRESULT result = E_FAIL;
+    if (pso_key && try_load_graphics_pso_library(self, pso_key, desc, IID_PPV_ARGS(&made_host)) &&
+        made_host) {
+        result = S_OK;
+    } else {
+        result =
+            with_driver_blob(pso_key, desc.CachedPSO, reinterpret_cast<void **>(&made_host), [&] {
+                return original<Create>(self, 10)(self, &desc, IID_PPV_ARGS(&made_host));
+            });
+        if (SUCCEEDED(result) && made_host && pso_key)
+            store_pso_in_library(self, pso_key, made_host);
+    }
     if (SUCCEEDED(result) && made_host) {
         void *raw_host = made_host;
         lost_pipeline("derived", &raw_host, desc.pRootSignature);
@@ -288,6 +301,250 @@ HRESULT call_create_pso(HRESULT (*invoke)(void *), void *context) {
         return E_FAIL;
     }
 }
+namespace {
+struct HostPipelineLibrary {
+    ID3D12Device *device = nullptr;
+    ID3D12PipelineLibrary1 *lib1 = nullptr;
+    ID3D12PipelineLibrary *lib = nullptr;
+    std::vector<std::uint8_t> backing;
+    std::filesystem::path cache_root;
+    std::filesystem::path file_path;
+    std::size_t unsaved = 0;
+    ULONGLONG last_flush = 0;
+};
+std::mutex pso_lib_mutex;
+HostPipelineLibrary active_pso_lib;
+std::once_flag pso_lib_exit_hooked;
+
+void flush_pso_lib_locked(bool force) {
+    if (!active_pso_lib.lib || active_pso_lib.file_path.empty() || !active_pso_lib.unsaved)
+        return;
+    const auto now = GetTickCount64();
+    if (!force && (active_pso_lib.unsaved < 24 || now - active_pso_lib.last_flush < 3000))
+        return;
+    const auto sz = active_pso_lib.lib->GetSerializedSize();
+    if (!sz)
+        return;
+    std::vector<char> serialized(sz);
+    if (FAILED(active_pso_lib.lib->Serialize(serialized.data(), serialized.size())))
+        return;
+    std::error_code ec;
+    std::filesystem::create_directories(active_pso_lib.file_path.parent_path(), ec);
+    auto part = active_pso_lib.file_path;
+    part += ".part";
+    if (std::ofstream out(part, std::ios::binary); out) {
+        out.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
+        out.close();
+        std::filesystem::rename(part, active_pso_lib.file_path, ec);
+        if (!ec) {
+            active_pso_lib.unsaved = 0;
+            active_pso_lib.last_flush = now;
+        }
+    }
+}
+
+void close_pso_lib_locked() {
+    flush_pso_lib_locked(true);
+    if (active_pso_lib.lib1)
+        active_pso_lib.lib1->Release();
+    if (active_pso_lib.lib)
+        active_pso_lib.lib->Release();
+    active_pso_lib = {};
+}
+
+HostPipelineLibrary *ensure_pso_lib_locked(ID3D12Device *device) {
+    if (!device)
+        return nullptr;
+    const auto &cache_dir = shader_cache_directory();
+    if (cache_dir.empty())
+        return nullptr;
+    std::call_once(pso_lib_exit_hooked, [] {
+        std::atexit([] {
+            const std::lock_guard lock(pso_lib_mutex);
+            close_pso_lib_locked();
+        });
+    });
+    if (active_pso_lib.device == device && active_pso_lib.lib &&
+        active_pso_lib.cache_root == cache_dir)
+        return &active_pso_lib;
+    close_pso_lib_locked();
+
+    LUID luid{};
+    using GetLuidFn = LUID *(STDMETHODCALLTYPE *)(void *, LUID *);
+    original<GetLuidFn>(device, 43)(device, &luid);
+    char fname[64];
+    std::snprintf(fname, sizeof fname, "pipeline_library_%08lx_%08lx.bin",
+                  static_cast<unsigned long>(luid.HighPart), luid.LowPart);
+    active_pso_lib.device = device;
+    active_pso_lib.cache_root = cache_dir;
+    active_pso_lib.file_path = cache_dir / "driver" / fname;
+    active_pso_lib.last_flush = GetTickCount64();
+
+    if (std::ifstream in(active_pso_lib.file_path, std::ios::binary | std::ios::ate); in) {
+        const auto len = static_cast<std::size_t>(std::max<std::streamoff>(in.tellg(), 0));
+        in.seekg(0);
+        if (len && len <= (12ull << 20)) {
+            active_pso_lib.backing.resize(len);
+            if (!in.read(reinterpret_cast<char *>(active_pso_lib.backing.data()),
+                         static_cast<std::streamsize>(len)))
+                active_pso_lib.backing.clear();
+        } else if (len > (12ull << 20)) {
+            in.close();
+            std::error_code ec;
+            std::filesystem::remove(active_pso_lib.file_path, ec);
+        }
+    }
+
+    using CreateLibFn = HRESULT(STDMETHODCALLTYPE *)(void *, const void *, SIZE_T, REFIID, void **);
+    auto *const create_lib = original<CreateLibFn>(device, 44);
+    HRESULT hr = E_FAIL;
+    if (!active_pso_lib.backing.empty()) {
+        auto open_lib = [&] {
+            return create_lib(device, active_pso_lib.backing.data(), active_pso_lib.backing.size(),
+                              IID_PPV_ARGS(&active_pso_lib.lib));
+        };
+        hr = call_create_pso(
+            +[](void *ctx) { return (*static_cast<decltype(open_lib) *>(ctx))(); }, &open_lib);
+        if (FAILED(hr)) {
+            active_pso_lib.backing.clear();
+            std::error_code ec;
+            std::filesystem::remove(active_pso_lib.file_path, ec);
+        }
+    }
+    if (!active_pso_lib.lib)
+        hr = create_lib(device, nullptr, 0, IID_PPV_ARGS(&active_pso_lib.lib));
+    if (FAILED(hr) || !active_pso_lib.lib) {
+        active_pso_lib.lib = nullptr;
+        return nullptr;
+    }
+    active_pso_lib.lib->QueryInterface(IID_PPV_ARGS(&active_pso_lib.lib1));
+    return &active_pso_lib;
+}
+
+void format_pso_name(std::uint64_t key, wchar_t (&out)[24]) {
+    std::swprintf(out, std::size(out), L"%016llx", static_cast<unsigned long long>(key));
+}
+} // namespace
+
+std::uint64_t graphics_pipeline_key(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc) {
+    const auto sig = signature_key(desc.pRootSignature);
+    if (!sig || desc.StreamOutput.NumEntries || desc.StreamOutput.NumStrides)
+        return 0;
+    std::uint64_t key = bytes_key(&sig, sizeof sig);
+    for (const auto *sh : {&desc.VS, &desc.PS, &desc.DS, &desc.HS, &desc.GS}) {
+        key = bytes_key(&sh->BytecodeLength, sizeof sh->BytecodeLength, key);
+        if (sh->pShaderBytecode && sh->BytecodeLength)
+            key = bytes_key(sh->pShaderBytecode, sh->BytecodeLength, key);
+    }
+    key = bytes_key(&desc.BlendState, sizeof desc.BlendState, key);
+    key = bytes_key(&desc.SampleMask, sizeof desc.SampleMask, key);
+    key = bytes_key(&desc.RasterizerState, sizeof desc.RasterizerState, key);
+    key = bytes_key(&desc.DepthStencilState, sizeof desc.DepthStencilState, key);
+    key = bytes_key(&desc.InputLayout.NumElements, sizeof desc.InputLayout.NumElements, key);
+    for (UINT i = 0; i < desc.InputLayout.NumElements && desc.InputLayout.pInputElementDescs; ++i) {
+        auto el = desc.InputLayout.pInputElementDescs[i];
+        const char *const sname = el.SemanticName ? el.SemanticName : "";
+        key = bytes_key(sname, std::strlen(sname), key);
+        el.SemanticName = nullptr;
+        key = bytes_key(&el, sizeof el, key);
+    }
+    key = bytes_key(&desc.IBStripCutValue, sizeof desc.IBStripCutValue, key);
+    key = bytes_key(&desc.PrimitiveTopologyType, sizeof desc.PrimitiveTopologyType, key);
+    key = bytes_key(&desc.NumRenderTargets, sizeof desc.NumRenderTargets, key);
+    key = bytes_key(desc.RTVFormats, sizeof desc.RTVFormats, key);
+    key = bytes_key(&desc.DSVFormat, sizeof desc.DSVFormat, key);
+    key = bytes_key(&desc.SampleDesc, sizeof desc.SampleDesc, key);
+    return key;
+}
+
+bool try_load_graphics_pso_library(ID3D12Device *device, std::uint64_t key,
+                                   const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, REFIID iid,
+                                   void **state) {
+    if (!key || !state)
+        return false;
+    const std::lock_guard lock(pso_lib_mutex);
+    auto *const pl = ensure_pso_lib_locked(device);
+    if (!pl || !pl->lib)
+        return false;
+    wchar_t name[24];
+    format_pso_name(key, name);
+    auto load = [&] {
+        return pl->lib->LoadGraphicsPipeline(name, &desc, host_d3d12_iid(iid), state);
+    };
+    if (SUCCEEDED(call_create_pso(
+            +[](void *ctx) { return (*static_cast<decltype(load) *>(ctx))(); }, &load)) &&
+        *state) {
+        ++driver_blobs.lib_hits;
+        return true;
+    }
+    return false;
+}
+
+bool try_load_compute_pso_library(ID3D12Device *device, std::uint64_t key,
+                                  const D3D12_COMPUTE_PIPELINE_STATE_DESC &desc, REFIID iid,
+                                  void **state) {
+    if (!key || !state)
+        return false;
+    const std::lock_guard lock(pso_lib_mutex);
+    auto *const pl = ensure_pso_lib_locked(device);
+    if (!pl || !pl->lib)
+        return false;
+    wchar_t name[24];
+    format_pso_name(key, name);
+    auto load = [&] {
+        return pl->lib->LoadComputePipeline(name, &desc, host_d3d12_iid(iid), state);
+    };
+    if (SUCCEEDED(call_create_pso(
+            +[](void *ctx) { return (*static_cast<decltype(load) *>(ctx))(); }, &load)) &&
+        *state) {
+        ++driver_blobs.lib_hits;
+        return true;
+    }
+    return false;
+}
+
+bool try_load_stream_pso_library(ID3D12Device *device, std::uint64_t key,
+                                 const D3D12_PIPELINE_STATE_STREAM_DESC &desc, REFIID iid,
+                                 void **state) {
+    if (!key || !state)
+        return false;
+    const std::lock_guard lock(pso_lib_mutex);
+    auto *const pl = ensure_pso_lib_locked(device);
+    if (!pl || !pl->lib1)
+        return false;
+    wchar_t name[24];
+    format_pso_name(key, name);
+    auto load = [&] { return pl->lib1->LoadPipeline(name, &desc, host_d3d12_iid(iid), state); };
+    if (SUCCEEDED(call_create_pso(
+            +[](void *ctx) { return (*static_cast<decltype(load) *>(ctx))(); }, &load)) &&
+        *state) {
+        ++driver_blobs.lib_hits;
+        return true;
+    }
+    return false;
+}
+
+void store_pso_in_library(ID3D12Device *device, std::uint64_t key, void *state) {
+    if (!key || !state)
+        return;
+    ID3D12PipelineState *pso = nullptr;
+    if (FAILED(static_cast<IUnknown *>(state)->QueryInterface(IID_PPV_ARGS(&pso))) || !pso)
+        return;
+    {
+        const std::lock_guard lock(pso_lib_mutex);
+        if (auto *const pl = ensure_pso_lib_locked(device);
+            pl && pl->lib && pl->lib->GetSerializedSize() < (12ull << 20)) {
+            wchar_t name[24];
+            format_pso_name(key, name);
+            if (SUCCEEDED(pl->lib->StorePipeline(name, pso))) {
+                ++pl->unsaved;
+                ++driver_blobs.lib_stored;
+                flush_pso_lib_locked(false);
+            }
+        }
+    }
+    pso->Release();
+}
 HRESULT STDMETHODCALLTYPE create_graphics_pipeline(ID3D12Device *self,
                                                    const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,
                                                    REFIID iid, void **state) {
@@ -302,6 +559,7 @@ HRESULT STDMETHODCALLTYPE create_graphics_pipeline(ID3D12Device *self,
     std::vector<modules::PackedInput> packed;
     if (desc) {
         host = *desc;
+        host.CachedPSO = {};
         host.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
         host.DSVFormat = host_format(host.DSVFormat);
         for (auto &target : host.RTVFormats)
@@ -360,10 +618,20 @@ HRESULT STDMETHODCALLTYPE create_graphics_pipeline(ID3D12Device *self,
     const bool rectangles = desc && desc->PrimitiveTopologyType == rectangle_type;
     const auto cull = host.RasterizerState.CullMode;
     const bool cornered = rectangles && rectangle_pipeline(host);
-    HRESULT result;
+    HRESULT result = E_FAIL;
+    const auto pso_key = desc ? graphics_pipeline_key(host) : 0;
+    bool loaded_from_lib = false;
     {
         const HostClock timed{0};
-        result = original<Create>(self, 10)(self, desc ? &host : nullptr, iid, state);
+        if (pso_key && try_load_graphics_pso_library(self, pso_key, host, iid, state)) {
+            result = S_OK;
+            loaded_from_lib = true;
+        } else {
+            result = with_driver_blob(pso_key, host.CachedPSO, state, [&] {
+                return original<Create>(self, 10)(self, desc ? &host : nullptr, host_d3d12_iid(iid),
+                                                  state);
+            });
+        }
     }
     // the host's compiler may lay the shader's inputs out another way than the title's
     // vertex shader its outputs: the pipeline is then made without it
@@ -382,7 +650,8 @@ HRESULT STDMETHODCALLTYPE create_graphics_pipeline(ID3D12Device *self,
         heap_shaders_refused = false;
         return result;
     }
-    if (SUCCEEDED(result) && state && *state && desc &&
+    bool standin_used = false;
+    if (!loaded_from_lib && SUCCEEDED(result) && state && *state && desc &&
         faults_when_set(self, static_cast<ID3D12PipelineState *>(*state), host.pRootSignature,
                         true)) {
         const auto vs = modules::empty_vertex_shader();
@@ -398,9 +667,12 @@ HRESULT STDMETHODCALLTYPE create_graphics_pipeline(ID3D12Device *self,
             host.DS = {};
             host.InputLayout = {};
             uses.reset();
+            standin_used = true;
             result = original<Create>(self, 10)(self, &host, host_d3d12_iid(iid), state);
         }
     }
+    if (!loaded_from_lib && !standin_used && SUCCEEDED(result) && state && *state && pso_key)
+        store_pso_in_library(self, pso_key, *state);
     if (SUCCEEDED(result) && state)
         lost_pipeline(from_shader ? "graphics, signature from its shaders" : "graphics", state,
                       host.pRootSignature);
@@ -542,6 +814,7 @@ HRESULT STDMETHODCALLTYPE create_compute_pipeline(ID3D12Device *self,
     bool made = false;
     if (desc) {
         host = *desc;
+        host.CachedPSO = {};
         host.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
         heaps = heap_compute_shader(self, desc->CS);
         modules::use_heap_shaders(heaps);
@@ -561,24 +834,42 @@ HRESULT STDMETHODCALLTYPE create_compute_pipeline(ID3D12Device *self,
     bool emptied = false;
     const auto empty = [&] {
         const auto shader = modules::empty_compute_shader();
-        if (shader.empty() || from_shader || !desc || !desc->CS.pShaderBytecode)
+        if (shader.empty() || !desc || !desc->CS.pShaderBytecode)
+            return false;
+        if (!host.pRootSignature)
+            host.pRootSignature = from_shader = shader_root_signature(self, false, {desc->CS});
+        if (!host.pRootSignature)
             return false;
         host.CS = {shader.data(), shader.size()};
         return emptied = true;
     };
-    if (desc &&
-        (ends_host_driver(desc->CS) || bvh_pipeline || (!made && console_driver_program(desc->CS))))
+    if (desc && (ends_host_driver(desc->CS) || bvh_pipeline ||
+                 (!made && (console_driver_program(desc->CS) ||
+                            modules::console_only_shader(
+                                {static_cast<const std::uint8_t *>(desc->CS.pShaderBytecode),
+                                 desc->CS.BytecodeLength})))))
         empty();
-    HRESULT result;
+    HRESULT result = E_FAIL;
+    std::uint64_t pso_key = 0;
+    bool loaded_from_lib = false;
     {
         const HostClock timed{1};
         const auto signature = desc && !emptied ? signature_key(host.pRootSignature) : 0;
-        result = with_driver_blob(
-            signature ? bytes_key(host.CS.pShaderBytecode, host.CS.BytecodeLength, signature) : 0,
-            host.CachedPSO, state,
-            [&] { return original<Create>(self, 11)(self, desc ? &host : nullptr, iid, state); });
+        pso_key =
+            signature ? bytes_key(host.CS.pShaderBytecode, host.CS.BytecodeLength, signature) : 0;
+        if (pso_key && try_load_compute_pso_library(self, pso_key, host, iid, state)) {
+            result = S_OK;
+            loaded_from_lib = true;
+        } else {
+            result = with_driver_blob(pso_key, host.CachedPSO, state, [&] {
+                return original<Create>(self, 11)(self, desc ? &host : nullptr, host_d3d12_iid(iid),
+                                                  state);
+            });
+        }
     }
     if (retry_without_heaps(result, heaps)) {
+        if (from_shader)
+            from_shader->Release();
         heap_shaders_refused = true;
         result = create_compute_pipeline(self, desc, iid, state);
         heap_shaders_refused = false;
@@ -587,19 +878,23 @@ HRESULT STDMETHODCALLTYPE create_compute_pipeline(ID3D12Device *self,
     if (FAILED(result) && !emptied && desc && host.CS.pShaderBytecode == desc->CS.pShaderBytecode &&
         empty())
         result = original<Create>(self, 11)(self, &host, iid, state);
-    if (SUCCEEDED(result) && state && *state && !emptied &&
+    if (!loaded_from_lib && SUCCEEDED(result) && state && *state && !emptied && !made &&
         faults_when_set(self, static_cast<ID3D12PipelineState *>(*state), host.pRootSignature) &&
         empty()) {
         static_cast<IUnknown *>(*state)->Release();
         *state = nullptr;
         result = original<Create>(self, 11)(self, &host, iid, state);
     }
+    if (!loaded_from_lib && !emptied && SUCCEEDED(result) && state && *state && pso_key)
+        store_pso_in_library(self, pso_key, *state);
     if (SUCCEEDED(result) && state)
         lost_pipeline("compute", state, host.pRootSignature);
-    if (SUCCEEDED(result) && state && *state && uses) {
+    if (SUCCEEDED(result) && state && *state && uses && !emptied) {
         const std::lock_guard lock(kept_mutex);
         heap_pipelines[*state] = uses;
     }
+    if (from_shader)
+        from_shader->Release();
     if (emptied) {
         std::fprintf(stderr,
                      "[Runtime] a compute shader of %zu bytes that the host's driver cannot "
@@ -1099,4 +1394,14 @@ void report_messages() {
     std::fflush(stderr);
 }
 } // namespace impl
+
+void flush_pipeline_library() {
+    const std::lock_guard lock(impl::pso_lib_mutex);
+    impl::flush_pso_lib_locked(true);
+}
+void reload_pipeline_library_for_test() {
+    const std::lock_guard lock(impl::pso_lib_mutex);
+    impl::close_pso_lib_locked();
+}
+std::uint64_t pipeline_library_hits() { return impl::driver_blobs.lib_hits.load(); }
 } // namespace xv::runtime::modules::d3d12x
