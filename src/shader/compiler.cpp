@@ -195,13 +195,16 @@ CompileResult compile_with_dxc(const CompileRequest &request, bool allow_system_
 
     const bool spirv = request.format == BytecodeFormat::spirv;
     const bool heaps = request.source.find("DescriptorHeap[") != std::string_view::npos;
+    const bool needs_sm66 =
+        heaps || request.source.find("RayQuery") != std::string_view::npos ||
+        request.source.find("RaytracingAccelerationStructure") != std::string_view::npos;
     const std::wstring entry_wide(request.entry_point,
                                   request.entry_point + std::strlen(request.entry_point));
     std::vector<const wchar_t *> args = {
         L"-E",
         entry_wide.c_str(),
         L"-T",
-        dxc_profile(request.stage, heaps, spirv),
+        dxc_profile(request.stage, needs_sm66, spirv),
         L"-HV",
         L"2018",
         request.source.size() > (request.format == BytecodeFormat::dxil ? 100'000u : 200'000u)
@@ -664,7 +667,9 @@ compile_hlsl_timed(const CompileRequest &request,
     const std::string owned_name(request.source_name ? request.source_name : "console shader");
     CompileRequest async_req = request;
 
-    std::thread([job, async_req, owned_source, owned_entry, owned_name, on_late_finish]() mutable {
+    const int wait_seconds = owned_source.size() > 500'000 ? std::max(seconds, 120) : seconds;
+    auto run_job = [job, async_req, owned_source, owned_entry, owned_name,
+                    on_late_finish]() mutable {
         async_req.source = owned_source;
         async_req.entry_point = owned_entry.c_str();
         async_req.source_name = owned_name.c_str();
@@ -675,10 +680,28 @@ compile_hlsl_timed(const CompileRequest &request,
         job->bytes = std::move(res.bytecode);
         job->done = true;
         job->finished.notify_all();
-    }).detach();
+    };
+#ifdef _WIN32
+    auto *const heap_fn = new decltype(run_job)(std::move(run_job));
+    if (HANDLE h = CreateThread(
+            nullptr, 16ull << 20,
+            +[](LPVOID param) -> DWORD {
+                std::unique_ptr<decltype(run_job)> fn(static_cast<decltype(run_job) *>(param));
+                (*fn)();
+                return 0;
+            },
+            heap_fn, 0, nullptr)) {
+        CloseHandle(h);
+    } else {
+        std::unique_ptr<decltype(run_job)> fn(heap_fn);
+        std::thread(std::move(*fn)).detach();
+    }
+#else
+    std::thread(std::move(run_job)).detach();
+#endif
 
     std::unique_lock lock(job->mutex);
-    if (job->finished.wait_for(lock, std::chrono::seconds(seconds), [&] { return job->done; }))
+    if (job->finished.wait_for(lock, std::chrono::seconds(wait_seconds), [&] { return job->done; }))
         return std::move(job->bytes);
     job->abandoned = true;
     static std::atomic<int> shown{0};
@@ -686,7 +709,7 @@ compile_hlsl_timed(const CompileRequest &request,
         std::fprintf(stderr,
                      "[Runtime] the host's compiler has had %d s for a console shader of %zu "
                      "characters: it draws nothing in this run%s\n",
-                     seconds, owned_source.size(),
+                     wait_seconds, owned_source.size(),
                      on_late_finish ? ", and is kept for the next" : "");
     return {};
 }

@@ -659,3 +659,77 @@ TEST_CASE("an ACCC FSPX compute container and offsetted root descriptor s_load_d
     CHECK(source->find("RWByteAddressBuffer u0_0") != std::string::npos);
     CHECK(console_shader_errors(ShaderStage::compute, *source).empty());
 }
+
+TEST_CASE("RDNA2 global_load instructions read embedded code_data tables without clobbering "
+          "adjacent vector pointer offsets") {
+    // s_getpc_b64 s[4:5]; s_add_u32 s4, s4, 32; v_add_co_u32 v2, s6, v0, s4;
+    // v_add_co_u32 v4, s6, v0, s4; global_load_dword v2, v[2:3], off;
+    // global_load_ushort v4, v[4:5], off; s_endpgm; <4 embedded constant words>
+    const std::vector<std::uint32_t> code = {
+        0xbe841f00u,              // s_getpc_b64 s[4:5]
+        0x8004ff04u, 0x00000028u, // s_add_u32 s4, s4, 40
+        0xd70f0602u, 0x00000900u, // v_add_co_u32 v2, s6, v0, s4
+        0xd70f0604u, 0x00000900u, // v_add_co_u32 v4, s6, v0, s4
+        0xdc308000u, 0x027d0002u, // global_load_dword v2, v[2:3], off
+        0xdc288002u, 0x047d0004u, // global_load_ushort v4, v[4:5], off offset:2
+        end_program,              // s_endpgm
+        0x11223344u, 0x55667788u, 0xaabbccddu, 0xeeff0011u,
+    };
+    std::string source;
+    const auto why = console_shader_probe(code, true, &source);
+    INFO(why);
+    INFO(source);
+    REQUIRE(why.empty());
+    CHECK(source.find("code_word(") != std::string::npos);
+}
+
+TEST_CASE("RDNA2 image_bvh64_intersect_ray and cubemap SampleGrad translate and compile") {
+    // 1) image_bvh64_intersect_ray_a16 v[4:7], [v4, v5, ...], s[0:3] dmask:0xf r128 a16
+    const auto bvh_src = translated({
+        0x7e080284u, // v_mov_b32 v4, 4 (box node)
+        0xf19c9f07u,
+        0x00000404u,
+        0x08070605u,
+        0x0c0b0a09u,
+        0x000f0e0du,
+    });
+    CHECK(bvh_src.find("0xffffffffu") != std::string::npos);
+    CHECK(bvh_src.find("0x7f7fffffu") != std::string::npos);
+
+    // 2) Cubemap sampled with 2D face-plane gradients (image_sample_d dim=cube [3], dmask=0xf):
+    // 2 ddx floats (v1, v2) + 2 ddy floats (v3, v4) + 3 place floats (v5, v6, v7)
+    const auto cube_src = pixel_translated({
+        0x7e0202f2u, 0x7e0402f2u, 0x7e0602f2u, 0x7e0802f2u, 0x7e0a02f2u, 0x7e0c02f2u, 0x7e0e0280u,
+        0xf08c0f18u, 0x00c31801u, // image_sample_d v[24:27], v[1:7], s[12:19], s[24:27] dim=cube
+        0xf800180fu, 0x1b1a1918u, // exp mrt0, v24, v25, v26, v27 done
+    });
+    CHECK(cube_src.find("cube_gradient(") != std::string::npos);
+    CHECK(cube_src.find(".SampleGrad(") != std::string::npos);
+
+    // 3) Long PC-relative s_getpc_b64 + s_add_u32 + s_addc_u32 + s_setpc_b64 branch
+    const std::vector<std::uint32_t> long_branch = {
+        0xbe801f00u,              // s_getpc_b64 s[0:1] (PC = word 1 = 4 bytes)
+        0x8000ff00u, 0x00000014u, // s_add_u32 s0, s0, 20 -> target = word 6 (s_endpgm)
+        0x82018001u,              // s_addc_u32 s1, s1, 0
+        0xbe802000u,              // s_setpc_b64 s[0:1]
+        0x00000000u,              // skipped word 5
+        end_program,              // word 6: s_endpgm
+    };
+    std::string lb_src;
+    CHECK(console_shader_probe(long_branch, true, &lb_src).empty());
+
+    // 4) RDNA2 VOP3P + VOP2 packed dot-product ops (FFX FSR4: v_dot4_i32_i8, v_dot4_u32_u8,
+    // v_dot2_f32_f16, v_dot4c_i32_i8, v_dot2c_f32_f16)
+    constexpr std::uint32_t vop3p_v1_v2_v3 = 0x101u | (0x102u << 9) | (0x103u << 18);
+    const std::vector<std::uint32_t> dot_ops = {
+        0x7e020281u, 0x7e040282u,    0x7e060283u, // v1=1, v2=2, v3=3
+        0xcc164004u, vop3p_v1_v2_v3,              // v_dot4_i32_i8 v4, v1, v2, v3
+        0xcc174005u, vop3p_v1_v2_v3,              // v_dot4_u32_u8 v5, v1, v2, v3
+        0xcc134006u, vop3p_v1_v2_v3,              // v_dot2_f32_f16 v6, v1, v2, v3
+        0x1a0804ffu, 0x01020304u,                 // v_dot4c_i32_i8 v4, 0x01020304, v2
+        0x040c0481u,                              // v_dot2c_f32_f16 v6, 1, v2
+        end_program,
+    };
+    std::string dot_src;
+    CHECK(console_shader_probe(dot_ops, true, &dot_src).empty());
+}

@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -37,7 +38,7 @@ namespace xv::runtime::modules {
 namespace {
 std::filesystem::path cache_folder;
 // Bumped whenever what is made for a shader changes: the cache keeps one file per version.
-constexpr int translator_version = 34;
+constexpr int translator_version = 38;
 
 using Bytes = std::span<const std::uint8_t>;
 std::uint32_t word(Bytes bytes, std::size_t at) {
@@ -66,12 +67,15 @@ Bytes part(Bytes container, const char *name) {
 // Inflate (RFC 1951) of a zlib stream (RFC 1950), which is how the code is stored
 class Inflate {
   public:
-    explicit Inflate(Bytes input) : in_(input) {}
+    explicit Inflate(Bytes input, std::size_t limit = ~std::size_t{0})
+        : in_(input), limit_(std::min<std::size_t>(limit, 64u << 20)) {}
     bool run(std::vector<std::uint8_t> &out) {
         if (in_.size() < 2 || (in_[0] & 0x0f) != 8)
             return false;
+        if (limit_ < (64u << 20) && out.capacity() < limit_)
+            out.reserve(limit_);
         at_ = 2;
-        for (bool last = false; !last;) {
+        for (bool last = false; !last && out.size() < limit_;) {
             last = bits(1);
             const auto type = bits(2);
             if (type == 0) {
@@ -82,7 +86,8 @@ class Inflate {
                 at_ += 4;
                 if (at_ + length > in_.size())
                     return false;
-                out.insert(out.end(), in_.begin() + at_, in_.begin() + at_ + length);
+                const auto take = std::min(length, limit_ - out.size());
+                out.insert(out.end(), in_.begin() + at_, in_.begin() + at_ + take);
                 at_ += length;
             } else if (type == 1) {
                 fixed();
@@ -205,7 +210,7 @@ class Inflate {
         static constexpr std::uint8_t distance_extra[30] = {0, 0, 0,  0,  1,  1,  2,  2,  3,  3,
                                                             4, 4, 5,  5,  6,  6,  7,  7,  8,  8,
                                                             9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
-        for (;;) {
+        for (; out.size() < limit_;) {
             const int symbol = decode(literals_);
             if (symbol < 0 || failed_)
                 return false;
@@ -224,12 +229,15 @@ class Inflate {
                 const std::size_t distance = distance_base[code] + bits(distance_extra[code]);
                 if (distance > out.size())
                     return false;
-                for (std::size_t i = 0; i < length; ++i)
+                const auto take = std::min(length, limit_ - out.size());
+                for (std::size_t i = 0; i < take; ++i)
                     out.push_back(out[out.size() - distance]);
             }
         }
+        return true;
     }
     Bytes in_;
+    std::size_t limit_ = 64u << 20;
     std::size_t at_ = 0;
     std::uint32_t hold_ = 0;
     int count_ = 0;
@@ -692,14 +700,18 @@ void write_file(const std::filesystem::path &path, Bytes bytes) {
 
 std::mutex mutex;
 std::condition_variable made_one;
-std::map<std::string, std::vector<std::uint8_t>> made; // by cache name; never erased
-std::set<std::string> making;                          // by cache name, on some thread
+std::map<std::string, std::vector<std::uint8_t>> made; // by cache name; bounded
+std::deque<std::vector<std::uint8_t>> recent_large;
+std::size_t made_bytes = 0;
+std::set<std::string> making; // by cache name, on some thread
 std::atomic<unsigned> translated{0}, stood_in{0};
 // XV_D3D_LOST: how each shader came to be, by its hash and stage
 std::map<std::string, std::string> notes;
 } // namespace
 
-bool inflate_zlib(Bytes stream, std::vector<std::uint8_t> &out) { return Inflate(stream).run(out); }
+bool inflate_zlib(Bytes stream, std::vector<std::uint8_t> &out, std::size_t max_bytes) {
+    return Inflate(stream, max_bytes).run(out);
+}
 
 bool console_only_shader(Bytes container);
 std::span<const std::uint8_t> rectangle_shader(Bytes vertex, bool sm50, BytecodeFormat format) {
@@ -1393,6 +1405,13 @@ std::span<const std::uint8_t> make_host_shader(ShaderStage stage, Bytes containe
     notes.try_emplace(hash + "-" + letter + (heap_shaders ? "h" : ""), "translated");
     making.erase(name);
     made_one.notify_all();
+    if (!folder.empty() && (shader.size() > 131072 || made_bytes + shader.size() > (24ull << 20))) {
+        if (recent_large.size() >= 16)
+            recent_large.pop_front();
+        recent_large.push_back(std::move(shader));
+        return recent_large.back();
+    }
+    made_bytes += shader.size();
     return made.emplace(name, std::move(shader)).first->second;
 }
 } // namespace
@@ -1544,7 +1563,7 @@ std::shared_ptr<Precompile> precompile_shaders(const std::filesystem::path &cach
         shared->left = count;
         for (unsigned n = 0; n < count; ++n)
             std::thread([work, shared, cache, folder] {
-            // what the title asks for meanwhile goes first, if it was let start
+        // what the title asks for meanwhile goes first, if it was let start
 #ifdef _WIN32
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 #endif

@@ -4,6 +4,7 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <memory>
 #include <set>
@@ -224,7 +225,8 @@ struct Known {
         lanes,
         memory,
         streams, // the address of the vertex streams' buffer descriptors (a cached program)
-        stream   // a word of one of those descriptors; value: which stream
+        stream,  // a word of one of those descriptors; value: which stream
+        bvh      // an acceleration-structure address extracted from a BVH descriptor
     } kind = nothing;
     std::uint32_t value = 0;            // the constant; the root parameter of the others
     std::uint32_t offset = 0, part = 0; // a descriptor: its byte offset in the table, and
@@ -276,10 +278,21 @@ Known join(const Known &a, const Known &b) {
         one.maybe = true;
         return one;
     }
+    if ((a.kind == Known::code || b.kind == Known::code) &&
+        (a.kind == Known::code || a.kind == Known::nothing) &&
+        (b.kind == Known::code || b.kind == Known::nothing))
+        return {Known::code};
+    if ((a.kind == Known::bvh || b.kind == Known::bvh) &&
+        (a.kind == Known::bvh || a.kind == Known::nothing) &&
+        (b.kind == Known::bvh || b.kind == Known::nothing))
+        return {Known::bvh};
     return a == b ? a : Known{};
 }
-// the scalar registers, then the places a shader keeps scalars in lanes of vector registers
-constexpr std::size_t known_slots = 128 + 96;
+// the scalar registers, the places a shader keeps scalars in lanes of vector registers,
+// and the vector registers whose 32-bit offsets came from a known pointer base
+constexpr std::size_t spill_slots = 96;
+constexpr std::size_t vector_slot_base = 128 + spill_slots;
+constexpr std::size_t known_slots = vector_slot_base + 256;
 using State = std::array<Known, known_slots>;
 struct Resource {
     std::uint32_t type = 0, reg = 0, space = 0; // type as a Range's
@@ -671,8 +684,47 @@ class Translator {
         while (!work.empty()) {
             auto at = work.back();
             work.pop_back();
+            std::uint32_t pc_reg = ~0u, pc_word = 0;
+            std::int32_t pc_delta = 0;
+            bool has_pc_delta = false;
             while (at < code_.size() && !found.count(at)) {
-                const auto ins = decode_at(at);
+                auto ins = decode_at(at);
+                if (ins.name == "s_getpc_b64") {
+                    pc_reg = (ins.w0 >> 16) & 0x7f;
+                    pc_word = at + ins.words;
+                    pc_delta = 0;
+                    has_pc_delta = false;
+                } else if ((ins.name == "s_add_u32" || ins.name == "s_add_i32") &&
+                           ((ins.w0 >> 16) & 0x7f) == pc_reg) {
+                    const auto s0 = ins.w0 & 0xff, s1 = (ins.w0 >> 8) & 0xff;
+                    const auto c0 = constant_of(s0, ins.literal), c1 = constant_of(s1, ins.literal);
+                    if (s0 == pc_reg && c1 && static_cast<std::int32_t>(*c1) > 0) {
+                        pc_delta = static_cast<std::int32_t>(*c1);
+                        has_pc_delta = true;
+                    } else if (s1 == pc_reg && c0 && static_cast<std::int32_t>(*c0) > 0) {
+                        pc_delta = static_cast<std::int32_t>(*c0);
+                        has_pc_delta = true;
+                    } else {
+                        pc_reg = ~0u;
+                    }
+                } else if (ins.name == "s_setpc_b64" && (ins.w0 & 0xff) == pc_reg && has_pc_delta &&
+                           (pc_delta % 4) == 0) {
+                    const auto target_signed = static_cast<std::int64_t>(pc_word) + pc_delta / 4;
+                    if (target_signed >= 0 &&
+                        static_cast<std::uint64_t>(target_signed) < code_.size()) {
+                        ins.format = F::sopp;
+                        ins.name = "s_branch";
+                        ins.modifier = 0x77777777u;
+                        ins.literal = static_cast<std::uint32_t>(target_signed);
+                    }
+                } else if (ins.name != "s_addc_u32" || ((ins.w0 >> 16) & 0x7f) != pc_reg + 1) {
+                    if (ins.format == F::sop1 || ins.format == F::sop2 || ins.format == F::sopk ||
+                        ins.format == F::smem) {
+                        const auto d = (ins.w0 >> 16) & 0x7f;
+                        if (d == pc_reg || d == pc_reg + 1)
+                            pc_reg = ~0u;
+                    }
+                }
                 found.emplace(at, ins);
                 if (ins.name == "s_endpgm" || ins.name == "s_code_end")
                     break;
@@ -1000,6 +1052,8 @@ class Translator {
         return ins.format == F::sopp && (ins.name == "s_branch" || starts(ins.name, "s_cbranch"));
     }
     std::uint32_t target_of(const Ins &ins) {
+        if (ins.modifier == 0x77777777u)
+            return ins.literal;
         return ins.at + 1 + static_cast<std::int16_t>(ins.w0 & 0xffff);
     }
     void find_blocks() {
@@ -1138,7 +1192,14 @@ class Translator {
                 return "0u";
             // what a cached program computes from a descriptor's words goes back into
             // them (see track), and is nothing here
-            if (known.kind == Known::descriptor && shader_.heaps && known.part != 0)
+            if (known.kind == Known::descriptor && shader_.heaps &&
+                (known.part != 0 || ins.name == "s_and_b32" || ins.name == "s_and_b64" ||
+                 ins.name == "s_or_b64" || starts(ins.name, "s_lshl_") ||
+                 starts(ins.name, "s_lshr_") || ins.name == "v_lshl_b64" ||
+                 ins.name == "v_lshr_b64" || ins.name == "v_lshlrev_b64" ||
+                 ins.name == "v_lshrrev_b64" || ins.name == "v_and_b32" ||
+                 ins.name == "v_mov_b32" || ins.name == "s_mov_b32" || ins.name == "s_mov_b64" ||
+                 starts(ins.name, "v_cmp_") || starts(ins.name, "s_cmp_")))
                 return "0u";
             if (known.kind == Known::descriptor)
                 return descriptor_word(source);
@@ -1225,15 +1286,18 @@ class Translator {
     void analyse() {
         entry_.assign(blocks_.size(), State{});
         std::vector<bool> reached(blocks_.size(), false);
+        std::vector<bool> queued(blocks_.size(), false);
         entry_[0] = known_;
         reached[0] = true;
-        std::vector<std::size_t> work{0};
+        queued[0] = true;
+        std::deque<std::size_t> work{0};
         bool met = false;
         for (int budget = 0; !work.empty(); ++budget) {
-            if (budget > 200000)
+            if (budget > 1000000)
                 give_up("descriptors that do not settle");
-            const auto block = work.back();
-            work.pop_back();
+            const auto block = work.front();
+            work.pop_front();
+            queued[block] = false;
             auto state = entry_[block];
             for (auto i = blocks_[block].first; i < blocks_[block].end; ++i)
                 track(code_list_[i], state);
@@ -1248,7 +1312,10 @@ class Translator {
                 if (!reached[to]) {
                     entry_[to] = state;
                     reached[to] = true;
-                    work.push_back(to);
+                    if (!queued[to]) {
+                        queued[to] = true;
+                        work.push_back(to);
+                    }
                     continue;
                 }
                 bool changed = false;
@@ -1268,8 +1335,10 @@ class Translator {
                     changed |= !(joined == entry_[to][reg]);
                     entry_[to][reg] = joined;
                 }
-                if (changed)
+                if (changed && !queued[to]) {
+                    queued[to] = true;
                     work.push_back(to);
+                }
             }
         }
         if (met)
@@ -1284,7 +1353,7 @@ class Translator {
         const auto found = spills_.find({reg, lane});
         if (found != spills_.end())
             return found->second;
-        if (!make || spills_.size() >= known_slots - 128)
+        if (!make || spills_.size() >= spill_slots)
             return std::nullopt;
         const auto slot = static_cast<std::uint32_t>(128 + spills_.size());
         spills_[{reg, lane}] = slot;
@@ -1344,10 +1413,31 @@ class Translator {
             const auto destination = (ins.w0 >> 16) & 0x7f, first = ins.w0 & 0xff,
                        second = (ins.w0 >> 8) & 0xff;
             Known result;
-            if ((name == "s_add_u32" || name == "s_add_i32") &&
+            if ((name == "s_add_u32" || name == "s_add_i32" || name == "s_sub_u32" ||
+                 name == "s_sub_i32" || name == "s_cselect_b32" || name == "s_cselect_b64" ||
+                 (starts(name, "s_lshl") && ends(name, "_add_u32"))) &&
                 ((first < 128 && known[first].kind == Known::code) ||
                  (second < 128 && known[second].kind == Known::code)))
                 result = {Known::code};
+            if ((name == "s_add_u32" || name == "s_add_i32" || name == "s_and_b32" ||
+                 name == "s_and_b64" || name == "s_or_b32" || name == "s_or_b64" ||
+                 name == "s_cselect_b32" || name == "s_cselect_b64" || starts(name, "s_lshl_") ||
+                 starts(name, "s_lshr_")) &&
+                ((first < 128 && known[first].kind == Known::bvh) ||
+                 (second < 128 && known[second].kind == Known::bvh)))
+                result = {Known::bvh};
+            if (shader_.heaps &&
+                (name == "s_and_b32" || name == "s_and_b64" || starts(name, "s_lshl_") ||
+                 starts(name, "s_lshr_")) &&
+                ((first < 128 && known[first].kind == Known::descriptor &&
+                  (known[first].part == 0 || (destination != first && destination != second))) ||
+                 (second < 128 && known[second].kind == Known::descriptor &&
+                  (known[second].part == 0 || (destination != first && destination != second)))))
+                result = {Known::bvh};
+            if (shader_.heaps && name == "s_lshl_b64" && first + 1 < 128 &&
+                known[first + 1].kind == Known::constant && known[first + 1].value == 0 &&
+                constant_of(second, ins.literal) == std::optional<std::uint32_t>{8u})
+                result = {Known::bvh};
             if (name == "s_add_u32" || name == "s_add_i32") {
                 for (const auto &[reg, other] :
                      {std::pair{first, second}, std::pair{second, first}})
@@ -1459,36 +1549,207 @@ class Translator {
             }
             break;
         }
-        case F::vop1:
-            if (name == "v_readfirstlane_b32")
-                clear((ins.w0 >> 17) & 0x7f);
+        case F::vop1: {
+            const auto src0 = ins.w0 & 0x1ff;
+            if (name == "v_readfirstlane_b32") {
+                const auto sdst = (ins.w0 >> 17) & 0x7f;
+                const auto vk =
+                    src0 >= 256 && src0 < 512 ? known[vector_slot_base + (src0 - 256)] : Known{};
+                clear(sdst);
+                if (vk.kind == Known::bvh || vk.kind == Known::code || vk.kind == Known::descriptor)
+                    known[sdst] = vk;
+                break;
+            }
+            const auto vdst = (ins.w0 >> 17) & 0xff;
+            if (name == "v_mov_b32" && ins.form == Ins::Form::plain) {
+                auto k0 = src0 < 128                  ? known[src0]
+                          : src0 >= 256 && src0 < 512 ? known[vector_slot_base + (src0 - 256)]
+                                                      : Known{};
+                if (k0.kind == Known::code || k0.kind == Known::bvh ||
+                    k0.kind == Known::descriptor || (k0.kind == Known::root && k0.part == 0)) {
+                    if (k0.kind == Known::root)
+                        k0.dynamic = 1;
+                    known[vector_slot_base + vdst] = k0;
+                } else {
+                    known[vector_slot_base + vdst] = {};
+                }
+            } else if (name != "v_nop") {
+                known[vector_slot_base + vdst] = {};
+            }
             break;
+        }
         case F::vopc:
             if (ins.form == Ins::Form::sub_dword && ins.modifier >> 15 & 1)
                 mask((ins.modifier >> 8) & 0x7f);
             else
                 mask(106);
             break;
-        case F::vop2:
+        case F::vop2: {
+            const auto vdst = (ins.w0 >> 17) & 0xff;
+            const auto src0 = ins.w0 & 0x1ff;
+            const auto src1 = 256u + ((ins.w0 >> 9) & 0xff);
+            const auto ptr_of = [&](std::uint32_t c) -> Known {
+                auto k = c < 128               ? known[c]
+                         : c >= 256 && c < 512 ? known[vector_slot_base + (c - 256)]
+                                               : Known{};
+                if (k.kind == Known::code || k.kind == Known::bvh ||
+                    (k.kind == Known::root && k.part == 0)) {
+                    if (k.kind == Known::root)
+                        k.dynamic = 1;
+                    return k;
+                }
+                return {};
+            };
+            if (ins.form == Ins::Form::plain &&
+                (name == "v_add_nc_u32" || name == "v_add_co_u32" || name == "v_sub_nc_u32" ||
+                 name == "v_subrev_nc_u32" || name == "v_or_b32" || name == "v_and_b32")) {
+                const auto p0 = ptr_of(src0), p1 = ptr_of(src1);
+                known[vector_slot_base + vdst] = p0.kind != Known::nothing   ? p0
+                                                 : p1.kind != Known::nothing ? p1
+                                                                             : Known{};
+            } else {
+                known[vector_slot_base + vdst] = {};
+            }
             if (name.find("_co_") != std::string_view::npos)
                 clear(106, 2);
             break;
+        }
         case F::vop3: {
             const auto destination = ins.w0 & 0xff;
-            const std::uint32_t codes[2] = {ins.w1 & 0x1ff, (ins.w1 >> 9) & 0x1ff};
+            const std::uint32_t codes[3] = {ins.w1 & 0x1ff, (ins.w1 >> 9) & 0x1ff,
+                                            (ins.w1 >> 18) & 0x1ff};
             if (ins.op < 0x100) {
                 mask(destination & 0x7f);
-            } else if (name.find("_co_") != std::string_view::npos) {
-                clear((ins.w0 >> 8) & 0x7f, wave64_ ? 2 : 1);
             } else if (name == "v_writelane_b32") {
                 if (const auto lane = constant_of(codes[1], ins.literal))
                     if (const auto slot = spill(destination, *lane, true))
                         known[*slot] = codes[0] < 128 ? known[codes[0]] : Known{};
             } else if (name == "v_readlane_b32") {
+                const auto vk = codes[0] >= 256 && codes[0] < 512
+                                    ? known[vector_slot_base + (codes[0] - 256)]
+                                    : Known{};
                 clear(destination & 0x7f);
-                if (const auto lane = constant_of(codes[1], ins.literal); lane && codes[0] >= 256)
+                if (const auto lane = constant_of(codes[1], ins.literal); lane && codes[0] >= 256) {
                     if (const auto slot = spill(codes[0] - 256, *lane, false))
                         known[destination & 0x7f] = known[*slot];
+                    else if (vk.kind == Known::bvh || vk.kind == Known::code)
+                        known[destination & 0x7f] = vk;
+                } else if (vk.kind == Known::bvh || vk.kind == Known::code ||
+                           vk.kind == Known::descriptor) {
+                    known[destination & 0x7f] = vk;
+                }
+            } else if (name == "v_readfirstlane_b32") {
+                const auto vk = codes[0] >= 256 && codes[0] < 512
+                                    ? known[vector_slot_base + (codes[0] - 256)]
+                                    : Known{};
+                clear(destination & 0x7f);
+                if (vk.kind == Known::bvh || vk.kind == Known::code || vk.kind == Known::descriptor)
+                    known[destination & 0x7f] = vk;
+            } else {
+                if (name != "v_nop") {
+                    const auto ptr_of = [&](std::uint32_t c) -> Known {
+                        auto k = c < 128               ? known[c]
+                                 : c >= 256 && c < 512 ? known[vector_slot_base + (c - 256)]
+                                                       : Known{};
+                        if (k.kind == Known::code || k.kind == Known::bvh ||
+                            (name == "v_mov_b32" && k.kind == Known::descriptor) ||
+                            (k.kind == Known::root && k.part == 0)) {
+                            if (k.kind == Known::root)
+                                k.dynamic = 1;
+                            return k;
+                        }
+                        if (shader_.heaps && k.kind == Known::descriptor &&
+                            (name == "v_lshl_b64" || name == "v_lshr_b64" ||
+                             name == "v_lshlrev_b64" || name == "v_lshrrev_b64" ||
+                             name == "v_and_b32"))
+                            return {Known::bvh};
+                        return {};
+                    };
+                    Known next_v{};
+                    if (name == "v_mov_b32") {
+                        next_v = ptr_of(codes[0]);
+                    } else if (name == "v_add_nc_u32" || name == "v_add_nc_i32" ||
+                               name == "v_add_co_u32" || name == "v_sub_nc_u32" ||
+                               name == "v_subrev_nc_u32" || name == "v_or_b32" ||
+                               name == "v_and_b32" || name == "v_lshl_b64" ||
+                               name == "v_lshr_b64" || name == "v_lshlrev_b64" ||
+                               name == "v_lshrrev_b64" || name == "v_cndmask_b32") {
+                        const auto p0 = ptr_of(codes[0]), p1 = ptr_of(codes[1]);
+                        next_v = p0.kind != Known::nothing ? p0 : p1;
+                    } else if (name == "v_lshl_add_u32" || name == "v_add_lshl_u32" ||
+                               name == "v_add3_u32" || name == "v_mad_u32_u24" ||
+                               name == "v_mad_u64_u32") {
+                        for (int ci = 2; ci >= 0 && next_v.kind == Known::nothing; --ci)
+                            next_v = ptr_of(codes[ci]);
+                    }
+                    known[vector_slot_base + destination] = next_v;
+                    if ((name == "v_lshl_b64" || name == "v_lshr_b64" || name == "v_lshlrev_b64" ||
+                         name == "v_lshrrev_b64") &&
+                        destination + 1 < 256)
+                        known[vector_slot_base + destination + 1] = {};
+                }
+                if (name.find("_co_") != std::string_view::npos)
+                    clear((ins.w0 >> 8) & 0x7f, wave64_ ? 2 : 1);
+            }
+            break;
+        }
+        case F::vop3p:
+            known[vector_slot_base + (ins.w0 & 0xff)] = {};
+            break;
+        case F::vintrp:
+            known[vector_slot_base + ((ins.w0 >> 18) & 0xff)] = {};
+            break;
+        case F::ds: {
+            const std::uint32_t cnt =
+                ends(name, "_b128") || ends(name, "2_b64") || ends(name, "2st64_b64") ? 4u
+                : ends(name, "_b96")                                                  ? 3u
+                : ends(name, "_b64") || ends(name, "_u64") || ends(name, "_i64") ||
+                        ends(name, "_f64") || ends(name, "2_b32") || ends(name, "2st64_b32")
+                    ? 2u
+                    : 1u;
+            if (name.find("read") != std::string_view::npos ||
+                name.find("rtn") != std::string_view::npos ||
+                name.find("permute") != std::string_view::npos ||
+                name.find("swizzle") != std::string_view::npos)
+                for (std::uint32_t n = 0; n < cnt && (ins.w1 >> 24) + n < 256; ++n)
+                    known[vector_slot_base + (ins.w1 >> 24) + n] = {};
+            break;
+        }
+        case F::mubuf:
+        case F::mtbuf: {
+            if (!starts(name, "buffer_store") && !starts(name, "tbuffer_store")) {
+                const std::uint32_t cnt = ends(name, "dwordx4") || ends(name, "_xyzw")  ? 4u
+                                          : ends(name, "dwordx3") || ends(name, "_xyz") ? 3u
+                                          : ends(name, "dwordx2") || ends(name, "_xy")  ? 2u
+                                                                                        : 1u;
+                for (std::uint32_t n = 0; n < cnt && ((ins.w1 >> 8) & 0xff) + n < 256; ++n)
+                    known[vector_slot_base + ((ins.w1 >> 8) & 0xff) + n] = {};
+            }
+            break;
+        }
+        case F::mimg: {
+            if (!starts(name, "image_store")) {
+                const auto cnt =
+                    starts(name, "image_gather4")
+                        ? 4u
+                        : static_cast<std::uint32_t>(std::popcount((ins.w0 >> 8) & 0xfu));
+                for (std::uint32_t n = 0; n < cnt && ((ins.w1 >> 8) & 0xff) + n < 256; ++n)
+                    known[vector_slot_base + ((ins.w1 >> 8) & 0xff) + n] = {};
+            }
+            break;
+        }
+        case F::flat: {
+            if (!starts(name, "global_store") && !starts(name, "flat_store") &&
+                !starts(name, "scratch_store")) {
+                const auto vaddr = ins.w1 & 0xff, saddr = (ins.w1 >> 16) & 0x7f;
+                const Known fbase = saddr < 0x7d ? known[saddr] : known[vector_slot_base + vaddr];
+                const Known loaded_k = fbase.kind == Known::bvh ? Known{Known::bvh} : Known{};
+                const std::uint32_t cnt = ends(name, "dwordx4")                        ? 4u
+                                          : ends(name, "dwordx3")                      ? 3u
+                                          : ends(name, "dwordx2") || ends(name, "_x2") ? 2u
+                                                                                       : 1u;
+                for (std::uint32_t n = 0; n < cnt && (ins.w1 >> 24) + n < 256; ++n)
+                    known[vector_slot_base + (ins.w1 >> 24) + n] = loaded_k;
             }
             break;
         }
@@ -1774,6 +2035,9 @@ class Translator {
         case F::mubuf:
         case F::mtbuf: // the same fields, and a format of its own
             emit_buffer(ins);
+            break;
+        case F::flat:
+            emit_flat(ins);
             break;
         case F::exp:
             emit_export(ins);
@@ -2357,7 +2621,7 @@ class Translator {
     Resource sampler_of(std::uint32_t reg) {
         // a cached program's: the one sampler its pipeline's signature has (what the words
         // say of filtering and addressing is not read yet)
-        if (shader_.heaps && reg + 2 < 128 && known_[reg].kind == Known::constant)
+        if (shader_.heaps && !older_ && reg + 2 < 128 && known_[reg].kind != Known::descriptor)
             return Resource{3, 0, 200};
         if (!older_ || reg + 2 >= 128 || known_[reg].kind != Known::constant ||
             known_[reg + 1].kind != Known::constant || known_[reg + 2].kind != Known::constant)
@@ -2594,6 +2858,11 @@ class Translator {
         if (starts(name, "s_load_dword")) {
             const auto words = words_of("s_load_dword");
             const auto from = known_[base];
+            if (from.kind == Known::bvh) {
+                for (std::uint32_t n = 0; n < words; ++n)
+                    set_s(data + n, "0u");
+                return;
+            }
             if (from.kind == Known::code) {
                 // constants kept with the code, after its last instruction
                 uses_data_ = true;
@@ -2693,6 +2962,12 @@ class Translator {
             return name + ".Load(min(" + bytes_of(resource, index) + at + ", " +
                    root_limit(resource) + "))";
         }
+        if (fixed != ~0u && fixed + more >= 4 * words_in_element) {
+            const auto elem_add = (fixed + more) / (4 * words_in_element);
+            const auto word_off = ((fixed + more) / 4) % words_in_element;
+            return words(resource) + "[(" + index + " + " + std::to_string(elem_add) + "u)].w[" +
+                   std::to_string(word_off) + "]";
+        }
         return words(resource) + "[" + index + "].w[" + field(at, fixed, more) + "]";
     }
     // A buffer of the title's as the host's shader sees it: elements of words. The host's
@@ -2722,6 +2997,11 @@ class Translator {
             const auto place = bytes_of(resource, index) + at;
             line(guard + "if (" + place + " <= " + root_limit(resource) + ") " +
                  object(resource, "RWByteAddressBuffer") + ".Store(" + place + ", " + value + ");");
+        } else if (fixed != ~0u && fixed + more >= 4 * words_in_element) {
+            const auto elem_add = (fixed + more) / (4 * words_in_element);
+            const auto word_off = ((fixed + more) / 4) % words_in_element;
+            line(guard + words(resource) + "[(" + index + " + " + std::to_string(elem_add) +
+                 "u)].w[" + std::to_string(word_off) + "] = " + value + ";");
         } else
             line(guard + words(resource) + "[" + index + "].w[" + field(at, fixed, more) +
                  "] = " + value + ";");
@@ -3033,7 +3313,8 @@ class Translator {
         const bool known = name == "v_mov_b32" || name == "v_add_nc_u32" || name == "v_or_b32" ||
                            name == "v_xor_b32" || name == "v_max_u32" || name == "v_min_u32" ||
                            name == "v_max_i32" || name == "v_min_i32" || name == "v_max_f32" ||
-                           name == "v_min_f32" || name == "v_add_f32" || name == "v_and_b32";
+                           name == "v_min_f32" || name == "v_add_f32" || name == "v_and_b32" ||
+                           name == "v_add_f16" || name == "v_max_f16" || name == "v_min_f16";
         if (stage_ != Stage::compute || !known)
             give_up("an instruction that reads another lane");
         const auto destination = (ins.w0 >> 17) & 0xff, modifier = ins.modifier;
@@ -3063,7 +3344,8 @@ class Translator {
             return;
         const bool zero_identity = name == "v_mov_b32" || name == "v_add_nc_u32" ||
                                    name == "v_or_b32" || name == "v_xor_b32" ||
-                                   name == "v_max_u32" || name == "v_add_f32";
+                                   name == "v_max_u32" || name == "v_add_f32" ||
+                                   name == "v_add_f16";
         if (!own && !zero_identity) {
             // In a single-lane wave, combining with an inactive lane leaves this lane's value
             // unchanged (identity for min/max_i32/max_f32/and).
@@ -3803,6 +4085,12 @@ class Translator {
         } else if (name == "v_fmaak_f16") {
             set_v(destination, "f32tof16(f16tof32(" + a + ") * f16tof32(" + b + ") + f16tof32(" +
                                    hex(ins.literal) + "))");
+        } else if (name == "v_dot2c_f32_f16") {
+            uses_dot_ = true;
+            set_v(destination, "xv_dot2_f16(" + a + ", " + b + ", " + v(destination) + ")");
+        } else if (name == "v_dot4c_i32_i8") {
+            uses_dot_ = true;
+            set_v(destination, "xv_dot4_i8(" + a + ", " + b + ", " + v(destination) + ")");
         } else if (name == "v_add_co_ci_u32" || name == "v_sub_co_ci_u32" ||
                    name == "v_add_co_u32" || name == "v_sub_co_u32" || name == "v_subrev_co_u32" ||
                    name == "v_subrev_co_ci_u32") {
@@ -4351,7 +4639,8 @@ class Translator {
                                         (ins.w1 >> 18) & 0x1ff};
         const auto name = ins.name;
         const bool three = name == "v_pk_fma_f16" || name == "v_pk_mad_i16" ||
-                           name == "v_pk_mad_u16" || starts(name, "v_fma_mix");
+                           name == "v_pk_mad_u16" || starts(name, "v_fma_mix") ||
+                           starts(name, "v_dot");
         std::string x[3];
         for (int n = 0; n < (three ? 3 : 2); ++n)
             x[n] = operand(ins, codes[n]);
@@ -4362,6 +4651,85 @@ class Translator {
                 value = "-" + value;
             return value;
         };
+        if (starts(name, "v_dot")) {
+            const bool clamp = (ins.w0 >> 15) & 1;
+            if (!clamp && name == "v_dot4_i32_i8") {
+                uses_dot_ = true;
+                set_v(destination, "xv_dot4_i8(" + x[0] + ", " + x[1] + ", " + x[2] + ")");
+                return;
+            }
+            if (!clamp && name == "v_dot4_u32_u8") {
+                uses_dot_ = true;
+                set_v(destination, "xv_dot4_u8(" + x[0] + ", " + x[1] + ", " + x[2] + ")");
+                return;
+            }
+            if (!clamp && !negate_low && !negate_high && name == "v_dot2_f32_f16") {
+                uses_dot_ = true;
+                set_v(destination, "xv_dot2_f16(" + x[0] + ", " + x[1] + ", " + x[2] + ")");
+                return;
+            }
+            const auto s0 = keep(x[0]), s1 = keep(x[1]), s2 = keep(x[2]);
+            if (name == "v_dot2_f32_f16") {
+                const auto f16_part = [&](const std::string &src, int n, bool high) {
+                    auto val = "f16tof32(" + src + (high ? " >> 16" : "") + ")";
+                    if ((high ? negate_high : negate_low) >> n & 1)
+                        val = "-" + val;
+                    return val;
+                };
+                auto expr = "(" + f16_part(s0, 0, false) + " * " + f16_part(s1, 1, false) + " + " +
+                            f16_part(s0, 0, true) + " * " + f16_part(s1, 1, true) + " + " + f(s2) +
+                            ")";
+                if (clamp)
+                    expr = "saturate(" + expr + ")";
+                set_v(destination, u(expr));
+                return;
+            }
+            const bool is_signed = name.find("_i32_") != std::string_view::npos;
+            const int elems = starts(name, "v_dot8_") ? 8 : starts(name, "v_dot4_") ? 4 : 2;
+            const int bits = 32 / elems;
+            const std::uint32_t mask = (1u << bits) - 1u;
+            std::string sum;
+            for (int k = 0; k < elems; ++k) {
+                const int shift = k * bits;
+                std::string a, b;
+                if (is_signed) {
+                    const int lsh = 32 - shift - bits;
+                    a = "(((int)(" + s0 + (lsh ? " << " + std::to_string(lsh) : "") + ")) >> " +
+                        std::to_string(32 - bits) + ")";
+                    b = "(((int)(" + s1 + (lsh ? " << " + std::to_string(lsh) : "") + ")) >> " +
+                        std::to_string(32 - bits) + ")";
+                } else {
+                    a = "((" + s0 + (shift ? " >> " + std::to_string(shift) : "") + ") & " +
+                        std::to_string(mask) + "u)";
+                    b = "((" + s1 + (shift ? " >> " + std::to_string(shift) : "") + ") & " +
+                        std::to_string(mask) + "u)";
+                }
+                const auto prod = "(" + a + " * " + b + ")";
+                sum = sum.empty() ? prod : "(" + sum + " + " + prod + ")";
+            }
+            if (is_signed) {
+                if (clamp) {
+                    const auto d = keep(sum);
+                    const auto c = keep("(int)" + s2);
+                    const auto r = keep("(uint)" + d + " + (uint)" + c);
+                    set_v(destination, "((((" + c + " >= 0) && (" + d + " > 2147483647 - " + c +
+                                           ")) ? 0x7fffffffu : (((" + c + " < 0) && (" + d +
+                                           " < (-2147483647 - 1) - " + c +
+                                           ")) ? 0x80000000u : " + r + ")))");
+                } else {
+                    set_v(destination, "((uint)((int)(" + sum + ") + (int)" + s2 + "))");
+                }
+            } else {
+                const auto d = keep(sum);
+                if (clamp) {
+                    const auto r = keep(d + " + " + s2);
+                    set_v(destination, "((" + r + " < " + s2 + ") ? 0xffffffffu : " + r + ")");
+                } else {
+                    set_v(destination, "(" + d + " + " + s2 + ")");
+                }
+            }
+            return;
+        }
         if (starts(name, "v_fma_mix")) {
             // a fused multiply and add of floats, each a half (as a float) or a whole one
             const auto mixed = [&](int n) {
@@ -4441,7 +4809,21 @@ class Translator {
         const auto dimension = (ins.w0 >> 3) & 7, mask = (ins.w0 >> 8) & 0xf;
         const bool half_address = ins.w1 >> 30 & 1, half_data = ins.w1 >> 31 & 1;
         const auto data = (ins.w1 >> 8) & 0xff;
-        const auto texture = resource_of(((ins.w1 >> 16) & 0x1f) * 4);
+        if (starts(name, "image_bvh")) {
+            const auto more = (ins.w0 >> 1) & 3;
+            for (std::uint32_t n = 0; n < (more ? more * 4u : 8u); ++n) {
+                const auto r = more ? ((ins.extra[n / 4] >> (8 * (n % 4))) & 0xff)
+                                    : (((ins.w1 & 0xff) + 1 + n) & 0xff);
+                used_v_.insert(r);
+            }
+            const auto node = keep(v(ins.w1 & 0xff));
+            for (int c = 0; c < 4; ++c)
+                if (mask >> c & 1)
+                    set_v(data + c, "((" + node + " & 7u) >= 4u ? 0xffffffffu : " +
+                                        (c == 0 ? "0x7f7fffffu" : "0u") + ")");
+            return;
+        }
+        auto texture = resource_of(((ins.w1 >> 16) & 0x1f) * 4);
         const std::string guard = exec_changes_ ? "if " + active() + " " : "";
         // the address: registers in a row from the first, or each one named
         std::vector<std::string> address;
@@ -4567,6 +4949,8 @@ class Translator {
                 state.type = 3;
             if (state.type != 3)
                 give_up("a sampler that is not one");
+            if (texture.heap)
+                texture.type = 0;
             if (texture.type != 0)
                 give_up("a sampled texture that is not a shader resource");
             // image_sample[_c][_d|_l|_b|_lz|_cl][_o], image_gather4[_c][_l|_lz][_o]
@@ -4598,7 +4982,7 @@ class Translator {
                 bias_value = real(take());
             if (compare)
                 reference = real(take());
-            const int gradient_places = dimension == 2 || dimension == 3   ? 3
+            const int gradient_places = dimension == 2                     ? 3
                                         : dimension == 0 || dimension == 4 ? 1
                                                                            : 2;
             if (gradients) {
@@ -4609,15 +4993,22 @@ class Translator {
                     y += (n ? ", " : "") + real(take());
                 ddx_value = x + ")", ddy_value = y + ")";
             }
-            if (dimension == 3 && gradients)
-                give_up("a cube sampled with gradients");
             std::string where = "float" + std::to_string(count) + "(";
             for (int n = 0; n < count; ++n)
                 where += (n ? ", " : "") + real(take());
             where += ")";
             // the GPU takes a cube's face and the place on it; the host a direction
-            if (dimension == 3)
-                where = "cube_direction(" + where + ")";
+            if (dimension == 3) {
+                if (gradients) {
+                    const auto place_id = "x" + std::to_string(temporaries_++);
+                    line("float3 " + place_id + " = " + where + ";");
+                    where = "cube_direction(" + place_id + ")";
+                    ddx_value = "cube_gradient(" + place_id + ", " + ddx_value + ")";
+                    ddy_value = "cube_gradient(" + place_id + ", " + ddy_value + ")";
+                } else {
+                    where = "cube_direction(" + where + ")";
+                }
+            }
             if (level)
                 level_value = real(take());
             // The least level a sample may come from. The host takes it after an offset,
@@ -5108,6 +5499,157 @@ class Translator {
         give_up(std::string(name));
     }
 
+    void emit_flat(const Ins &ins) {
+        const auto name = ins.name;
+        const auto vaddr = ins.w1 & 0xff, vdata = (ins.w1 >> 8) & 0xff;
+        const auto saddr = (ins.w1 >> 16) & 0x7f, vdst = (ins.w1 >> 24) & 0xff;
+        const Known base = saddr < 0x7d ? known_[saddr] : known_[vector_slot_base + vaddr];
+        if (base.kind == Known::bvh) {
+            if (const auto words =
+                    starts(name, "global_load_dword") ? (name.size() == 17 ? 1u : name.back() - '0')
+                    : starts(name, "flat_load_dword") ? (name.size() == 15 ? 1u : name.back() - '0')
+                    : name.find("_load_") != std::string_view::npos ? 1u
+                                                                    : 0u) {
+                for (std::uint32_t n = 0; n < words; ++n)
+                    set_v(vdst + n, "0u");
+                return;
+            }
+        }
+        if (base.kind != Known::code && !(base.kind == Known::root && base.part == 0))
+            give_up(std::string(name));
+        if (saddr >= 0x7d)
+            used_v_.insert((vaddr + 1) & 0xff);
+        const std::int32_t imm = ((ins.w0 >> 14) & 3) == 2
+                                     ? (static_cast<std::int32_t>(ins.w0 << 19) >> 19)
+                                     : static_cast<std::int32_t>(ins.w0 & 0xfff);
+        std::string extra = v(vaddr);
+        if (saddr < 0x7d &&
+            (base.kind == Known::code || (base.kind == Known::root && base.dynamic == 1)))
+            extra = "(" + s(saddr) + " + " + extra + ")";
+        if (imm != 0)
+            extra = "(" + extra + " + " + hex(static_cast<std::uint32_t>(imm)) + ")";
+
+        const auto count = [&](std::string_view prefix) -> std::uint32_t {
+            if (!starts(name, prefix))
+                return 0;
+            const auto rest = name.substr(prefix.size());
+            return rest.empty() ? 1 : rest == "x2" ? 2 : rest == "x3" ? 3 : rest == "x4" ? 4 : 0;
+        };
+
+        if (base.kind == Known::code) {
+            uses_data_ = true;
+            if (const auto words = count("global_load_dword") ? count("global_load_dword")
+                                                              : count("flat_load_dword")) {
+                const auto kept = words > 1 ? keep(extra) : extra;
+                std::vector<std::string> vals;
+                for (std::uint32_t n = 0; n < words; ++n) {
+                    const auto expr = "code_word(" + kept + " + " + std::to_string(4 * n) + "u)";
+                    if (words > 1) {
+                        const auto id = "x" + std::to_string(temporaries_++);
+                        line("uint " + id + " = " + expr + ";");
+                        vals.push_back(id);
+                    } else {
+                        vals.push_back(expr);
+                    }
+                }
+                for (std::uint32_t n = 0; n < words; ++n)
+                    set_v(vdst + n, vals[n]);
+                return;
+            }
+            const bool upper = ends(name, "_d16_hi"), half = upper || ends(name, "_d16");
+            const auto plain = name.substr(0, name.size() - (upper ? 7 : half ? 4 : 0));
+            const auto load_pos = plain.find("_load_");
+            const auto sub = load_pos == std::string_view::npos ? std::string_view{}
+                                                                : plain.substr(load_pos + 6);
+            if (sub == "ubyte" || sub == "sbyte" || sub == "ushort" || sub == "sshort" ||
+                (half && sub == "short")) {
+                const auto kept = keep(extra);
+                const bool is_byte = ends(sub, "byte"), extend = sub[0] == 's' && !half;
+                const auto shift = "((" + kept + " & 3u) * 8u)";
+                const auto part = "((code_word(" + kept + " & ~3u) >> " + shift + ") & " +
+                                  (is_byte ? "0xffu" : "0xffffu") + ")";
+                const auto bits = is_byte ? "24" : "16";
+                const auto val =
+                    extend ? "(uint)(((int)(" + part + " << " + bits + ")) >> " + bits + ")" : part;
+                set_v(vdst, !half   ? val
+                            : upper ? "(" + v(vdst) + " & 0xffffu) | (" + val + " << 16)"
+                                    : "(" + v(vdst) + " & 0xffff0000u) | (" + val + " & 0xffffu)");
+                return;
+            }
+            give_up(std::string(name));
+        }
+
+        const auto &parameter = parameters_[base.value];
+        Resource resource{parameter.type == 2   ? 2u
+                          : parameter.type == 3 ? 0u
+                                                : 1u,
+                          parameter.reg, parameter.space};
+        resource.root = true;
+        const std::string guard = exec_changes_ ? "if " + active() + " " : "";
+
+        if (const auto words = count("global_load_dword") ? count("global_load_dword")
+                                                          : count("flat_load_dword")) {
+            const auto kept = words > 1 ? keep(extra) : extra;
+            std::vector<std::string> vals;
+            for (std::uint32_t n = 0; n < words; ++n) {
+                const auto expr = read_word(resource, "0u", kept, ~0u, 4 * n);
+                if (words > 1) {
+                    const auto id = "x" + std::to_string(temporaries_++);
+                    line("uint " + id + " = " + expr + ";");
+                    vals.push_back(id);
+                } else {
+                    vals.push_back(expr);
+                }
+            }
+            for (std::uint32_t n = 0; n < words; ++n)
+                set_v(vdst + n, vals[n]);
+            return;
+        }
+        if (const auto words = count("global_store_dword") ? count("global_store_dword")
+                                                           : count("flat_store_dword")) {
+            const auto kept = words > 1 ? keep(extra) : extra;
+            for (std::uint32_t n = 0; n < words; ++n)
+                write_word(resource, "0u", kept, ~0u, 4 * n, v(vdata + n));
+            return;
+        }
+        const bool upper = ends(name, "_d16_hi"), half = upper || ends(name, "_d16");
+        const auto plain = name.substr(0, name.size() - (upper ? 7 : half ? 4 : 0));
+        const auto load_pos = plain.find("_load_");
+        const auto sub =
+            load_pos == std::string_view::npos ? std::string_view{} : plain.substr(load_pos + 6);
+        if (sub == "ubyte" || sub == "sbyte" || sub == "ushort" || sub == "sshort" ||
+            (half && sub == "short")) {
+            const auto kept = keep(extra);
+            const bool is_byte = ends(sub, "byte"), extend = sub[0] == 's' && !half;
+            const auto shift = "((" + kept + " & 3u) * 8u)";
+            const auto part = "((" + read_word(resource, "0u", "(" + kept + " & ~3u)", ~0u, 0) +
+                              " >> " + shift + ") & " + (is_byte ? "0xffu" : "0xffffu") + ")";
+            const auto bits = is_byte ? "24" : "16";
+            const auto val =
+                extend ? "(uint)(((int)(" + part + " << " + bits + ")) >> " + bits + ")" : part;
+            set_v(vdst, !half   ? val
+                        : upper ? "(" + v(vdst) + " & 0xffffu) | (" + val + " << 16)"
+                                : "(" + v(vdst) + " & 0xffff0000u) | (" + val + " & 0xffffu)");
+            return;
+        }
+        if (ends(plain, "_store_byte") || ends(plain, "_store_short")) {
+            const auto kept = keep(extra);
+            const auto mask = ends(plain, "_store_byte") ? "0xffu" : "0xffffu";
+            const auto shift = "((" + kept + " & 3u) * 8u)";
+            const auto clr = "~(" + std::string(mask) + " << " + shift + ")";
+            const auto part = "((" + (upper ? "(" + v(vdata) + " >> 16)" : v(vdata)) + " & " +
+                              mask + ") << " + shift + ")";
+            written(resource);
+            const auto buffer = object(resource, "RWByteAddressBuffer");
+            const auto at = bytes_of(resource, "0u") + "(" + kept + " & ~3u)";
+            line(guard + "if (" + at + " <= " + root_limit(resource) + ") { uint X; " + buffer +
+                 ".InterlockedAnd(" + at + ", " + clr + ", X); " + buffer + ".InterlockedOr(" + at +
+                 ", " + part + ", X); }");
+            return;
+        }
+        give_up(std::string(name));
+    }
+
     void emit_export(const Ins &ins) {
         const auto target = (ins.w0 >> 4) & 0x3f, enabled = ins.w0 & 0xf;
         const bool compressed = ins.w0 >> 10 & 1, valid_mask = ins.w0 >> 12 & 1;
@@ -5329,6 +5871,17 @@ class Translator {
         std::string text = helpers;
         if (uses_words_)
             text += "struct Words { uint w[" + std::to_string(words_in_element) + "]; };\n";
+        if (uses_dot_) {
+            text += "uint xv_dot4_i8(uint a, uint b, uint c) { return (uint)(((((int)(a << 24)) >> "
+                    "24) * (((int)(b << 24)) >> 24)) + ((((int)(a << 16)) >> 24) * (((int)(b << "
+                    "16)) >> 24)) + ((((int)(a << 8)) >> 24) * (((int)(b << 8)) >> 24)) + "
+                    "((((int)a) >> 24) * (((int)b) >> 24)) + (int)c); }\n"
+                    "uint xv_dot4_u8(uint a, uint b, uint c) { return ((a & 255u) * (b & 255u)) + "
+                    "(((a >> 8) & 255u) * ((b >> 8) & 255u)) + (((a >> 16) & 255u) * ((b >> 16) & "
+                    "255u)) + ((a >> 24) * (b >> 24)) + c; }\n"
+                    "uint xv_dot2_f16(uint a, uint b, uint c) { return asuint(f16tof32(a) * "
+                    "f16tof32(b) + f16tof32(a >> 16) * f16tof32(b >> 16) + asfloat(c)); }\n";
+        }
         if (uses_constants_)
             text += "struct Constants { uint4 w[4096]; };\n";
         if (uses_shared_)
@@ -5495,6 +6048,12 @@ class Translator {
         ": face == 2 ? float3(at.x, 1.0, at.y)\n"
         "         : face == 3 ? float3(at.x, -1.0, -at.y) : face == 4 ? float3(at.x, -at.y, 1.0) : "
         "float3(-at.x, -at.y, -1.0); }\n"
+        "float3 cube_gradient(float3 place, float2 d) { float2 dat = d * 2.0; int face = "
+        "(int)round(place.z);\n"
+        "    return face == 0 ? float3(0.0, -dat.y, -dat.x) : face == 1 ? float3(0.0, -dat.y, "
+        "dat.x) : face == 2 ? float3(dat.x, 0.0, dat.y)\n"
+        "         : face == 3 ? float3(dat.x, 0.0, -dat.y) : face == 4 ? float3(dat.x, -dat.y, "
+        "0.0) : float3(-dat.x, -dat.y, 0.0); }\n"
         "bool float_class(float x, uint mask) { uint b = asuint(x); bool neg = (b >> 31) != 0u; "
         "uint e = (b >> 23) & 255u; uint m = b & 0x7fffffu;\n"
         "    uint c = e == 255u ? (m != 0u ? ((m >> 22) != 0u ? 2u : 1u) : (neg ? 4u : 512u)) : e "
@@ -5514,7 +6073,7 @@ class Translator {
     std::optional<std::pair<std::uint32_t, std::uint32_t>> placed_;
     std::map<std::string, std::uint32_t> constants_size_; // in vectors, by name
     bool uses_words_ = false, uses_constants_ = false, uses_data_ = false, quad_ = false;
-    bool uses_shared_ = false;
+    bool uses_shared_ = false, uses_dot_ = false;
     // what the shader did last with the memory its group shares
     enum class Shared { settled, read, written } shared_ = Shared::settled;
     std::vector<Parameter> parameters_;
