@@ -961,8 +961,10 @@ std::vector<RetiredHostList> retired_host_lists;
 HRESULT swap_inflight_host_list(ListProxy *list, ID3D12CommandAllocator *allocator,
                                 ID3D12PipelineState *state, bool retire_current = true) {
     ID3D12Device *device = nullptr;
-    if (FAILED(list->host->GetDevice(IID_PPV_ARGS(&device))) || !device)
+    if (FAILED(list->host->GetDevice(IID_PPV_ARGS(&device))) || !device) {
+        const AsHostObject host_allocator(allocator);
         return list->host->Reset(allocator, state);
+    }
     const auto htype = list->host->GetType();
     ID3D12GraphicsCommandList *reused = nullptr;
     ID3D12CommandAllocator *reused_alloc = nullptr;
@@ -1065,7 +1067,10 @@ HRESULT STDMETHODCALLTYPE reset_list(void *self, ID3D12CommandAllocator *allocat
         if (FAILED(result))
             result = swap_inflight_host_list(list, allocator, state, false);
     } else {
-        result = host_of(self)->Reset(allocator, state);
+        {
+            const AsHostObject host_allocator(allocator);
+            result = host_of(self)->Reset(allocator, state);
+        }
         if (FAILED(result))
             result = swap_inflight_host_list(list, allocator, state, false);
     }
@@ -1574,7 +1579,7 @@ void prepare_draw(ListProxy *list) {
                 std::uint64_t offset = 0, room = 0;
                 const bool marked = words[0] == host_mark;
                 const bool buffer =
-                    !marked && buffer_at(words[0] & 0xffff'ffff'ffffull, resource, offset, room);
+                    !marked && buffer_at(descriptor_address(words[0]), resource, offset, room);
                 std::fprintf(
                     stderr,
                     "[Lost]   %s s%u place %u type %d (heap slot %llu): %016llx %016llx "
@@ -3854,8 +3859,12 @@ HRESULT STDMETHODCALLTYPE create_command_list(ID3D12Device *self, const UINT *de
         return result;
     }
     List *host = nullptr;
-    const auto result = self->CreateCommandList(desc[2], host_list_type(desc[0]), allocator,
-                                                host_pipeline(state), IID_PPV_ARGS(&host));
+    HRESULT result;
+    {
+        const AsHostObject host_allocator(allocator);
+        result = self->CreateCommandList(desc[2], host_list_type(desc[0]), allocator,
+                                         host_pipeline(state), IID_PPV_ARGS(&host));
+    }
     *list = SUCCEEDED(result) ? make_list_proxy(host, desc[0]) : nullptr;
     if (std::getenv("XV_D3D_TRACE"))
         std::fprintf(stderr,

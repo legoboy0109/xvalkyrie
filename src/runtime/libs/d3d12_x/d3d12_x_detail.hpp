@@ -358,6 +358,34 @@ void console_vtable(void *object, std::size_t host_slots, std::size_t slots,
     }
     *static_cast<Slot **>(object) = block;
 }
+// An object the title got with the console's vtable, handed back to the host as an argument.
+// Microsoft's runtime does not look at an argument's vtable; vkd3d-proton (the host's
+// Direct3D 12 under Wine/Proton) knows its own command allocator by it and refuses any other
+// ("Invalid command allocator", E_INVALIDARG). The object has the host's vtable for the call.
+class AsHostObject {
+  public:
+    explicit AsHostObject(void *object) {
+        if (!object)
+            return;
+        auto **const vtable = static_cast<Slot **>(object);
+        const std::lock_guard known(console_vtables_mutex);
+        if (console_vtables.count(*vtable)) {
+            object_ = vtable;
+            console_ = *vtable;
+            *vtable = static_cast<Slot *>((*vtable)[-1]);
+        }
+    }
+    ~AsHostObject() {
+        if (object_)
+            *object_ = console_;
+    }
+    AsHostObject(const AsHostObject &) = delete;
+    AsHostObject &operator=(const AsHostObject &) = delete;
+
+  private:
+    Slot **object_ = nullptr;
+    Slot *console_ = nullptr;
+};
 template <std::size_t Index> std::uint64_t STDMETHODCALLTYPE returned_in_rax(void *self) {
     std::uint64_t value = 0;
     original<void *(STDMETHODCALLTYPE *)(void *, std::uint64_t *)>(self, Index)(self, &value);
@@ -601,6 +629,14 @@ void drain_released_title_heaps(ULONGLONG now);
 bool title_memory_buffer(std::uint64_t address, ID3D12Resource *&resource, std::uint64_t &offset,
                          std::uint64_t &contiguous, std::uint64_t &gpu);
 std::uint64_t gpu_address(std::uint64_t address);
+// The address in a descriptor the title wrote: the format has 48 bits for it. A host whose
+// GPU addresses lie in the upper half of the address space (Vulkan's on Linux:
+// 0xffff8001'xxxxxxxx from vkd3d-proton on RADV) gave the title one with the top 16 bits
+// set, which the descriptor dropped; nothing of the title's own is up there, so bit 47 tells.
+inline std::uint64_t descriptor_address(std::uint64_t first) {
+    const std::uint64_t address = first & 0xffff'ffff'ffffull;
+    return address & 0x8000'0000'0000ull ? address | 0xffff'0000'0000'0000ull : address;
+}
 void track_buffer(ID3D12Resource *resource, bool mapped = false);
 bool buffer_at(std::uint64_t address, ID3D12Resource *&resource, std::uint64_t &offset,
                std::uint64_t &size);

@@ -768,9 +768,12 @@ HRESULT STDMETHODCALLTYPE create_command_list_desktop(ID3D12Device *self, UINT n
     using Create = HRESULT(STDMETHODCALLTYPE *)(void *, UINT, D3D12_COMMAND_LIST_TYPE,
                                                 ID3D12CommandAllocator *, ID3D12PipelineState *,
                                                 REFIID, void **);
-    const auto result =
-        original<Create>(self, 12)(self, node, host_list_type(static_cast<UINT>(type)), allocator,
-                                   host_pipeline(state), IID_PPV_ARGS(&host));
+    HRESULT result;
+    {
+        const AsHostObject host_allocator(allocator);
+        result = original<Create>(self, 12)(self, node, host_list_type(static_cast<UINT>(type)),
+                                            allocator, host_pipeline(state), IID_PPV_ARGS(&host));
+    }
     *list = SUCCEEDED(result) ? make_list_proxy(host, static_cast<UINT>(type)) : nullptr;
     if (std::getenv("XV_D3D_TRACE"))
         std::fprintf(stderr,

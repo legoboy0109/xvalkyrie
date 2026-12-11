@@ -329,6 +329,8 @@ std::uint64_t synthetic_texture_address(ID3D12Resource *self, const D3D12_RESOUR
         raw_bytes = std::max<UINT64>(copyable_bytes(device, desc), 65536);
         device->Release();
     }
+    // as much as the texture takes in the console's tiling, which pads past the linear size
+    raw_bytes = std::max<UINT64>(raw_bytes, modules::d3d12_placement_bytes(desc));
     const auto span = (raw_bytes + 65535ull) & ~65535ull;
     const std::lock_guard lock(syn_mutex);
     if (!syn_base || syn_next + span > syn_end) {
@@ -350,6 +352,13 @@ std::uint64_t synthetic_texture_address(ID3D12Resource *self, const D3D12_RESOUR
     }
     const auto out = syn_next;
     syn_next += span;
+    // On the console this address is the texture's memory, and a title may fill the texture by
+    // writing there (Unity reads the texture's file straight into it). Memory that is only
+    // reserved faults on that write, so it is there to be written; resource_address has what
+    // lands in it followed into the host's texture.
+    if (!VirtualAlloc(reinterpret_cast<void *>(out), span, MEM_COMMIT, PAGE_READWRITE))
+        std::fprintf(stderr, "[Runtime] no memory behind a texture's address %llx (%llu bytes)\n",
+                     static_cast<unsigned long long>(out), static_cast<unsigned long long>(span));
     return out;
 }
 std::uint64_t STDMETHODCALLTYPE resource_address(ID3D12Resource *self) {
@@ -365,6 +374,14 @@ std::uint64_t STDMETHODCALLTYPE resource_address(ID3D12Resource *self) {
             address = synthetic_texture_address(self, desc);
             if (address)
                 note_placed_texture(self, address, desc);
+            // what the title writes there is the texture's contents, as with one it placed
+            // in its own memory; nothing is uploaded before it writes
+            if (address && !(desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                           D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
+                modules::track_placement(self, reinterpret_cast<const void *>(address),
+                                         console == Target::scarlett ? &desc : nullptr, desc.Format,
+                                         false);
         } else {
             address = reinterpret_cast<std::uint64_t>(scratch_memory(self));
         }
@@ -640,6 +657,19 @@ D3D12_CPU_DESCRIPTOR_HANDLE host_view(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
     return host_slot(heap, handle.ptr);
 }
 bool null_buffer(const std::uint32_t *words) { return words[2] == 1 && words[3] == 0x0002403c; }
+// Whether the host can view constants where the title put them. The desktop's Direct3D 12
+// wants them at multiples of 256 bytes; the console takes any 16, and an Xbox One title packs
+// a draw's buffers one right after another (Unity: 0x..00, 0x..b0, 0x..220). Those addresses
+// are the host's own (see gpu_address), so they are passed on as they are: vkd3d-proton takes
+// any (Vulkan asks for 16 at most), and a view of nothing, the alternative, draws nothing.
+bool constants_placeable(std::uint64_t location) {
+    return location && (console == Target::durango ? !(location & 15) : !(location & 255));
+}
+// The bytes of a constant buffer descriptor: an Xbox One title's counts 16-byte rows in the
+// third word (the field read as a stride elsewhere holds 15 there)
+std::uint64_t constants_bytes(const std::uint32_t *words, std::uint64_t by_stride) {
+    return console == Target::durango ? std::uint64_t{words[2]} * 16 : by_stride;
+}
 void decode_written_in(const ShadowHeap &found, D3D12_CPU_DESCRIPTOR_HANDLE handle) {
     const auto *const heap = found.base ? &found : nullptr;
     if (!heap || heap->type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
@@ -669,12 +699,12 @@ void decode_written_in(const ShadowHeap &found, D3D12_CPU_DESCRIPTOR_HANDLE hand
         decode_as(*heap, handle.ptr, D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
         return;
     }
-    const std::uint64_t address = first & 0xffff'ffff'ffffull;
+    const std::uint64_t address = descriptor_address(first);
     const std::uint32_t stride = (words[1] >> 16) & 0x3fff;
     const std::uint64_t size = std::uint64_t{words[2]} * (stride ? stride : 1);
     D3D12_CONSTANT_BUFFER_VIEW_DESC view{
-        gpu_address(address),
-        static_cast<UINT>(std::min<std::uint64_t>((size + 255) & ~255ull, 65536))};
+        gpu_address(address), static_cast<UINT>(std::min<std::uint64_t>(
+                                  (constants_bytes(words, size) + 255) & ~255ull, 65536))};
     if (console == Target::scarlett && (view.BufferLocation & 255) && view.SizeInBytes) {
         if (const auto avail =
                 readable_bytes(reinterpret_cast<const void *>(address), view.SizeInBytes))
@@ -682,7 +712,7 @@ void decode_written_in(const ShadowHeap &found, D3D12_CPU_DESCRIPTOR_HANDLE hand
                 view.BufferLocation = copy;
     }
     // memory the host's GPU cannot see: a view of nothing
-    if (!view.BufferLocation || (view.BufferLocation & 255))
+    if (!constants_placeable(view.BufferLocation))
         view = {};
     using Create = void(STDMETHODCALLTYPE *)(void *, const D3D12_CONSTANT_BUFFER_VIEW_DESC *,
                                              D3D12_CPU_DESCRIPTOR_HANDLE);
@@ -2026,7 +2056,7 @@ void decode_as(const ShadowHeap &heap, std::uintptr_t at, D3D12_DESCRIPTOR_RANGE
         }
         return;
     }
-    const std::uint64_t address = first & 0xffff'ffff'ffffull;
+    const std::uint64_t address = descriptor_address(first);
     const UINT stride = (words[1] >> 16) & 0x3fff;
     const std::uint64_t bytes = std::uint64_t{words[2]} * (stride ? stride : 1);
     // a buffer descriptor (type 0 in the last dword's top bits) of memory no buffer here
@@ -2043,7 +2073,8 @@ void decode_as(const ShadowHeap &heap, std::uintptr_t at, D3D12_DESCRIPTOR_RANGE
     if (type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
         // the address is the one the title has for the buffer, which on Series is where
         // its memory is: the host is given its own for it, and no more than the buffer has
-        const auto wanted = std::max<std::uint64_t>((bytes + 255) & ~255ull, 256);
+        const auto wanted =
+            std::max<std::uint64_t>((constants_bytes(words, bytes) + 255) & ~255ull, 256);
         D3D12_CONSTANT_BUFFER_VIEW_DESC view{
             gpu_address(address),
             static_cast<UINT>(std::min<std::uint64_t>({wanted, 65536, room & ~255ull}))};
@@ -2053,7 +2084,7 @@ void decode_as(const ShadowHeap &heap, std::uintptr_t at, D3D12_DESCRIPTOR_RANGE
                 if (const auto copy = ring_copy(reinterpret_cast<const void *>(address), avail))
                     view.BufferLocation = copy;
         }
-        if (!view.SizeInBytes || (view.BufferLocation & 255))
+        if (!view.SizeInBytes || !constants_placeable(view.BufferLocation))
             view_nothing(true);
         else
             original<void(STDMETHODCALLTYPE *)(void *, const void *, D3D12_CPU_DESCRIPTOR_HANDLE)>(

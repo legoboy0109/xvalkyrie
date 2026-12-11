@@ -380,6 +380,19 @@ void probe(ID3D12Resource *picture) {
 
 std::uint64_t frames_shown() { return presents.load(); }
 
+void swap_chain_presented(IDXGISwapChain *chain) {
+    IDXGISwapChain3 *chain3 = nullptr;
+    if (!chain || FAILED(chain->QueryInterface(IID_PPV_ARGS(&chain3))))
+        return;
+    ID3D12Resource *back = nullptr;
+    if (SUCCEEDED(chain3->GetBuffer(chain3->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back)))) {
+        capture_frame(back);
+        back->Release();
+        ++presents;
+    }
+    chain3->Release();
+}
+
 // What became of each frame, by the token WaitFrameEventX gave for it: a title asks with
 // GetFrameStatisticsX, and an engine holds its next frames until it is told that the ones
 // before were shown. Times are the performance counter's.

@@ -21,6 +21,10 @@ void set_adapter_wrapper(AdapterWrapper wrapper);
 // the title's first direct queue, null before it has one
 ID3D12CommandQueue *direct_queue();
 ID3D12CommandQueue *unwrap_command_queue(ID3D12CommandQueue *queue);
+// A frame the title presents through a swap chain of the host's on its own queue, as an
+// Unreal title does with IDXGISwapChain::Present, rather than PresentX: counted as one and,
+// for XV_CAPTURE, kept. Nothing for a swap chain that is not Direct3D 12's.
+void swap_chain_presented(IDXGISwapChain *chain);
 // a Direct3D 12 resource handed to the title: the console's methods where they differ
 void console_d3d12_resource(void *resource);
 // The console's command list on a host one, as the device makes it for the title, with a
