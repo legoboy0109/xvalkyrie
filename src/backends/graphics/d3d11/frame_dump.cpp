@@ -5,12 +5,13 @@
 #include <cstdlib>
 #include <d3d11.h>
 #include <dxgi.h>
+#include <string>
 #include <vector>
 #include <wrl/client.h>
 
 // XV_FRAME_DUMP=<file.bmp> writes the back buffer of one presented frame (number
 // XV_FRAME_DUMP_AT, 60 if unset) to a file: a way to see what a title draws without
-// looking at the window.
+// looking at the window. XV_FRAME_DUMP_EVERY repeats it.
 namespace xv::graphics::d3d11 {
 namespace {
 using Microsoft::WRL::ComPtr;
@@ -88,11 +89,22 @@ void frame_presented(IDXGISwapChain *swap_chain) {
         const auto *const text = std::getenv("XV_FRAME_DUMP_AT");
         return text ? std::atol(text) : 60;
     }();
-    if (frame != wanted)
+    // XV_FRAME_DUMP_EVERY=<n>: that frame and every nth after it, each to its own file
+    // (<file>-<frame>.bmp): a way to follow a title through its first minute in one run
+    static const long every = [] {
+        const auto *const text = std::getenv("XV_FRAME_DUMP_EVERY");
+        return text ? std::atol(text) : 0;
+    }();
+    if (every > 0 ? frame < wanted || (frame - wanted) % every != 0 : frame != wanted)
         return;
-    const bool written = write_bitmap(path, swap_chain);
+    std::string name = path;
+    if (every > 0) {
+        const auto dot = name.rfind('.');
+        name.insert(dot == std::string::npos ? name.size() : dot, "-" + std::to_string(frame));
+    }
+    const bool written = write_bitmap(name.c_str(), swap_chain);
     std::fprintf(stderr, "[Runtime] frame %ld %s %s\n", frame,
-                 written ? "written to" : "could not be written to", path);
+                 written ? "written to" : "could not be written to", name.c_str());
     std::fflush(stderr);
 }
 } // namespace xv::graphics::d3d11
