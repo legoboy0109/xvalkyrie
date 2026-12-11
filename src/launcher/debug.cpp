@@ -28,6 +28,10 @@ constexpr DebugOption options[] = {
      "Bytes of the title's code changed as it starts, where they are the expected ones: "
      "rva:old:new in hexadecimal, separated by commas.",
      Kind::text, "XV_PATCH"},
+    {"dlc", game_group, "Add-ons (DLC)",
+     "Downloadable content the title finds installed and licensed: the IDs the title knows "
+     "its add-ons by, separated by |.",
+     Kind::text, "XV_DLC"},
     {"skip_draws", graphics, "Skip draws",
      "Draws (DrawInstanced, DrawIndexedInstanced) do nothing.", Kind::flag, "XV_D3D_NO_WORK", "",
      'd'},
