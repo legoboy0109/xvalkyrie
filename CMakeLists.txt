@@ -14,6 +14,11 @@ option(XV_DXVK "Build Direct3D 11 on Vulkan for the vulkan backend (requires mes
 option(XV_PCH "Enable precompiled headers for heavy targets" ON)
 option(XV_CCACHE "Use sccache or ccache when available" ON)
 
+# The MinGW cross-build (proton/build.sh sets it): where the C++/WinRT headers it generated
+# are. The Windows SDK has them for MSVC, mingw-w64 has none.
+set(XV_WINRT_INCLUDE_DIR "" CACHE PATH
+    "Directory with generated C++/WinRT headers (winrt/), for the MinGW cross-build")
+
 if(XV_CCACHE AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
   find_program(XV_COMPILER_LAUNCHER NAMES sccache ccache)
   if(XV_COMPILER_LAUNCHER)

@@ -26,5 +26,18 @@ class Class
         *level = BaseTrust;
         return S_OK;
     }
+#ifndef _MSC_VER
+    // MinGW cross-build: mingw's inspectable.h keeps GetIids pure-virtual (the Windows SDK's
+    // WRL supplies a default under RuntimeClassFlags<WinRt>, our nano-COM-backed stub does
+    // not), so without this every Class<>-derived type stays abstract. An empty IID list is
+    // what the SDK's fallback reports for these placeholder types anyway.
+    STDMETHODIMP GetIids(ULONG *count, IID **iids) override {
+        if (!count || !iids)
+            return E_POINTER;
+        *count = 0;
+        *iids = nullptr;
+        return S_OK;
+    }
+#endif
 };
 } // namespace xv::runtime::durango::winrt

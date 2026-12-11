@@ -115,6 +115,27 @@ Series console's audio decoder (xapu.dll). Its license:
     Broadcom Corporation:
     https://datatracker.ietf.org/ipr/1526/
 
+## Headers of the MinGW build (Microsoft, MIT)
+
+Only the MinGW cross-build of `proton/` uses these; the MSVC build does not.
+
+`proton/dx-headers/d3d12.h`, `dxgicommon.h` and `dxgiformat.h` and
+`proton/mingw/wsl/winadapter.h` and `wrladapter.h` are from
+[microsoft/DirectX-Headers](https://github.com/microsoft/DirectX-Headers).
+`d3d12.h` and `wrladapter.h` are altered: methods that return a structure have
+the shape GCC needs, interfaces have `__CRT_UUID_DECL` entries, and what
+mingw-w64 already defines is left out. The changes are marked `XV patch` and
+`XV-mingw-stub`. The other headers of `proton/mingw` were written for this
+build.
+
+`proton/winrt-headers.sh` downloads, at build time, the C++/WinRT compiler
+([microsoft/cppwinrt](https://github.com/microsoft/cppwinrt), the
+`Microsoft.Windows.CppWinRT` package) and `Windows.winmd` from
+[microsoft/windows-rs](https://github.com/microsoft/windows-rs), and generates
+the `winrt/` headers from them. Neither is in this repository. All three
+projects are MIT licensed; the license text is the one above under
+"xbdepends tables".
+
 ## Libraries
 
 Fetched by CMake at configure time, each under its own license: GLFW,

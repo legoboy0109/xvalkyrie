@@ -333,6 +333,24 @@ class Window final : public IConsoleWindow {
         }
         STDMETHODIMP_(ULONG) AddRef() override { return window->AddRef(); }
         STDMETHODIMP_(ULONG) Release() override { return window->Release(); }
+#ifndef _MSC_VER
+        // MinGW cross-build: mingw keeps all three IInspectable extras pure-virtual and this
+        // class sits directly under ICoreWindowInterop instead of our Class<> base (which
+        // supplies them). Same placeholder answers as elsewhere in this translation unit.
+        STDMETHODIMP GetIids(ULONG *count, IID **iids) override {
+            *count = 0;
+            *iids = nullptr;
+            return S_OK;
+        }
+        STDMETHODIMP GetRuntimeClassName(HSTRING *value) override {
+            constexpr wchar_t name[] = L"Windows.UI.Core.ICoreWindowInterop";
+            return WindowsCreateString(name, static_cast<UINT32>(wcslen(name)), value);
+        }
+        STDMETHODIMP GetTrustLevel(TrustLevel *level) override {
+            *level = BaseTrust;
+            return S_OK;
+        }
+#endif
         STDMETHODIMP get_WindowHandle(HWND *handle) override {
             if (!handle)
                 return E_POINTER;
@@ -448,10 +466,16 @@ void step(const char *text) {
 
 // ICoreImmersiveApplication as the console has it: MainView only, where the desktop's has
 // Views, CreateNewView and then MainView
+DEFINE_GUID(IID_IConsoleImmersiveApplication, 0x1ada0e3e, 0xe4a2, 0x4123, 0xb4, 0x51, 0xdc, 0x96,
+            0xbf, 0x80, 0x04, 0x19);
 MIDL_INTERFACE("1ada0e3e-e4a2-4123-b451-dc96bf800419")
 IConsoleImmersiveApplication : IInspectable {
     virtual HRESULT STDMETHODCALLTYPE get_MainView(ICoreApplicationView * *value) = 0;
 };
+#ifdef __CRT_UUID_DECL
+__CRT_UUID_DECL(xv::runtime::durango::winrt::IConsoleImmersiveApplication, 0x1ada0e3e, 0xe4a2,
+                0x4123, 0xb4, 0x51, 0xdc, 0x96, 0xbf, 0x80, 0x04, 0x19);
+#endif // __CRT_UUID_DECL
 
 class Application : public Class<Application, IActivationFactory, ICoreApplication,
                                  IConsoleImmersiveApplication, ICoreApplicationExit> {

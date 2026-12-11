@@ -15,6 +15,7 @@ namespace xv::surface {
 // The thread that owns a title window and runs its message loop.
 struct TitleWindow::Thread {
     std::thread thread;
+    DWORD window_thread_id = 0; // set by the lambda that creates the window, for WM_QUIT
     std::mutex mutex;
     std::condition_variable changed;
     HWND handle = nullptr;
@@ -172,6 +173,10 @@ TitleWindow::TitleWindow(const std::wstring &title, int width, int height) {
                                             nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (handle)
             SetTimer(handle, caption_timer, 1000, nullptr);
+        {
+            const std::lock_guard lock(state->mutex);
+            state->window_thread_id = GetCurrentThreadId();
+        }
         if (auto *const icon = detail::title_icon(); handle && icon)
             for (const auto size : {ICON_BIG, ICON_SMALL})
                 SendMessageW(handle, WM_SETICON, size, reinterpret_cast<LPARAM>(icon));
@@ -211,7 +216,7 @@ void *detail::title_owner() {
 }
 TitleWindow::~TitleWindow() {
     shown = false;
-    PostThreadMessageW(GetThreadId(thread_->thread.native_handle()), WM_QUIT, 0, 0);
+    PostThreadMessageW(thread_->window_thread_id, WM_QUIT, 0, 0);
     thread_->thread.join();
     delete thread_;
 }

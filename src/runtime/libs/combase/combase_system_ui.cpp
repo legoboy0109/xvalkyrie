@@ -32,6 +32,8 @@ namespace {
 using Microsoft::WRL::Make;
 using Microsoft::WRL::Wrappers::HString;
 
+DEFINE_GUID(IID_IKeyboardOptions, 0x74782f58, 0xda5d, 0x4e31, 0x9e, 0x6e, 0xbd, 0x10, 0xc9, 0x1f,
+            0x1b, 0xe7);
 MIDL_INTERFACE("74782F58-DA5D-4E31-9E6E-BD10C91F1BE7")
 IKeyboardOptions : public IInspectable {
     virtual HRESULT STDMETHODCALLTYPE get_DefaultText(HSTRING * value) = 0;
@@ -49,6 +51,10 @@ IKeyboardOptions : public IInspectable {
     virtual HRESULT STDMETHODCALLTYPE get_InputScope(UINT32 * value) = 0;
     virtual HRESULT STDMETHODCALLTYPE put_InputScope(UINT32 value) = 0;
 };
+#ifdef __CRT_UUID_DECL
+__CRT_UUID_DECL(xv::runtime::durango::winrt::IKeyboardOptions, 0x74782f58, 0xda5d, 0x4e31, 0x9e,
+                0x6e, 0xbd, 0x10, 0xc9, 0x1f, 0x1b, 0xe7);
+#endif // __CRT_UUID_DECL
 
 class KeyboardOptions : public Class<KeyboardOptions, IKeyboardOptions> {
   public:

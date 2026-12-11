@@ -154,8 +154,13 @@ HRESULT STDMETHODCALLTYPE monitor_register(StateMonitor *, void *, void *, std::
 void STDMETHODCALLTYPE monitor_unregister(StateMonitor *, std::int64_t) {}
 // SoundLevel: 0 muted, 1 low, 2 full
 int STDMETHODCALLTYPE monitor_sound_level(StateMonitor *) { return 2; }
-const void *const monitor_vtable[] = {&monitor_query,    &monitor_add_ref,    &monitor_release,
-                                      &monitor_register, &monitor_unregister, &monitor_sound_level};
+// MSVC implicitly converts function pointers to void*; GCC/mingw needs explicit casts here.
+const void *const monitor_vtable[] = {reinterpret_cast<const void *>(&monitor_query),
+                                      reinterpret_cast<const void *>(&monitor_add_ref),
+                                      reinterpret_cast<const void *>(&monitor_release),
+                                      reinterpret_cast<const void *>(&monitor_register),
+                                      reinterpret_cast<const void *>(&monitor_unregister),
+                                      reinterpret_cast<const void *>(&monitor_sound_level)};
 HRESULT WINAPI create_state_monitor(int, int, StateMonitor **monitor) {
     if (!monitor)
         return E_POINTER;

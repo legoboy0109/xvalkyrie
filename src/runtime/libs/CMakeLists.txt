@@ -62,6 +62,14 @@ add_library(xv_runtime_libs STATIC
 
 target_include_directories(xv_runtime_libs PUBLIC ${PROJECT_SOURCE_DIR}/src)
 target_compile_definitions(xv_runtime_libs PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+if(MINGW)
+  # The MinGW cross-build (proton/README.md): generated C++/WinRT headers stand in for the
+  # Windows SDK's, and proton/mingw has the few SDK headers mingw-w64 lacks...
+  target_include_directories(xv_runtime_libs BEFORE PUBLIC
+    "${XV_WINRT_INCLUDE_DIR}" "${PROJECT_SOURCE_DIR}/proton/mingw")
+  # ...and the two media GUIDs it declares but never defines.
+  target_sources(xv_runtime_libs PRIVATE "${PROJECT_SOURCE_DIR}/proton/mingw/media_guids.cpp")
+endif()
 target_link_libraries(xv_runtime_libs PUBLIC xv_shader PRIVATE
   xv_options xv_core xv_host xv_appx xv_game_config xv_runtime_common
   xv_graphics xv_graphics_d3d11 xv_graphics_dxvk xv_input xv_surface
