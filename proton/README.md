@@ -132,4 +132,5 @@ Switches that help, as environment variables in front of `run.sh`:
 - Sound was measured to be there, not listened to.
 - Nothing online: Burnout Paradise says "Connection Problem" once at the start (press A)
   and then plays offline.
-- The Windows (MSVC) build of this branch has not been tried by hand.
+- The Windows (MSVC) build of this branch is compiled and its tests run by the checks on
+  GitHub at every push, but no title has been run with it.
