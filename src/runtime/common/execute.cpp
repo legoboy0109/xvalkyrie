@@ -540,7 +540,9 @@ const TitleModule *title_module(std::string_view file_name, const Resolver &reso
     return &guest->modules.back();
 }
 
-#ifdef _MSC_VER
+std::atomic<void (*)()> fatal_cleanup_fn{nullptr};
+
+#if defined(_MSC_VER) || defined(__MINGW32__)
 // Decorated name of the first type an MSVC C++ exception can be caught as, e.g.
 // ".?AVbad_alloc@std@@". Reads the throw information the compiler emitted.
 void report_cxx_type(const EXCEPTION_RECORD *record) {
@@ -562,6 +564,32 @@ void report_cxx_type(const EXCEPTION_RECORD *record) {
         const auto *type = base + rva(types + 4);
         const auto *name = reinterpret_cast<const char *>(base + rva(type + 4) + 16);
         std::fprintf(stderr, "[Runtime] C++ exception of type %.200s\n", name);
+    }
+    XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) {}
+    // The thrown object itself: an error code or a message is usually in its first words
+    // (std::exception keeps its text's address right after the vtable).
+    XV_TRY {
+        const auto *const object =
+            reinterpret_cast<const std::uint64_t *>(record->ExceptionInformation[1]);
+        if (!object)
+            return;
+        std::fprintf(stderr, "[Runtime] thrown object:");
+        for (int word = 0; word < 6; ++word)
+            std::fprintf(stderr, " %016llx", static_cast<unsigned long long>(object[word]));
+        std::fprintf(stderr, "\n");
+        XV_TRY {
+            const auto *const text = reinterpret_cast<const char *>(object[1]);
+            MEMORY_BASIC_INFORMATION region{};
+            if (text && VirtualQuery(text, &region, sizeof region) && region.State == MEM_COMMIT &&
+                !(region.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+                std::size_t length = 0;
+                while (length < 200 && text[length] >= 0x20 && text[length] < 0x7f)
+                    ++length;
+                if (length >= 4 && !text[length])
+                    std::fprintf(stderr, "[Runtime] its text: %s\n", text);
+            }
+        }
+        XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) {}
     }
     XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) {}
 }
@@ -618,7 +646,7 @@ void report_unwound_stack(const CONTEXT *fault) {
 }
 // what is on a stopped thread's stack from `from` up
 int copy_stack(DWORD64 from, DWORD64 *into, int most) {
-    int count = 0;
+    volatile int count = 0; // read after a fault in the block (MinGW: see seh.hpp)
     XV_TRY {
         for (; count < most; ++count)
             into[count] = reinterpret_cast<const DWORD64 *>(from & ~DWORD64{7})[count];
@@ -628,7 +656,7 @@ int copy_stack(DWORD64 from, DWORD64 *into, int most) {
 }
 // the return addresses of a thread that is suspended, innermost first
 int unwind_frames(CONTEXT context, DWORD64 *frames, int most) {
-    int count = 0;
+    volatile int count = 0; // read after a fault in the block (MinGW: see seh.hpp)
     XV_TRY {
         while (count < most && context.Rip) {
             frames[count++] = context.Rip;
@@ -648,7 +676,6 @@ int unwind_frames(CONTEXT context, DWORD64 *frames, int most) {
     XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) {}
     return count;
 }
-std::atomic<void (*)()> fatal_cleanup_fn{nullptr};
 int report_fault(EXCEPTION_POINTERS *info, bool last = true) {
     const auto *record = info->ExceptionRecord;
     const auto address = reinterpret_cast<std::uint64_t>(record->ExceptionAddress);
@@ -748,7 +775,7 @@ DWORD run_guest(const Start &start) {
     start_static_tls();
     return reinterpret_cast<DWORD (*)()>(start.entry)();
 }
-#ifdef _MSC_VER
+#if defined(_MSC_VER) || defined(__MINGW32__)
 // Threads the title creates itself have no handler of ours around them: this reports
 // their faults the same way before the process ends.
 LONG WINAPI unhandled(EXCEPTION_POINTERS *info) {
@@ -792,6 +819,32 @@ LONG WINAPI unhandled(EXCEPTION_POINTERS *info) {
             detail::report_thread_stacks(info->ContextRecord->Rsp);
     }
     return title_filter ? title_filter(info) : EXCEPTION_CONTINUE_SEARCH;
+}
+// A title that brings its own C++ runtime (a vcruntime140.dll next to its executable) raises
+// its exceptions itself, and that runtime asks the host's loader - through kernel32, which
+// nothing here answers for an Xbox One title - for the image the thrown type is in. The loader
+// does not know a manually mapped image, so the base comes out null, and the runtime then
+// marks the exception as one of "pure" managed code (magic 0x01994000, its old way to tell
+// such a throw), which no catch of native code takes: every exception the title means to
+// handle ends the process instead (Terraria: PartyErrorException on the Party library's
+// networking thread). Both are put right before any frame handler looks at the record.
+LONG WINAPI throw_image_base(EXCEPTION_POINTERS *info) {
+    auto *const record = info->ExceptionRecord;
+    if (record->ExceptionCode != 0xE06D7363 || record->NumberParameters != 4 ||
+        !record->ExceptionInformation[2] || record->ExceptionInformation[3])
+        return EXCEPTION_CONTINUE_SEARCH;
+    const auto *const throw_info =
+        reinterpret_cast<const std::uint8_t *>(record->ExceptionInformation[2]);
+    auto *const base = detail::title_image_base(throw_info);
+    if (!base)
+        return EXCEPTION_CONTINUE_SEARCH;
+    record->ExceptionInformation[3] = reinterpret_cast<ULONG_PTR>(base);
+    std::uint32_t attributes = 0;
+    std::memcpy(&attributes, throw_info, sizeof attributes);
+    constexpr std::uint32_t is_pure = 8;
+    if (record->ExceptionInformation[0] == 0x01994000 && !(attributes & is_pure))
+        record->ExceptionInformation[0] = 0x19930520;
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 // XV_FIRST_CHANCE: exceptions as they happen, also those the title handles itself (engines
 // that catch a thread's fault and only say that it crashed); not thread names or debug text
@@ -1123,6 +1176,8 @@ DWORD WINAPI guest_thread(void *start) {
     XV_TRY { return run_guest(*static_cast<const Start *>(start)); }
     XV_EXCEPT(report_fault(GetExceptionInformation())) { return exit_guest_fault; }
 #else
+    // MinGW: the emulated XV_EXCEPT runs its filter after the stack is unwound, too late
+    // for a fault report. A fault here reaches unhandled() instead, with its stack intact.
     return run_guest(*static_cast<const Start *>(start));
 #endif
 }
@@ -1146,6 +1201,13 @@ struct Stubs {
 #pragma const_seg(".CRT$XLX")
 extern "C" const PIMAGE_TLS_CALLBACK xv_thread_callback = &on_thread;
 #pragma const_seg()
+#elif defined(__MINGW32__)
+// The same with the MinGW CRT: the callback array of its TLS directory is whatever lands in
+// the .CRT$XL* sections, between its own __xl_a and __xl_z.
+extern "C" {
+__attribute__((section(".CRT$XLX"), used)) const PIMAGE_TLS_CALLBACK xv_thread_callback =
+    &on_thread;
+}
 #endif
 
 std::uint64_t detail::guest_offset(const void *address) {
@@ -1225,6 +1287,17 @@ std::filesystem::path system_file(std::string_view module) {
         return {};
     std::error_code error;
     const auto file = guest->system_directory / std::string(module);
+    return std::filesystem::is_regular_file(file, error) ? file : std::filesystem::path{};
+}
+// The C++/CX runtime of Visual Studio 2012. No host has one (Wine only knows vccorlib140), a
+// title built with it does not ship it either: on the console it is part of the system. Used
+// only when the title's folder and its framework packages have none.
+std::filesystem::path console_runtime_file(std::string_view module) {
+    const auto name = lower(module);
+    if (!guest || guest->system_directory.empty() || name != "vccorlib110.dll")
+        return {};
+    std::error_code error;
+    const auto file = guest->system_directory / name;
     return std::filesystem::is_regular_file(file, error) ? file : std::filesystem::path{};
 }
 } // namespace
@@ -1378,6 +1451,11 @@ std::uint32_t execute(const std::filesystem::path &path, std::span<const std::ui
                 const auto exported = library->exports.find(std::string(symbol));
                 return exported == library->exports.end() ? make_stub(name) : exported->second;
             }
+            if (const auto file = console_runtime_file(module); !file.empty())
+                if (const auto *library = title_module(module, resolve, file)) {
+                    const auto exported = library->exports.find(std::string(symbol));
+                    return exported == library->exports.end() ? make_stub(name) : exported->second;
+                }
         }
         auto *const function = detail::resolve(registry, module, symbol).function;
         if (!function)
@@ -1441,9 +1519,10 @@ std::uint32_t execute(const std::filesystem::path &path, std::span<const std::ui
             start.libraries.emplace_back(reinterpret_cast<void *>(module.entry),
                                          reinterpret_cast<void *>(module.base));
     }
-#ifdef _MSC_VER
+#if defined(_MSC_VER) || defined(__MINGW32__)
     SetUnhandledExceptionFilter(&unhandled);
     AddVectoredExceptionHandler(1, &missing_instruction);
+    AddVectoredExceptionHandler(1, &throw_image_base);
     if (std::getenv("XV_FIRST_CHANCE"))
         AddVectoredExceptionHandler(0, &first_chance);
     set_breakpoints(reinterpret_cast<std::uint8_t *>(state.base));
@@ -1541,6 +1620,8 @@ void detail::report_thread_stacks(std::uint64_t own_stack) {
         ResumeThread(threads[index]);
 }
 namespace detail {
+// fatal_cleanup_fn exists on every build (see above), so the real definition serves both
+// toolchains; the MinGW no-op stub this replaced left heaps.cpp's extern reference dangling.
 void set_fatal_cleanup(void (*fn)()) { fatal_cleanup_fn.store(fn); }
 } // namespace detail
 } // namespace xv::runtime

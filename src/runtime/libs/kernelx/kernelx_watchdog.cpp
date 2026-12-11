@@ -30,26 +30,45 @@ std::int64_t now() {
 }
 // The return addresses of a suspended thread, from where it is, into `frames`: nothing is
 // allocated while it is suspended, as it may hold the heap's lock.
+// whether `address` is committed memory with one of these protections
+bool memory_is(DWORD64 address, DWORD protections) {
+    MEMORY_BASIC_INFORMATION region{};
+    return VirtualQuery(reinterpret_cast<const void *>(address), &region, sizeof region) &&
+           region.State == MEM_COMMIT && (region.Protect & protections) &&
+           !(region.Protect & PAGE_GUARD);
+}
 template <std::size_t Most>
 std::size_t frames_of(HANDLE thread, std::array<DWORD64, Most> &frames) {
-    std::size_t count = 0;
+    // (read after a fault is caught: see XV_TRY)
+    volatile std::size_t count = 0;
     CONTEXT context{};
     context.ContextFlags = CONTEXT_FULL;
-    if (GetThreadContext(thread, &context))
-        for (; count < Most && context.Rip; ++count) {
-            frames[count] = context.Rip;
-            DWORD64 base = 0;
-            auto *const function = RtlLookupFunctionEntry(context.Rip, &base, nullptr);
-            if (!function) { // a leaf: the return address is on top of the stack
-                context.Rip = *reinterpret_cast<DWORD64 *>(context.Rsp);
-                context.Rsp += 8;
-                continue;
+    constexpr DWORD code =
+        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    constexpr DWORD data = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | code;
+    // A thread stopped just anywhere (a prologue, a title's hand-written assembly, generated
+    // code) can send the walk into what is neither code nor stack, and the unwinder reads
+    // through it: the walk ends where the next step would, and a fault inside ends it too.
+    XV_TRY {
+        if (GetThreadContext(thread, &context))
+            for (; count < Most && context.Rip && memory_is(context.Rip, code) &&
+                   memory_is(context.Rsp, data);
+                 count = count + 1) {
+                frames[count] = context.Rip;
+                DWORD64 base = 0;
+                auto *const function = RtlLookupFunctionEntry(context.Rip, &base, nullptr);
+                if (!function) { // a leaf: the return address is on top of the stack
+                    context.Rip = *reinterpret_cast<DWORD64 *>(context.Rsp);
+                    context.Rsp += 8;
+                    continue;
+                }
+                void *handler_data = nullptr;
+                DWORD64 frame = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, context.Rip, function, &context,
+                                 &handler_data, &frame, nullptr);
             }
-            void *handler_data = nullptr;
-            DWORD64 frame = 0;
-            RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, context.Rip, function, &context,
-                             &handler_data, &frame, nullptr);
-        }
+    }
+    XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) {}
     return count;
 }
 void dump_thread(DWORD id) {
@@ -156,6 +175,21 @@ void watch() {
         }
     }).detach();
 }
+// How much a thread has run, in processor cycles. Wine has no QueryThreadCycleTime (it fails
+// with ERROR_CALL_NOT_IMPLEMENTED), so there the thread's kernel and user times stand in,
+// scaled as if at 3 GHz: only differences between two looks are used.
+bool thread_cycles(HANDLE thread, ULONG64 *cycles) {
+    if (QueryThreadCycleTime(thread, cycles))
+        return true;
+    FILETIME created, exited, kernel, user;
+    if (!GetThreadTimes(thread, &created, &exited, &kernel, &user))
+        return false;
+    const auto ticks = [](const FILETIME &time) {
+        return static_cast<ULONG64>(time.dwHighDateTime) << 32 | time.dwLowDateTime;
+    };
+    *cycles = (ticks(kernel) + ticks(user)) * 300 + 1; // 100 ns each; never 0, "not seen yet"
+    return true;
+}
 // XV_PROFILE=<ms>: every so many milliseconds, the stack of each thread that has run since the
 // last look, and every 10 seconds the 30 stacks seen most (their first 12 frames), with how
 // many looks found each: where the process spends its time.
@@ -186,7 +220,7 @@ void profile(unsigned period) {
                 auto &[thread, cycles] = at->second;
                 ULONG64 now_cycles = 0;
                 if (WaitForSingleObject(thread, 0) == WAIT_OBJECT_0 ||
-                    !QueryThreadCycleTime(thread, &now_cycles)) {
+                    !thread_cycles(thread, &now_cycles)) {
                     CloseHandle(thread);
                     at = threads.erase(at);
                     continue;
