@@ -81,15 +81,21 @@ template <class T> T *object_of(const std::uint32_t *descriptor, std::uint32_t k
 // the buffer a V# points into, and how far into it
 ID3D11Buffer *buffer_at(const std::uint32_t *descriptor, UINT &offset) {
     const auto address = (std::uintptr_t{descriptor[1] & 0xffff} << 32) | descriptor[0];
-    const std::lock_guard lock(mutex);
-    auto found = buffers.upper_bound(address);
-    if (found == buffers.begin())
-        return nullptr;
-    --found;
-    if (address >= found->second.end)
-        return nullptr;
-    offset = static_cast<UINT>(address - found->first);
-    return found->second.buffer;
+    ID3D11Buffer *buffer = nullptr;
+    {
+        const std::lock_guard lock(mutex);
+        auto found = buffers.upper_bound(address);
+        if (found == buffers.begin())
+            return nullptr;
+        --found;
+        if (address >= found->second.end)
+            return nullptr;
+        offset = static_cast<UINT>(address - found->first);
+        buffer = found->second.buffer;
+    }
+    // found by its address to be bound as it is: the host's buffer is what gets read
+    modules::placement_host_use(buffer);
+    return buffer;
 }
 
 struct Register {

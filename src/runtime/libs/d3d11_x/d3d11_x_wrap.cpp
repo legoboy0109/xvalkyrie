@@ -4,10 +4,12 @@
 #include "runtime/common/runtime.hpp"
 #include "runtime/libs/d3d11_x/d3d11_x_descriptors.hpp"
 #include "runtime/libs/d3d11_x/d3d11_x_layout.hpp"
+#include "runtime/libs/xmem/xmem_placement.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <d3d11_1.h>
 #include <d3d11sdklayers.h>
 #include <intrin.h>
@@ -30,8 +32,36 @@ struct Header {
     const Layout *layout;
     Kind kind;
     std::atomic<ULONG> references;
+    // let go of entirely, and waiting for collect_released; the frame it was let go of in
+    bool released = false;
+    std::uint64_t released_at = 0;
 };
 Header *header(void *object) { return static_cast<Header *>(object) - 1; }
+// The console's objects count their references in the object itself, at +0xC (its driver's
+// "lock inc [rcx+0xc]"), where a title may look: Burnout Paradise takes a view whose count
+// there is zero for one that is let go of, and binds nothing in its place - no texture at
+// all. Ours is kept in step with the header's, which stays the one that decides.
+// An object let go of more often than it was held stays at none, as the console's does
+// (its driver adds the one back).
+constexpr std::size_t visible_references = 0xc;
+ULONG counted(Header *info, long change) {
+    ULONG now = 0;
+    if (change > 0) {
+        now = ++info->references;
+    } else {
+        auto current = info->references.load();
+        do {
+            if (!current)
+                return 0;
+        } while (!info->references.compare_exchange_weak(current, current - 1));
+        now = current - 1;
+    }
+    if (info->layout->words > 1)
+        InterlockedExchangeAdd(reinterpret_cast<volatile LONG *>(
+                                   reinterpret_cast<std::byte *>(info + 1) + visible_references),
+                               change);
+    return now;
+}
 bool ours(void *object) {
     if (!object || reinterpret_cast<std::uintptr_t>(object) < 0x10000 + sizeof(Header))
         return false;
@@ -41,6 +71,37 @@ bool ours(void *object) {
 
 std::mutex mutex;
 std::map<IUnknown *, void *> objects; // host -> ours, for as long as ours lives
+
+// XV_D3D_HISTORY: every reference taken and let go of, kept in memory (the last million),
+// for dump_history to say what became of an object: who let go of it last, and whether
+// its address was another object's before.
+struct Event {
+    void *object;
+    IUnknown *host;
+    void *caller;
+    std::uint64_t frame;
+    ULONG left;
+    Kind kind;
+    char what; // c: made, w: handed out again, a: AddRef, r: Release, u: used when not ours
+};
+std::mutex history_mutex;
+std::vector<Event> history;
+std::size_t history_next = 0;
+bool recording() {
+    static const bool enabled = std::getenv("XV_D3D_HISTORY") != nullptr;
+    return enabled;
+}
+void record(void *object, IUnknown *host, Kind kind, char what, ULONG left, void *caller) {
+    if (!recording())
+        return;
+    constexpr std::size_t limit = 1u << 20;
+    const Event event{object, host, caller, graphics::frames_presented(), left, kind, what};
+    const std::lock_guard lock(history_mutex);
+    if (history.size() < limit)
+        history.push_back(event);
+    else
+        history[history_next++ % limit] = event;
+}
 
 bool trace() {
     static const bool enabled = std::getenv("XV_D3D_TRACE") != nullptr;
@@ -125,13 +186,14 @@ Word call(void *self, const Method &method, bool in_object, std::size_t index, W
         auto &value = arguments[fix.argument - 1];
         if (fix.type == Fix::in) {
             value = reinterpret_cast<Word>(unwrap(reinterpret_cast<void *>(value)));
+            modules::placement_host_use(reinterpret_cast<void *>(value));
         } else if (fix.type == Fix::in_array && value) {
             const auto count = static_cast<std::uint32_t>(arguments[fix.other - 1]);
             if (count > array_limit)
                 return static_cast<Word>(E_INVALIDARG);
             auto *const source = reinterpret_cast<void **>(value);
             for (std::uint32_t item = 0; item < count; ++item)
-                arrays[i][item] = unwrap(source[item]);
+                modules::placement_host_use(arrays[i][item] = unwrap(source[item]));
             value = reinterpret_cast<Word>(arrays[i]);
         }
     }
@@ -143,6 +205,49 @@ Word call(void *self, const Method &method, bool in_object, std::size_t index, W
     const auto result =
         function(info->host, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10]);
     report_debug_messages(info->layout->name, where, position);
+    // XV_SYNC_DRAWS=1: waits for the GPU after every draw of the immediate context, and says
+    // which draw it does not finish: a lost device is reported frames after its draw otherwise
+    if (method.draws && std::getenv("XV_SYNC_DRAWS")) {
+        auto *const context = static_cast<ID3D11DeviceContext *>(info->host);
+        ID3D11Device *device = nullptr;
+        context->GetDevice(&device);
+        ID3D11Query *query = nullptr;
+        const D3D11_QUERY_DESC desc{D3D11_QUERY_EVENT, 0};
+        static std::atomic<std::uint64_t> draws{0};
+        if (context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE && device &&
+            SUCCEEDED(device->CreateQuery(&desc, &query))) {
+            context->End(query);
+            context->Flush();
+            const auto begin = GetTickCount64();
+            while (context->GetData(query, nullptr, 0, 0) == S_FALSE &&
+                   GetTickCount64() - begin < 3000)
+                Sleep(0);
+            if (const auto waited = GetTickCount64() - begin; waited >= 3000) {
+                ID3D11VertexShader *vs = nullptr;
+                ID3D11PixelShader *ps = nullptr;
+                context->VSGetShader(&vs, nullptr, nullptr);
+                context->PSGetShader(&ps, nullptr, nullptr);
+                std::fprintf(stderr,
+                             "[Sync] draw %llu (host slot %u, from image+0x%llx, arguments %llx "
+                             "%llx %llx): not finished after %llu ms, vertex shader %p pixel "
+                             "shader %p\n",
+                             static_cast<unsigned long long>(draws.load() + 1), method.host,
+                             static_cast<unsigned long long>(detail::guest_offset(caller)),
+                             arguments[0], arguments[1], arguments[2],
+                             static_cast<unsigned long long>(waited), static_cast<void *>(vs),
+                             static_cast<void *>(ps));
+                std::fflush(stderr);
+                if (vs)
+                    vs->Release();
+                if (ps)
+                    ps->Release();
+            }
+            query->Release();
+        }
+        ++draws;
+        if (device)
+            device->Release();
+    }
     // A creation the host refuses is usually a console-only value in the description,
     // which is the first argument: show it.
     if (FAILED(static_cast<HRESULT>(result)) && method.fixes[0].type != Fix::none &&
@@ -259,7 +364,7 @@ HRESULT STDMETHODCALLTYPE query(void *self, REFIID iid, void **object) {
                 return E_NOINTERFACE;
             check->Release();
         }
-        ++info->references;
+        counted(info, 1);
         *object = self;
         return S_OK;
     }
@@ -268,7 +373,7 @@ HRESULT STDMETHODCALLTYPE query(void *self, REFIID iid, void **object) {
     constexpr GUID annotation{
         0xb2daad8b, 0x03d4, 0x4dbf, {0x95, 0xeb, 0x32, 0xab, 0x4b, 0x63, 0xd0, 0xab}};
     if (info->kind == Kind::context && iid == annotation) {
-        ++info->references;
+        counted(info, 1);
         *object = self;
         return S_OK;
     }
@@ -314,12 +419,50 @@ HRESULT STDMETHODCALLTYPE query(void *self, REFIID iid, void **object) {
     }
     return result;
 }
-ULONG STDMETHODCALLTYPE add_ref(void *self) { return ++header(self)->references; }
+// What a title has let go of entirely is not gone at once on the console: its driver puts
+// the object away later, and a title may still use it meanwhile. Burnout Paradise lets go
+// of a texture and writes to it (Map) later in the same frame. So the objects a device
+// makes are kept for two more frames, usable, with no references - and are the title's
+// again if it is handed one of them before then.
+constexpr std::uint64_t frames_kept = 2;
+std::vector<void *> released; // with `mutex`
+bool outlives_release(Kind kind) {
+    return kind == Kind::buffer || kind == Kind::texture1d || kind == Kind::texture2d ||
+           kind == Kind::texture3d || kind == Kind::view || kind == Kind::state ||
+           kind == Kind::child;
+}
+// the object is in no list any more, and nobody holds it
+void destroy(Header *info) {
+    forget_described(info->host);
+    info->host->Release();
+    // (not a plain store, which the compiler drops before the free: a title's stale pointer
+    // would still pass for an object of ours)
+    SecureZeroMemory(&info->magic, sizeof info->magic);
+    info->~Header();
+    std::free(info);
+}
+
+ULONG STDMETHODCALLTYPE add_ref(void *self) {
+    auto *const info = header(self);
+    const auto now = counted(info, 1);
+    record(self, info->host, info->kind, 'a', now, _ReturnAddress());
+    return now;
+}
 ULONG STDMETHODCALLTYPE release(void *self) {
     auto *const info = header(self);
-    const auto left = --info->references;
+    const auto left = counted(info, -1);
+    record(self, info->host, info->kind, 'r', left, _ReturnAddress());
     if (left)
         return left;
+    if (outlives_release(info->kind)) {
+        const std::lock_guard lock(mutex);
+        info->released_at = graphics::frames_presented();
+        if (!info->released) {
+            info->released = true;
+            released.push_back(self);
+        }
+        return 0;
+    }
     {
         const std::lock_guard lock(mutex);
         // someone may have been handed the object again in the meantime
@@ -329,11 +472,7 @@ ULONG STDMETHODCALLTYPE release(void *self) {
             found != objects.end() && found->second == self)
             objects.erase(found);
     }
-    forget_described(info->host);
-    info->host->Release();
-    info->magic = 0;
-    info->~Header();
-    std::free(info);
+    destroy(info);
     return 0;
 }
 
@@ -427,7 +566,8 @@ void *wrap(void *host_object, Kind kind) {
     }
     const std::lock_guard lock(mutex);
     if (const auto existing = objects.find(host); existing != objects.end()) {
-        ++header(existing->second)->references;
+        const auto now = counted(header(existing->second), 1);
+        record(existing->second, host, kind, 'w', now, _ReturnAddress());
         host->Release(); // ours already holds one
         return existing->second;
     }
@@ -448,12 +588,68 @@ void *wrap(void *host_object, Kind kind) {
         else if (description.words > 1 && index >= table + 3)
             words[index] = slot_function(method, object_entries[index]);
     }
+    if (description.words > 1) {
+        const LONG one = 1; // the reference this returns with
+        std::memcpy(reinterpret_cast<std::byte *>(words) + visible_references, &one, sizeof one);
+    }
     if (description.words > 1 && kind != Kind::context)
         describe(words, host);
     // titles then hand resource tables to SetFastResources_Debug instead of writing packets
     if (kind == Kind::context && description.out_of_line)
         reinterpret_cast<std::uint8_t *>(words)[description.out_of_line] = 0x3;
     objects.emplace(host, words);
+    record(words, host, kind, 'c', 1, _ReturnAddress());
     return words;
+}
+
+void collect_released() {
+    std::vector<Header *> gone;
+    {
+        const std::lock_guard lock(mutex);
+        const auto now = graphics::frames_presented();
+        std::erase_if(released, [&](void *object) {
+            auto *const info = header(object);
+            if (info->references) { // the title's again
+                info->released = false;
+                return true;
+            }
+            if (info->released_at + frames_kept > now)
+                return false;
+            if (const auto found = objects.find(info->host);
+                found != objects.end() && found->second == object)
+                objects.erase(found);
+            gone.push_back(info);
+            return true;
+        });
+    }
+    for (auto *const info : gone)
+        destroy(info);
+}
+
+void dump_history(void *object) {
+    auto *const host = ours(object) ? header(object)->host : nullptr;
+    const std::lock_guard lock(history_mutex);
+    std::fprintf(stderr, "[Runtime] history of %p (host %p)%s:\n", object,
+                 static_cast<void *>(host), recording() ? "" : ": not kept, set XV_D3D_HISTORY");
+    const auto size = history.size();
+    for (std::size_t i = 0; i < size; ++i) {
+        const auto &event = history[(history_next + i) % size];
+        if (event.object == object || (host && event.host == host))
+            std::fprintf(stderr,
+                         "[Runtime]   frame %llu %c %p host %p kind %d: %lu left, from %s\n",
+                         static_cast<unsigned long long>(event.frame), event.what, event.object,
+                         static_cast<void *>(event.host), static_cast<int>(event.kind),
+                         static_cast<unsigned long>(event.left),
+                         detail::guest_location(event.caller).c_str());
+    }
+    std::fflush(stderr);
+}
+void report_stranger(void *object, const char *use) {
+    static std::atomic<int> told{0};
+    if (!recording() || !object || ours(object) || told++ >= 8)
+        return;
+    std::fprintf(stderr, "[Runtime] Direct3D %s of %p, which is no object of ours (any more)\n",
+                 use, object);
+    dump_history(object);
 }
 } // namespace xv::runtime::durango::d3d11x

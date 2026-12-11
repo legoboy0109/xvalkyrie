@@ -1,4 +1,5 @@
 #include "runtime/libs/xmem/xmem_placement.hpp"
+#include "backends/graphics/backend.hpp"
 #include "runtime/common/runtime.hpp"
 #include "runtime/libs/xg_x/xg_x.hpp"
 #include "runtime/libs/xmem/xmem.hpp"
@@ -10,9 +11,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <execution>
+#include <intrin.h>
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <string>
+#include <unordered_map>
 #include <vector>
 #include <windows.h>
 
@@ -31,12 +35,37 @@ struct Placement {
     // again: the title's storage queues write a placement's memory a page at a time
     mutable bool guarded = false;
     std::uint64_t uploaded_at = 0, uploads = 0;
+    // the frame a Direct3D 11 texture was last uploaded in (see upload_placements)
+    std::uint64_t uploaded_frame = ~std::uint64_t{0};
+    // A constant buffer bound out of this memory itself (placement_read_directly): no copy of
+    // it is kept in the host's buffer, so it is neither watched nor uploaded. `host_used`
+    // once the host's buffer was used after all, which ends that for good.
+    bool direct = false, host_used = false;
     bool looked = false;   // waiting for its memory, and looked at once since (take_d3d12_uploads)
     bool streamed = false; // written since its upload by the host for the title, not by the title
+    // A big buffer is watched and uploaded a chunk at a time: a title that rewrites a few
+    // kilobytes of a 100 MB buffer each frame (Burnout Paradise's) would otherwise have all of
+    // it copied each frame. Empty for a placement taken whole; else one flag per chunk, set
+    // while the chunk is written since its upload and so not guarded.
+    std::vector<std::uint8_t> chunks;
 };
+// where each Direct3D 11 resource's placement starts: asked at every fast bind of a constant
+// buffer, thousands of times a frame, which a walk through all the placements is too slow for
+std::unordered_map<ID3D11Resource *, std::uintptr_t> starts;
+// How many placements are read directly: placement_host_use is asked at every use of a host
+// object, and has nothing to look up while there is none.
+std::atomic<unsigned> direct_placements{0};
 void release(Placement &placement) {
-    if (placement.resource)
+    if (placement.direct) {
+        placement.direct = false;
+        --direct_placements;
+    }
+    if (placement.resource) {
+        if (const auto known = starts.find(placement.resource);
+            known != starts.end() && known->second == placement.start)
+            starts.erase(known);
         placement.resource->Release();
+    }
     if (placement.d3d12)
         placement.d3d12->Release();
 }
@@ -103,6 +132,30 @@ void protect(const Placement &placement, DWORD protection) {
     for (const auto &[start, end] : other_views(placement.start, placement.end))
         protect(start, end, protection);
 }
+// Chunks start on a page, so that no page is shared by two of them: one made writable would
+// leave the other unwatched.
+constexpr std::uintptr_t chunk_bytes = 64 * 1024;
+std::uintptr_t chunk_base(const Placement &placement) { return page_down(placement.start); }
+void protect_chunk(const Placement &placement, std::size_t chunk, DWORD protection) {
+    const auto first = std::max(placement.start, chunk_base(placement) + chunk * chunk_bytes);
+    const auto last = std::min(placement.end, chunk_base(placement) + (chunk + 1) * chunk_bytes);
+    protect(first, last, protection);
+    for (const auto &[start, end] : other_views(first, last))
+        protect(start, end, protection);
+}
+// the chunks that hold [first, last) are written: set free to be written
+void mark_chunks(Placement &placement, std::uintptr_t first, std::uintptr_t last) {
+    first = std::max(first, placement.start);
+    last = std::min(last, placement.end);
+    if (first >= last)
+        return;
+    for (auto chunk = (first - chunk_base(placement)) / chunk_bytes;
+         chunk <= (last - 1 - chunk_base(placement)) / chunk_bytes; ++chunk)
+        if (!placement.chunks[chunk]) {
+            placement.chunks[chunk] = 1;
+            protect_chunk(placement, chunk, PAGE_READWRITE);
+        }
+}
 // memory the host is writing for the title (see TitleWrite), at each address it is seen at:
 // its placements are guarded again when it is done
 std::vector<std::pair<std::uintptr_t, std::uintptr_t>> writing;
@@ -113,7 +166,7 @@ bool being_written(const Placement &placement) {
     });
 }
 void guard(const Placement &placement) {
-    if (!being_written(placement))
+    if (!placement.direct && !being_written(placement))
         protect(placement, PAGE_READONLY);
 }
 bool writable(std::uintptr_t address) {
@@ -139,11 +192,17 @@ LONG CALLBACK written(EXCEPTION_POINTERS *exception) {
                 break;
             if (written >= page_down(placement.start) && written < page_up(placement.end)) {
                 ours = true;
+                // one read directly shares this page with a watched one: only made writable
+                if (placement.direct)
+                    continue;
                 if (!placement.dirty)
                     dirty.push_back(placement.start);
                 placement.dirty = true;
                 placement.streamed = false;
-                protect(placement, PAGE_READWRITE);
+                if (placement.chunks.empty())
+                    protect(placement, PAGE_READWRITE);
+                else
+                    mark_chunks(placement, written, written + 1);
             }
         }
     };
@@ -221,6 +280,10 @@ struct XgTexture2D {
     UINT width, height, mips, array_size, format, sample_count, sample_quality, usage, bind_flags,
         cpu_access, misc_flags, esram_offset, esram_usage, tile_mode, pitch;
 };
+// The pitch the title gave a tiled texture is its linear row pitch in bytes, which the tiling
+// ignores on the console; the console's XG takes it for a width in elements instead and sizes
+// the texture four times too big (Burnout Paradise: 256x256 RGBA8 at pitch 1024 is 1 MB),
+// so that reading it runs off the title's memory. A tiled texture's XG gets no pitch.
 using CreateComputer = HRESULT(WINAPI *)(const XgTexture2D *, void **);
 using Copy = HRESULT(WINAPI *)(void *, void *, UINT, UINT, const void *, UINT, UINT);
 CreateComputer console_xg() {
@@ -303,7 +366,7 @@ bool detile(ID3D11DeviceContext *context, ID3D11Texture2D *texture,
                          0,
                          0,
                          placement.tile_mode,
-                         placement.pitch};
+                         0}; // none: see above
     void *computer = nullptr;
     if (const auto made = make_computer(xg, &computer); FAILED(made) || !computer) {
         if (static std::atomic<bool> told{false}; made != E_NOTIMPL && !told.exchange(true))
@@ -332,6 +395,29 @@ bool detile(ID3D11DeviceContext *context, ID3D11Texture2D *texture,
         }
     reinterpret_cast<ULONG(WINAPI *)(void *)>(vtable[1])(computer);
     return ok;
+}
+// the chunks of a big buffer written since its last upload, a run of them at a time
+void upload_chunks(ID3D11DeviceContext *context, Placement &placement) {
+    const auto base = chunk_base(placement);
+    for (std::size_t chunk = 0; chunk < placement.chunks.size();) {
+        if (!placement.chunks[chunk]) {
+            ++chunk;
+            continue;
+        }
+        auto end = chunk;
+        while (end < placement.chunks.size() && placement.chunks[end])
+            placement.chunks[end++] = 0;
+        // guarded before it is read, as a whole placement is
+        const auto first = std::max(placement.start, base + chunk * chunk_bytes);
+        const auto last = std::min(placement.end, base + end * chunk_bytes);
+        for (auto again = chunk; again < end; ++again)
+            protect_chunk(placement, again, PAGE_READONLY);
+        const D3D11_BOX box{static_cast<UINT>(first - placement.start), 0, 0,
+                            static_cast<UINT>(last - placement.start),  1, 1};
+        context->UpdateSubresource(placement.resource, 0, &box,
+                                   reinterpret_cast<const void *>(first), 0, 0);
+        chunk = end;
+    }
 }
 void upload(ID3D11DeviceContext *context, const Placement &placement) {
     auto *const resource = placement.resource;
@@ -396,7 +482,7 @@ std::size_t tiled_texture_bytes(ID3D11Texture2D *texture, UINT tile_mode, UINT p
                          0,
                          0,
                          tile_mode,
-                         pitch};
+                         0}; // none: see above
     void *computer = nullptr;
     if (FAILED(make_computer(xg, &computer)) || !computer)
         return 0;
@@ -449,9 +535,24 @@ void track_placement(ID3D11Resource *resource, const void *address, UINT tile_mo
     // before its first use
     const auto &placement =
         placements[start] = {resource, start, start + bytes, tile_mode > 1, tile_mode, pitch};
+    starts[resource] = start;
     if (placement.dirty)
         dirty.push_back(start);
-    guard(placement);
+    // a big buffer the host takes parts of. Burnout Paradise's is a 100 MB constant buffer
+    // (D3D11's runtime refuses a box for one; the host here, DXVK, does not)
+    constexpr std::size_t chunked_from = 4u << 20;
+    if (resource && bytes >= chunked_from && tile_mode <= 1) {
+        D3D11_RESOURCE_DIMENSION dim{};
+        resource->GetType(&dim);
+        D3D11_BUFFER_DESC buffer{};
+        if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
+            static_cast<ID3D11Buffer *>(resource)->GetDesc(&buffer);
+            if (buffer.Usage == D3D11_USAGE_DEFAULT)
+                placements[start].chunks.assign(
+                    (page_up(start + bytes) - page_down(start) + chunk_bytes - 1) / chunk_bytes, 0);
+        }
+    }
+    guard(placements[start]);
 }
 
 bool placement_data(const D3D11_TEXTURE2D_DESC &desc, const void *address,
@@ -477,12 +578,14 @@ void unguard(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>> &range
             auto &placement = (--at)->second;
             if (placement.start + largest < first)
                 break;
-            if (placement.end <= first || placement.start >= last)
+            if (placement.end <= first || placement.start >= last || placement.direct)
                 continue;
             if (!placement.dirty)
                 dirty.push_back(placement.start), placement.streamed = true;
             placement.dirty = true;
-            if (placement.guarded)
+            if (!placement.chunks.empty())
+                mark_chunks(placement, first, last);
+            else if (placement.guarded)
                 protect(placement, PAGE_READWRITE);
         }
 }
@@ -515,6 +618,75 @@ TitleWrite::~TitleWrite() {
     unguard(ranges_);
 }
 
+// where a resource's placement starts, 0 for one that has none
+std::uintptr_t placement_address_of(ID3D11Resource *resource) {
+    const std::lock_guard lock(mutex);
+    const auto known = starts.find(resource);
+    if (known == starts.end())
+        return 0;
+    const auto found = placements.find(known->second);
+    return found != placements.end() && found->second.resource == resource ? known->second : 0;
+}
+bool placement_read_directly(ID3D11Resource *resource) {
+    const std::lock_guard lock(mutex);
+    const auto known = starts.find(resource);
+    if (known == starts.end())
+        return false;
+    const auto found = placements.find(known->second);
+    if (found == placements.end() || found->second.resource != resource)
+        return false;
+    auto &placement = found->second;
+    if (placement.direct)
+        return true;
+    if (placement.host_used)
+        return false;
+    // only a buffer that can be nothing but a constant buffer: its uses are few, and
+    // placement_host_use is told of each
+    D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+    resource->GetType(&dimension);
+    D3D11_BUFFER_DESC desc{};
+    if (dimension == D3D11_RESOURCE_DIMENSION_BUFFER)
+        static_cast<ID3D11Buffer *>(resource)->GetDesc(&desc);
+    if (desc.BindFlags != D3D11_BIND_CONSTANT_BUFFER) {
+        placement.host_used = true;
+        return false;
+    }
+    placement.direct = true;
+    ++direct_placements;
+    // written freely from now on: what is in the host's buffer is no longer looked at
+    placement.dirty = false;
+    std::fill(placement.chunks.begin(), placement.chunks.end(), std::uint8_t{1});
+    protect(placement, PAGE_READWRITE);
+    std::fprintf(stderr,
+                 "[Runtime] a constant buffer of %zu KB is read out of the title's memory at "
+                 "each bind: its memory is no longer watched\n",
+                 static_cast<std::size_t>(placement.end - placement.start) >> 10);
+    return true;
+}
+void placement_host_use(void *host_object) {
+    if (!direct_placements.load(std::memory_order_relaxed))
+        return;
+    const std::lock_guard lock(mutex);
+    const auto known = starts.find(static_cast<ID3D11Resource *>(host_object));
+    if (known == starts.end())
+        return;
+    const auto found = placements.find(known->second);
+    if (found == placements.end() || found->second.resource != host_object || !found->second.direct)
+        return;
+    auto &placement = found->second;
+    placement.direct = false;
+    placement.host_used = true;
+    --direct_placements;
+    // all of it may have been written while it was not watched: uploaded whole at the next
+    // draw (every chunk is marked written), and watched again from there
+    if (!placement.dirty)
+        dirty.push_back(placement.start);
+    placement.dirty = true;
+    std::fprintf(stderr,
+                 "[Runtime] that constant buffer is used by the host after all (%s): its "
+                 "memory is watched again\n",
+                 detail::guest_location(_ReturnAddress()).c_str());
+}
 bool readable_memory(std::uint64_t address, std::size_t bytes) {
     return readable(static_cast<std::uintptr_t>(address), bytes);
 }
@@ -538,14 +710,35 @@ void upload_placements(ID3D11DeviceContext *context) {
     };
     const std::lock_guard lock(mutex);
     std::vector<std::uintptr_t> kept;
+    const auto frame = graphics::frames_presented();
     for (const auto start : dirty) {
         const auto found = placements.find(start);
         if (found == placements.end() || !found->second.dirty)
             continue;
+        if (found->second.direct) {
+            found->second.dirty = false;
+            continue;
+        }
         // uploaded by whoever submits Direct3D 12 work, or when the host is done writing it
         if (found->second.d3d12 || being_written(found->second)) {
             kept.push_back(start);
             continue;
+        }
+        D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+        if (found->second.resource)
+            found->second.resource->GetType(&dim);
+        // A texture is taken once a frame at most. A title that streams its world in writes
+        // a texture's memory a piece at a time while it goes on drawing (Burnout Paradise's
+        // city): taken again at every draw, each texture was read out of its tiling
+        // thousands of times, and a frame took seconds. The console's GPU reads the memory
+        // whenever it gets to the draw, so nothing can count on a write between two draws
+        // of a frame being seen by the second. It stays writable, unwatched, until then.
+        if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+            if (found->second.uploaded_frame == frame) {
+                kept.push_back(start);
+                continue;
+            }
+            found->second.uploaded_frame = frame;
         }
         // memory the title has let go of: what was in it is all the resource gets
         if (!readable(found->second.start, found->second.end - found->second.start)) {
@@ -556,10 +749,11 @@ void upload_placements(ID3D11DeviceContext *context) {
         // watched again before it is read: a write while it is read is not missed, it makes
         // the placement dirty for the next upload
         found->second.dirty = false;
+        if (!found->second.chunks.empty()) {
+            upload_chunks(context, found->second);
+            continue;
+        }
         guard(found->second);
-        D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
-        if (found->second.resource)
-            found->second.resource->GetType(&dim);
         upload(dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D ? ensure_immediate() : context,
                found->second);
     }
@@ -723,8 +917,23 @@ bool tracing() {
     static const bool on = std::getenv("XV_D3D_TRACE") != nullptr;
     return on;
 }
+namespace {
+UINT optimal_tile_mode(const D3D12_RESOURCE_DESC &desc) {
+    static const auto optimal = reinterpret_cast<OptimalTileMode>(
+        detail::system_export("xg_x.dll", "XGComputeOptimalTileMode"));
+    return optimal ? optimal(3, static_cast<UINT>(desc.Format), static_cast<UINT>(desc.Width),
+                             desc.Height, desc.DepthOrArraySize, desc.SampleDesc.Count,
+                             bind_shader_resource, 0)
+                   : 0;
+}
+} // namespace
+std::size_t d3d12_placement_bytes(const D3D12_RESOURCE_DESC &desc) {
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count > 1)
+        return 0;
+    return placed_bytes(desc, optimal_tile_mode(desc));
+}
 void track_placement(ID3D12Resource *resource, const void *address,
-                     const D3D12_RESOURCE_DESC *layout, DXGI_FORMAT format) {
+                     const D3D12_RESOURCE_DESC *layout, DXGI_FORMAT format, bool filled) {
     if (!resource || !address)
         return;
     auto desc = resource->GetDesc();
@@ -779,24 +988,19 @@ void track_placement(ID3D12Resource *resource, const void *address,
         }
         resource->AddRef();
         largest = std::max<std::uintptr_t>(largest, bytes);
-        auto &placement = placements[start] = {nullptr, start, start + bytes, true, 0, 0};
+        auto &placement = placements[start] = {nullptr, start, start + bytes, filled, 0, 0};
         placement.d3d12 = resource;
         placement.desc = desc;
         placement.series = true;
         placement.layout = *layout;
-        dirty.push_back(start);
+        if (filled)
+            dirty.push_back(start);
         guard(placement);
         return;
     }
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count > 1)
         return;
-    static const auto optimal = reinterpret_cast<OptimalTileMode>(
-        detail::system_export("xg_x.dll", "XGComputeOptimalTileMode"));
-    const UINT tile_mode =
-        optimal
-            ? optimal(3, static_cast<UINT>(desc.Format), static_cast<UINT>(desc.Width), desc.Height,
-                      desc.DepthOrArraySize, desc.SampleDesc.Count, bind_shader_resource, 0)
-            : 0;
+    const UINT tile_mode = optimal_tile_mode(desc);
     const auto start = reinterpret_cast<std::uintptr_t>(address);
     const auto bytes = placed_bytes(desc, tile_mode);
     if (static std::atomic<int> shown{0}; tracing() && shown++ < 5)
@@ -815,10 +1019,11 @@ void track_placement(ID3D12Resource *resource, const void *address,
     }
     resource->AddRef();
     largest = std::max<std::uintptr_t>(largest, bytes);
-    auto &placement = placements[start] = {nullptr, start, start + bytes, true, tile_mode, 0};
+    auto &placement = placements[start] = {nullptr, start, start + bytes, filled, tile_mode, 0};
     placement.d3d12 = resource;
     placement.desc = desc;
-    dirty.push_back(start);
+    if (filled)
+        dirty.push_back(start);
     guard(placement);
 }
 

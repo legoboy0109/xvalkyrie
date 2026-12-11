@@ -43,4 +43,12 @@ bool kind_of(const GUID &iid, Kind &kind);
 // names the method that just ran. Does nothing without the debug layer.
 void report_debug_messages(const char *object, const char *where, std::size_t position);
 void watch_debug_messages(void *host_device);
+// Once a frame: puts away the objects the title let go of entirely two frames ago.
+void collect_released();
+// XV_D3D_HISTORY: the references taken and let go of on an object of ours, and on whatever
+// else had its address or its host object, to the log
+void dump_history(void *object);
+// XV_D3D_HISTORY: the same for an object the title uses that is none of ours (any more), as
+// one it let go of to the end is; said a few times at most
+void report_stranger(void *object, const char *use);
 } // namespace xv::runtime::durango::d3d11x

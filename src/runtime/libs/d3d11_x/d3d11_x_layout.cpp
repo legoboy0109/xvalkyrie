@@ -1,4 +1,5 @@
 #include "runtime/libs/d3d11_x/d3d11_x_layout.hpp"
+#include "backends/graphics/backend.hpp"
 #include "backends/graphics/d3d11/host.hpp"
 #include "backends/surface/surface.hpp"
 #include "runtime/common/runtime.hpp"
@@ -251,6 +252,7 @@ HRESULT STDMETHODCALLTYPE create_render_target_view(void *self, void *resource,
                                                     const D3D11_RENDER_TARGET_VIEW_DESC *desc,
                                                     ID3D11RenderTargetView **view) {
     auto *const host = static_cast<ID3D11Resource *>(unwrap(resource));
+    modules::placement_host_use(host);
     auto *const device = static_cast<ID3D11Device *>(unwrap(self));
     ID3D11RenderTargetView *created = nullptr;
     auto result = device->CreateRenderTargetView(host, desc, view ? &created : nullptr);
@@ -280,6 +282,7 @@ HRESULT STDMETHODCALLTYPE create_depth_stencil_view(void *self, void *resource,
                                                     const D3D11_DEPTH_STENCIL_VIEW_DESC *desc,
                                                     ID3D11DepthStencilView **view) {
     auto *const host = static_cast<ID3D11Resource *>(unwrap(resource));
+    modules::placement_host_use(host);
     auto *const device = static_cast<ID3D11Device *>(unwrap(self));
     ID3D11DepthStencilView *created = nullptr;
     auto result = device->CreateDepthStencilView(host, desc, view ? &created : nullptr);
@@ -308,7 +311,17 @@ struct CbShadow {
 };
 std::mutex cb_mutex;
 std::map<ID3D11Buffer *, CbShadow> cb_shadows;
-std::map<std::pair<ID3D11DeviceContext *, ID3D11Resource *>, void *> cb_mapped;
+// A constant buffer a context has mapped. For a write the title is given `staging`, which
+// starts as what the buffer had, and Unmap copies it to the host's memory and the shadow.
+// The host's pointer is never read: it is write-combined memory on DXVK, where reading each
+// buffer back at Unmap (to keep the shadow) cost Sonic Forces a quarter of its frame rate.
+// One per context, as deferred contexts map the same buffer at the same time.
+struct CbMap {
+    void *host = nullptr;
+    bool reads = false;
+    std::vector<std::byte> staging;
+};
+std::map<std::pair<ID3D11DeviceContext *, ID3D11Resource *>, CbMap> cb_mapped;
 struct SliceCbKey {
     ID3D11DeviceContext *ctx;
     UINT stage, slot;
@@ -570,6 +583,7 @@ HRESULT STDMETHODCALLTYPE create_shader_resource_view(void *self, void *resource
                                                       const D3D11_SHADER_RESOURCE_VIEW_DESC *desc,
                                                       ID3D11ShaderResourceView **view) {
     auto *const host = static_cast<ID3D11Resource *>(unwrap(resource));
+    modules::placement_host_use(host);
     auto *const device = static_cast<ID3D11Device *>(unwrap(self));
     ID3D11ShaderResourceView *created = nullptr;
     auto result = device->CreateShaderResourceView(host, desc, view ? &created : nullptr);
@@ -682,12 +696,16 @@ ID3D11DeviceContext *dma_host(void *self) {
 std::atomic<UINT64> dma_fences{0};
 UINT STDMETHODCALLTYPE dma_type(void *) { return D3D11_DEVICE_CONTEXT_DEFERRED; }
 void STDMETHODCALLTYPE dma_copy_resource(void *self, void *destination, void *source, UINT) {
+    modules::placement_host_use(unwrap(destination));
+    modules::placement_host_use(unwrap(source));
     dma_host(self)->CopyResource(static_cast<ID3D11Resource *>(unwrap(destination)),
                                  static_cast<ID3D11Resource *>(unwrap(source)));
 }
 void STDMETHODCALLTYPE dma_copy_region(void *self, void *destination, UINT subresource, UINT x,
                                        UINT y, UINT z, void *source, UINT source_subresource,
                                        const D3D11_BOX *box, UINT) {
+    modules::placement_host_use(unwrap(destination));
+    modules::placement_host_use(unwrap(source));
     dma_host(self)->CopySubresourceRegion(
         static_cast<ID3D11Resource *>(unwrap(destination)), subresource, x, y, z,
         static_cast<ID3D11Resource *>(unwrap(source)), source_subresource, box);
@@ -870,13 +888,14 @@ Layout dma() {
 template <class T> std::vector<T *> hosts_of(T *const *objects, UINT count) {
     std::vector<T *> hosts(count);
     for (UINT i = 0; objects && i < count; ++i)
-        hosts[i] = static_cast<T *>(unwrap(objects[i]));
+        modules::placement_host_use(hosts[i] = static_cast<T *>(unwrap(objects[i])));
     return hosts;
 }
 void STDMETHODCALLTYPE compute_dispatch(void *self, UINT x, UINT y, UINT z) {
     dma_host(self)->Dispatch(x, y, z);
 }
 void STDMETHODCALLTYPE compute_dispatch_indirect(void *self, void *arguments, UINT offset) {
+    modules::placement_host_use(unwrap(arguments));
     dma_host(self)->DispatchIndirect(static_cast<ID3D11Buffer *>(unwrap(arguments)), offset);
 }
 void STDMETHODCALLTYPE compute_resources(void *self, UINT first, UINT count,
@@ -1531,6 +1550,7 @@ Layout device() {
 // what follows each frame the title presents, whichever way it does
 void presented() {
     modules::frame_watchdog();
+    collect_released();
     signal_frame_notifications();
     if (auto *const window = winrt::current_title_window()) {
         window->show();
@@ -1610,6 +1630,13 @@ int probe_target_frame() {
         const auto *const text = std::getenv("XV_D3D_PROBE");
         const int frame = text ? std::atoi(text) : 0;
         return frame > 1 ? frame : 300;
+    }();
+    return at;
+}
+int probe_detail_draw() {
+    static const int at = [] {
+        const auto *const text = std::getenv("XV_D3D_PROBE_DRAW");
+        return text ? std::atoi(text) : 0;
     }();
     return at;
 }
@@ -1716,6 +1743,12 @@ void probe_draw(ID3D11DeviceContext *host) {
                     sw = stdc.Width;
                     sh = stdc.Height;
                     tf = static_cast<UINT>(stdc.Format);
+                    // XV_D3D_PROBE_DRAW=<n>: what the textures of that draw hold
+                    // (32-bit formats only: the average reads four bytes a pixel)
+                    if ((probe_detail_draw() == n || probe_detail_draw() < 0) &&
+                        (tf == 87 || tf == 88 || tf == 91 || (tf >= 23 && tf <= 32)))
+                        average(st, ("draw " + std::to_string(n) + " texture " + std::to_string(s))
+                                        .c_str());
                     st->Release();
                 }
                 sr->Release();
@@ -1735,6 +1768,71 @@ void probe_draw(ID3D11DeviceContext *host) {
             static_cast<int>(dsd.DepthFunc), bsd.RenderTarget[0].RenderTargetWriteMask,
             vs != nullptr, ps != nullptr, il != nullptr, static_cast<unsigned>(topo), vb != nullptr,
             vbs, vbo, vmask, pmask, srv_info.c_str());
+        if (probe_detail_draw() == n || probe_detail_draw() < 0) {
+            const auto &b = bsd.RenderTarget[0];
+            std::fprintf(stderr,
+                         "[Probe] draw #%d: blend %d (%d %d %d, alpha %d %d %d) depth write %d "
+                         "stencil %d viewport %.0f,%.0f depth %.2f..%.2f\n",
+                         n, b.BlendEnable, static_cast<int>(b.SrcBlend),
+                         static_cast<int>(b.DestBlend), static_cast<int>(b.BlendOp),
+                         static_cast<int>(b.SrcBlendAlpha), static_cast<int>(b.DestBlendAlpha),
+                         static_cast<int>(b.BlendOpAlpha), static_cast<int>(dsd.DepthWriteMask),
+                         dsd.StencilEnable, vp.TopLeftX, vp.TopLeftY, vp.MinDepth, vp.MaxDepth);
+            // the vertex buffer's last 256 bytes written: a ring of quads fills from the start
+            if (vb) {
+                D3D11_BUFFER_DESC bd{};
+                vb->GetDesc(&bd);
+                std::fprintf(stderr, "[Probe] draw #%d: vertex buffer %u bytes usage %d\n", n,
+                             bd.ByteWidth, static_cast<int>(bd.Usage));
+                // what it holds: where the written part is, and the vertices at
+                // XV_D3D_PROBE_VERTEX (a start vertex, as XV_D3D_SEQ shows the draw's)
+                ID3D11Device *device = nullptr;
+                host->GetDevice(&device);
+                bd.Usage = D3D11_USAGE_STAGING;
+                bd.BindFlags = 0;
+                bd.MiscFlags = 0;
+                bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                ID3D11Buffer *copy = nullptr;
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                if (SUCCEEDED(device->CreateBuffer(&bd, nullptr, &copy))) {
+                    host->CopyResource(copy, vb);
+                    if (SUCCEEDED(host->Map(copy, 0, D3D11_MAP_READ, 0, &mapped))) {
+                        const auto *const bytes = static_cast<const std::uint8_t *>(mapped.pData);
+                        std::size_t first = bd.ByteWidth, last = 0, set = 0;
+                        for (std::size_t i = 0; i < bd.ByteWidth; ++i)
+                            if (bytes[i]) {
+                                first = std::min(first, i);
+                                last = i;
+                                ++set;
+                            }
+                        std::fprintf(stderr,
+                                     "[Probe] draw #%d: vertex data: %zu bytes set, 0x%zx..0x%zx\n",
+                                     n, set, first, last);
+                        const auto *const text = std::getenv("XV_D3D_PROBE_VERTEX");
+                        const std::size_t start = text ? std::strtoul(text, nullptr, 0) : 0;
+                        for (std::size_t v = start; vbs && v < start + 4; ++v) {
+                            if ((v + 1) * vbs > bd.ByteWidth)
+                                break;
+                            std::string line;
+                            char word[40];
+                            for (UINT at = 0; at + 4 <= vbs; at += 4) {
+                                float f;
+                                std::uint32_t u;
+                                std::memcpy(&f, bytes + v * vbs + at, 4);
+                                std::memcpy(&u, bytes + v * vbs + at, 4);
+                                std::snprintf(word, sizeof word, " %g(%08x)", f, u);
+                                line += word;
+                            }
+                            std::fprintf(stderr, "[Probe] draw #%d: vertex %zu:%s\n", n, v,
+                                         line.c_str());
+                        }
+                        host->Unmap(copy, 0);
+                    }
+                    copy->Release();
+                }
+                device->Release();
+            }
+        }
         std::fflush(stderr);
         if (vs)
             vs->Release();
@@ -1868,6 +1966,7 @@ HRESULT present_preserving_targets(IDXGISwapChain *host, PresentFn &&do_present)
 HRESULT STDMETHODCALLTYPE present(void *self, UINT interval, UINT flags) {
     auto *const host = static_cast<IDXGISwapChain *>(unwrap(self));
     probe(host);
+    modules::d3d12x::swap_chain_presented(host);
     graphics::d3d11::frame_presented(host);
     const auto result =
         present_preserving_targets(host, [&] { return host->Present(interval, flags); });
@@ -1879,6 +1978,7 @@ HRESULT STDMETHODCALLTYPE present1(void *self, UINT interval, UINT flags,
                                    const DXGI_PRESENT_PARAMETERS *parameters) {
     auto *const host = static_cast<IDXGISwapChain1 *>(unwrap(self));
     probe(host);
+    modules::d3d12x::swap_chain_presented(host);
     graphics::d3d11::frame_presented(host);
     const DXGI_PRESENT_PARAMETERS whole{};
     const auto result = present_preserving_targets(
@@ -2002,6 +2102,7 @@ void STDMETHODCALLTYPE set_index_buffer(void *self, UINT hardware_format, void *
                                         UINT offset) {
     auto *const ctx = static_cast<ID3D11DeviceContext *>(unwrap(self));
     auto *host = static_cast<ID3D11Buffer *>(unwrap(buffer));
+    modules::placement_host_use(host);
     const auto fmt = hardware_format ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
     if (host) {
         D3D11_BUFFER_DESC bd{};
@@ -2246,6 +2347,8 @@ HRESULT STDMETHODCALLTYPE finish_command_list(void *self, BOOL restore, void **l
 template <class T, void (STDMETHODCALLTYPE ID3D11DeviceContext::*Set)(UINT, UINT, T *const *)>
 void STDMETHODCALLTYPE set_one(void *self, UINT slot, void *object) {
     auto *const host = static_cast<T *>(unwrap(object));
+    if constexpr (std::is_same_v<T, ID3D11Buffer>)
+        modules::placement_host_use(host);
     if constexpr (std::is_same_v<T, ID3D11ShaderResourceView>)
         if constexpr (Set == &ID3D11DeviceContext::PSSetShaderResources)
             keep_pixel_view(self, slot, host);
@@ -2257,6 +2360,7 @@ void STDMETHODCALLTYPE set_placed(void *self, UINT slot, void *object, void *) {
 }
 void STDMETHODCALLTYPE set_fast_vertex_buffer(void *self, UINT slot, void *buffer, UINT stride) {
     auto *const host = static_cast<ID3D11Buffer *>(unwrap(buffer));
+    modules::placement_host_use(host);
     const UINT offset = 0;
     static_cast<ID3D11DeviceContext *>(unwrap(self))
         ->IASetVertexBuffers(slot, 1, &host, &stride, &offset);
@@ -2267,6 +2371,7 @@ std::map<ID3D11DeviceContext *, std::pair<ID3D11Buffer *, UINT>> up_ibs;
 void resolve_placed_buffer(ID3D11DeviceContext *ctx, void *object, ID3D11Buffer *host,
                            std::uintptr_t addr, UINT &offset) {
     offset = 0;
+    modules::placement_host_use(host);
     if (!host || !addr)
         return;
     if (buffer_offset(host, addr, offset))
@@ -2314,6 +2419,7 @@ void STDMETHODCALLTYPE set_placed_vertex_buffer(void *self, UINT slot, void *buf
                                                 UINT stride) {
     auto *const ctx = static_cast<ID3D11DeviceContext *>(unwrap(self));
     auto *const host = static_cast<ID3D11Buffer *>(unwrap(buffer));
+    modules::placement_host_use(host);
     UINT offset = 0;
     resolve_placed_buffer(ctx, buffer, host, reinterpret_cast<std::uintptr_t>(address), offset);
     ctx->IASetVertexBuffers(slot, 1, &host, &stride, &offset);
@@ -2325,6 +2431,7 @@ void STDMETHODCALLTYPE set_placed_index_buffer(void *self, UINT hardware_format,
                                                void *address) {
     auto *const ctx = static_cast<ID3D11DeviceContext *>(unwrap(self));
     auto *const host = static_cast<ID3D11Buffer *>(unwrap(buffer));
+    modules::placement_host_use(host);
     const auto addr = reinterpret_cast<std::uintptr_t>(address);
     UINT offset = 0;
     if (host && addr && !buffer_offset(host, addr, offset) && readable_memory(addr, 4)) {
@@ -2378,6 +2485,12 @@ void STDMETHODCALLTYPE set_placed_index_buffer(void *self, UINT hardware_format,
 // vertex streams), resource kind in bits 28-30 (0 views, 1 buffers, else samplers); each
 // entry is 4 dwords: our object, then the stride (bits 48-63) and placement address.
 constexpr std::size_t out_of_line_flags = 0x390;
+// Constants out of a placement's memory, which is not asked about first (see below): one the
+// title has let go of leaves the zeroes the slice was filled with. SEH only, no objects here.
+void copy_title_memory(void *to, std::uint64_t from, std::size_t bytes) {
+    XV_TRY { std::memcpy(to, reinterpret_cast<const void *>(from), bytes); }
+    XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) {}
+}
 template <UINT Stage>
 void STDMETHODCALLTYPE context_set_cb1(void *self, UINT start_slot, UINT num_buffers,
                                        void *const *buffers, const UINT *first_constant,
@@ -2411,6 +2524,15 @@ void STDMETHODCALLTYPE set_fast_resources(void *self, const UINT *table, const U
             std::memcpy(&object, table, 8);
             std::memcpy(&extra, table + 2, 8);
             auto *const host = unwrap(object);
+            // XV_D3D_SEQ=<frame>: these binds too, which are not forwarded calls
+            if (static const char *const at = std::getenv("XV_D3D_SEQ");
+                at && graphics::frames_presented() == static_cast<std::uint64_t>(std::atoi(at))) {
+                std::fprintf(stderr,
+                             "[Seq] fast bind: stage %u kind %u slot %u: %p (host %p) %llx\n",
+                             stage, kind, slot + i, object, static_cast<void *>(host),
+                             static_cast<unsigned long long>(extra));
+                std::fflush(stderr);
+            }
             if (kind == 0 && stage < 6) {
                 auto *view = static_cast<View *>(host);
                 if (stage == 4)
@@ -2427,16 +2549,34 @@ void STDMETHODCALLTYPE set_fast_resources(void *self, const UINT *table, const U
                 auto *buffer = static_cast<Buffer *>(host);
                 UINT offset = 0;
                 ID3D11DeviceContext1 *latest = nullptr;
-                const auto address = extra & 0xffffffffffffull;
+                auto address = extra & 0xffffffffffffull;
                 bool inside = buffer && address && buffer_offset(buffer, address, offset);
-                bool raw_offset = false;
-                if (buffer && address && !inside && !readable_memory(address, 16)) {
+                bool raw_offset = false, from_placement = false;
+                // A placement buffer is bound by an offset into it (Burnout Paradise's 100 MB
+                // constant ring is: offsets 0x40 apart). Such an offset is often an address of
+                // the title's own memory too, a readable one, so only a buffer that has no
+                // placement leaves that to readability.
+                // (An offset of 0 is one too, where the ring starts over.)
+                const auto placed = buffer ? modules::placement_address_of(buffer) : 0;
+                if (buffer && !inside && (placed || (address && !readable_memory(address, 16)))) {
                     D3D11_BUFFER_DESC desc{};
                     buffer->GetDesc(&desc);
                     if (address < desc.ByteWidth) {
                         offset = static_cast<UINT>(address);
                         inside = true;
                         raw_offset = true;
+                        // Its constants are the title's memory at that offset, and are bound
+                        // from there below whatever the offset's alignment: the range bind
+                        // copies an unaligned range out of a shadow, which a placement buffer
+                        // has none of (every constant read as zero, and nothing was drawn).
+                        if (placed) {
+                            address = placed + offset;
+                            raw_offset = false;
+                            from_placement = true;
+                            // and its memory is not watched for the host's buffer, which
+                            // nothing reads
+                            modules::placement_read_directly(buffer);
+                        }
                     }
                 }
                 if (raw_offset && offset % 256 != 0) {
@@ -2464,7 +2604,11 @@ void STDMETHODCALLTYPE set_fast_resources(void *self, const UINT *table, const U
                     }
                     continue;
                 }
-                if (address && (!inside || offset % 256 != 0) && readable_memory(address, 16)) {
+                // A placement's memory is the buffer's own, there for as long as the buffer
+                // is: not asked about. Asking is a system call or two, and Burnout Paradise
+                // binds thousands of these a frame in its city (5 FPS with them asked).
+                if (address && (!inside || offset % 256 != 0 || from_placement) &&
+                    (from_placement || readable_memory(address, 16))) {
                     UINT copy_len = 4096u;
                     if (buffer) {
                         D3D11_BUFFER_DESC desc;
@@ -2474,7 +2618,7 @@ void STDMETHODCALLTYPE set_fast_resources(void *self, const UINT *table, const U
                                                : desc.ByteWidth;
                         copy_len = std::min(avail ? avail : 4096u, 4096u);
                     }
-                    while (copy_len > 16 && !readable_memory(address, copy_len))
+                    while (!from_placement && copy_len > 16 && !readable_memory(address, copy_len))
                         copy_len /= 2;
                     const UINT aligned = (std::max(copy_len, 256u) + 255u) & ~255u;
                     ID3D11Buffer *slice = nullptr;
@@ -2504,14 +2648,14 @@ void STDMETHODCALLTYPE set_fast_resources(void *self, const UINT *table, const U
                         if (SUCCEEDED(
                                 context->Map(slice, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
                             std::memset(mapped.pData, 0, aligned);
-                            std::memcpy(mapped.pData, reinterpret_cast<const void *>(address),
-                                        copy_len);
+                            copy_title_memory(mapped.pData, address, copy_len);
                             context->Unmap(slice, 0);
                         }
                         (context->*constants[stage])(slot + i, 1, &slice);
                         continue;
                     }
                 }
+                modules::placement_host_use(buffer);
                 if (inside && offset && SUCCEEDED(context->QueryInterface(&latest))) {
                     D3D11_BUFFER_DESC desc;
                     buffer->GetDesc(&desc);
@@ -2818,6 +2962,7 @@ struct TexShadow {
     UINT row_pitch = 0, slice_pitch = 0;
     bool host_mapped = false;
     void *host_ptr = nullptr;
+    UINT host_pitch = 0; // of the host's map, which Unmap copies the rows out to
 };
 std::mutex tex_map_mutex;
 std::map<std::pair<ID3D11Resource *, UINT>, TexShadow> tex_shadows;
@@ -2894,6 +3039,8 @@ HRESULT STDMETHODCALLTYPE context_map(void *self, void *resource, UINT subresour
                                       D3D11_MAPPED_SUBRESOURCE *mapped) {
     auto *const ctx = static_cast<ID3D11DeviceContext *>(unwrap(self));
     auto *const res = static_cast<ID3D11Resource *>(unwrap(resource));
+    modules::placement_host_use(res);
+    report_stranger(resource, "Map");
     if (res && mapped) {
         D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
         res->GetType(&dim);
@@ -2917,25 +3064,39 @@ HRESULT STDMETHODCALLTYPE context_map(void *self, void *resource, UINT subresour
                     if (SUCCEEDED(hr) && mapped->pData) {
                         const std::lock_guard lock(tex_map_mutex);
                         auto &sh = tex_shadows[{res, subresource}];
-                        const std::size_t total = std::size_t{mapped->RowPitch} * units_y;
+                        // The title's rows follow each other with nothing between them,
+                        // whatever the host's pitch is. Burnout Paradise copies its video
+                        // frames in without reading the pitch it is given: 1920 bytes a row,
+                        // where the host's rows were 2048 apart (streaks, and a green band
+                        // for the rows it never reached).
+                        const UINT pitch = units_x * finfo.unit_bytes;
+                        const std::size_t total = std::size_t{pitch} * units_y;
                         if (sh.bytes.size() != total) {
                             const auto prev = std::move(sh.bytes);
                             const UINT prev_pitch = sh.row_pitch;
                             sh.bytes.assign(total, std::byte{0});
                             if (!prev.empty() && prev_pitch > 0) {
-                                const UINT copy_row = std::min(prev_pitch, mapped->RowPitch);
+                                const UINT copy_row = std::min(prev_pitch, pitch);
                                 const std::size_t prev_rows = prev.size() / prev_pitch;
                                 for (UINT r = 0; r < std::min<UINT>(units_y, prev_rows); ++r)
-                                    std::memcpy(sh.bytes.data() + std::size_t{r} * mapped->RowPitch,
+                                    std::memcpy(sh.bytes.data() + std::size_t{r} * pitch,
                                                 prev.data() + std::size_t{r} * prev_pitch,
                                                 copy_row);
                             }
-                            sh.row_pitch = mapped->RowPitch;
+                            sh.row_pitch = pitch;
                             sh.slice_pitch = static_cast<UINT>(total);
                         }
-                        std::memcpy(mapped->pData, sh.bytes.data(), total);
+                        // The title writes into the shadow, which keeps what the texture
+                        // had (a console map does not discard), and Unmap copies it out once.
+                        // The host's pointer is only ever written, never read: a discard map
+                        // is write-combined memory on many drivers (DXVK's always is), where
+                        // reading a full frame back took most of a second per map.
                         sh.host_mapped = true;
                         sh.host_ptr = mapped->pData;
+                        sh.host_pitch = mapped->RowPitch;
+                        mapped->pData = sh.bytes.data();
+                        mapped->RowPitch = sh.row_pitch;
+                        mapped->DepthPitch = sh.slice_pitch;
                         tex_active_maps[{ctx, res, subresource}] = true;
                         return hr;
                     }
@@ -2963,14 +3124,23 @@ HRESULT STDMETHODCALLTYPE context_map(void *self, void *resource, UINT subresour
     const auto hr = ctx->Map(res, subresource, map_type, flags, mapped);
     if (SUCCEEDED(hr) && mapped && mapped->pData && subresource == 0) {
         const std::lock_guard lock(cb_mutex);
-        if (cb_shadows.contains(static_cast<ID3D11Buffer *>(res)))
-            cb_mapped[{ctx, res}] = mapped->pData;
+        if (const auto shadow = cb_shadows.find(static_cast<ID3D11Buffer *>(res));
+            shadow != cb_shadows.end()) {
+            auto &map = cb_mapped[{ctx, res}];
+            map.host = mapped->pData;
+            map.reads = map_type == D3D11_MAP_READ || map_type == D3D11_MAP_READ_WRITE;
+            if (!map.reads) {
+                map.staging = shadow->second.bytes;
+                mapped->pData = map.staging.data();
+            }
+        }
     }
     return hr;
 }
 void STDMETHODCALLTYPE context_unmap(void *self, void *resource, UINT subresource) {
     auto *const ctx = static_cast<ID3D11DeviceContext *>(unwrap(self));
     auto *const res = static_cast<ID3D11Resource *>(unwrap(resource));
+    modules::placement_host_use(res);
     {
         std::vector<std::byte> upload_copy;
         UINT up_row = 0, up_slice = 0;
@@ -2984,8 +3154,12 @@ void STDMETHODCALLTYPE context_unmap(void *self, void *resource, UINT subresourc
                 tex_active_maps.erase(act);
                 if (auto it = tex_shadows.find({res, subresource}); it != tex_shadows.end()) {
                     if (host_mapped && it->second.host_ptr) {
-                        std::memcpy(it->second.bytes.data(), it->second.host_ptr,
-                                    it->second.bytes.size());
+                        const auto &shadow = it->second;
+                        const UINT row = shadow.row_pitch;
+                        for (std::size_t at = 0, to = 0; row && at + row <= shadow.bytes.size();
+                             at += row, to += shadow.host_pitch)
+                            std::memcpy(static_cast<std::byte *>(shadow.host_ptr) + to,
+                                        shadow.bytes.data() + at, std::min(row, shadow.host_pitch));
                         it->second.host_ptr = nullptr;
                     } else if (!host_mapped) {
                         upload_copy = it->second.bytes;
@@ -3006,12 +3180,22 @@ void STDMETHODCALLTYPE context_unmap(void *self, void *resource, UINT subresourc
     }
     if (subresource == 0) {
         const std::lock_guard lock(cb_mutex);
-        if (const auto m = cb_mapped.find({ctx, res}); m != cb_mapped.end()) {
+        if (const auto m = cb_mapped.find({ctx, res}); m != cb_mapped.end() && m->second.host) {
+            auto &map = m->second;
             if (const auto s = cb_shadows.find(static_cast<ID3D11Buffer *>(res));
-                s != cb_shadows.end() && m->second)
-                std::memcpy(s->second.bytes.data(), m->second,
-                            std::min<std::size_t>(s->second.orig_size, s->second.bytes.size()));
-            cb_mapped.erase(m);
+                s != cb_shadows.end()) {
+                auto &shadow = s->second;
+                const auto bytes = std::min<std::size_t>(shadow.orig_size, shadow.bytes.size());
+                if (map.reads) {
+                    std::memcpy(shadow.bytes.data(), map.host, bytes);
+                } else {
+                    const auto written = std::min(bytes, map.staging.size());
+                    std::memcpy(map.host, map.staging.data(), written);
+                    std::memcpy(shadow.bytes.data(), map.staging.data(), written);
+                }
+            }
+            // (the entry stays, for its memory: this context maps the buffer again)
+            map.host = nullptr;
         }
     }
     ctx->Unmap(res, subresource);
@@ -3019,6 +3203,7 @@ void STDMETHODCALLTYPE context_unmap(void *self, void *resource, UINT subresourc
 void update_cb_shadow_and_gpu(ID3D11DeviceContext *ctx, ID3D11Resource *res, UINT subresource,
                               const D3D11_BOX *box, const void *data, UINT row_pitch,
                               UINT depth_pitch, UINT flags, bool v1) {
+    modules::placement_host_use(res);
     if (res && data && subresource == 0) {
         std::vector<std::byte> copy;
         {
@@ -3082,6 +3267,7 @@ void STDMETHODCALLTYPE context_set_cb1(void *self, UINT start_slot, UINT num_buf
     UINT host_count[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT]{};
     for (UINT i = 0; i < num_buffers; ++i) {
         auto *const buf = buffers ? static_cast<ID3D11Buffer *>(unwrap(buffers[i])) : nullptr;
+        modules::placement_host_use(buf);
         const UINT fc = first_constant ? first_constant[i] : 0;
         const UINT nc = num_constants ? num_constants[i] : 4096;
         if (!buf) {
@@ -3155,6 +3341,7 @@ template <UINT Stage>
 void STDMETHODCALLTYPE set_placed_cb(void *self, UINT slot, void *buffer, void *address) {
     auto *const ctx = static_cast<ID3D11DeviceContext *>(unwrap(self));
     auto *const host = static_cast<ID3D11Buffer *>(unwrap(buffer));
+    modules::placement_host_use(host);
     if (!address) {
         using Set =
             void (STDMETHODCALLTYPE ID3D11DeviceContext::*)(UINT, UINT, ID3D11Buffer *const *);
