@@ -73,6 +73,8 @@ enum class Inert : std::uint8_t {
     token_at,         // GetTokenAndSignature*Async(..., IAsyncOperation<Result> **) in `argument`
     keyboard, // ShowVirtualKeyboardAsync(text, title, description, scope, IAsyncOperation **)
     keyboard_options, // ShowVirtualKeyboardWithOptionsAsync(options, IAsyncOperation **)
+    dlc_packages,     // FindPackages(filter, IVectorView<IDownloadableContentPackage> **): the
+                      // add-ons of the title's "dlc" setting
 };
 struct InertMethod {
     Inert kind;

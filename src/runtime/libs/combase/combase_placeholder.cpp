@@ -2,6 +2,7 @@
 #include "runtime/common/runtime.hpp"
 #include "runtime/libs/combase/combase_async.hpp"
 #include "runtime/libs/combase/combase_collection.hpp"
+#include "runtime/libs/combase/combase_dlc.hpp"
 #include "runtime/libs/combase/combase_gamepad.hpp"
 #include "runtime/libs/combase/combase_inert.hpp"
 #include "runtime/libs/combase/combase_system_ui.hpp"
@@ -402,6 +403,9 @@ HRESULT STDMETHODCALLTYPE method(Placeholder *self, void *first, void *second, v
         }
         case Inert::empty_list2:
             *static_cast<void **>(second) = make_vector_view({});
+            break;
+        case Inert::dlc_packages:
+            *static_cast<void **>(second) = dlc_packages();
             break;
         case Inert::one_item:
             *static_cast<void **>(first) = make_vector_view(

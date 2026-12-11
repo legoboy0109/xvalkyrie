@@ -6,6 +6,8 @@
 #include "loader/image.hpp"
 #include "shader/console_shader.hpp"
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <system_error>
@@ -27,6 +29,27 @@ void detail::set_shader_cache_directory(std::filesystem::path directory) {
     modules::set_shader_cache(shader_cache);
 }
 const ConsoleSettings &console_settings() { return console; }
+const std::vector<Dlc> &installed_dlc() {
+    static const auto list = [] {
+        const char *const text = std::getenv("XV_DLC");
+        std::vector<std::string> rejected;
+        auto found = parse_dlc(text ? text : "", &rejected);
+        for (const auto &entry : rejected)
+            std::fprintf(stderr, "[Runtime] XV_DLC: \"%s\" is no add-on (an ID, or ID=folder)\n",
+                         entry.c_str());
+        for (const auto &dlc : found) {
+            std::error_code error;
+            const bool there =
+                dlc.folder.empty() || std::filesystem::is_directory(dlc.folder, error);
+            std::fprintf(stderr, "[Runtime] add-on %s is installed and licensed%s%s%s\n",
+                         dlc.id.c_str(), dlc.folder.empty() ? "" : ", files in ",
+                         path_utf8(dlc.folder).c_str(), there ? "" : " (no such folder)");
+        }
+        std::fflush(stderr);
+        return found;
+    }();
+    return list;
+}
 void detail::set_console_settings(ConsoleSettings settings) { console = std::move(settings); }
 void detail::add_console_gamerscore(std::uint32_t points) { console.gamerscore += points; }
 void detail::set_console_target(Target generation) { target = generation; }

@@ -188,3 +188,38 @@ multiplayer session. Those classes come from DLLs shipped with the title and
 named in the in-process servers of its manifest, and they run as they are:
 it is their own code that then asks for `Windows.Xbox.System.User`,
 `Windows.Xbox.Chat.ChatSession` and the rest of the console classes.
+
+## Downloadable content
+
+What Sonic Mania (ERA, 2017) does about its one add-on, which unlocks a mode and two
+characters. Read from its call sites, with `XV_WINRT_TRACE=1` and a disassembler; the
+interfaces are those of `Windows.Xbox.Management.Deployment`, by method number from
+0 = `QueryInterface`.
+
+- In its static initializers it registers for the installed-package event (method 7 of the
+  `DownloadableContentPackageManager`'s interface `971feaaf-...`), then calls method 6 with
+  the filter 3 and the address of a result: the installed packages, as an `IVectorView`.
+- For every package of the list it calls method 8, which gives a string, and keeps the
+  packages in a map by that string.
+- It looks up one ID in that map, a GUID in upper case that is in its code, and calls method
+  19 of the package it finds with the addresses of two bytes. The second byte is "the add-on
+  is there" from then on. That is the shape of a `CheckLicense(out isTrial)` that returns a
+  `bool`.
+- It never mounts the package and opens no file of it. The add-on's package is a manifest
+  and logos; what it unlocks is in the title's own data.
+- The ID is in none of the add-on's unpacked files (its manifest's `mx:AllowedProduct` is
+  another GUID), so it has to come from the title's code. Which of a package's IDs method
+  8 is, the content's or the product's, is not known.
+
+So the add-ons a title finds are named by the user: the title's `dlc` setting, which is
+`XV_DLC=<id>[=<folder>][|<id>...]` for the runtime (`core/dlc.hpp`). `FindPackages` gives a
+package for each (`combase_dlc.cpp`): method 8 is the ID as it was written and method 19
+says licensed, not a trial. With that the title shows its add-on as owned.
+
+Not known, and so not there: every other method of a package (its display name, whether it
+is mounted, `Mount` and the path it gives), which a title with an add-on that has files of
+its own will call; such a call is reported like any unknown WinRT method. `folder` is where
+such an add-on's unpacked files are; it is read and kept with the package for that, and
+nothing uses it yet. The installed-package event is never raised. A GDK title asks through
+`XPackageEnumeratePackages` and `XStoreQueryAddOnLicenses`, which still find nothing; the
+list they would answer from is the same one, `runtime::installed_dlc()`.
