@@ -309,6 +309,7 @@ template <class F> void *erase(F *function) { return reinterpret_cast<void *>(fu
 
 void install_mfplat_durango(Registry &registry) {
     registry.forward("mfplat.dll", "mfplat.dll");
+    install_mfplat_decoders(registry);
     registry.add("mfplat.dll", "MFCreateDXGIDeviceManager", erase(create_device_manager));
     registry.add("mfplat.dll", "MFResetDXGIDeviceManagerX", erase(reset_device_manager));
     registry.add("mfplat.dll", "MFCreateDxvaSampleRendererX", erase(create_sample_renderer));
@@ -321,6 +322,7 @@ void install_mfplat_durango(Registry &registry) {
 
 void install_mfplat_scarlett(Registry &registry) {
     registry.forward("mfplat.dll", "mfplat.dll");
+    install_mfplat_decoders(registry);
     registry.add("mfplat.dll", "MFResetDXGIDeviceManagerX", erase(succeeded));
     registry.add("mfplat.dll", "MFCreateD3D12SynchronizationObject",
                  erase(create_d3d12_sync_object));

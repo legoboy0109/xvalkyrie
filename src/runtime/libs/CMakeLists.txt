@@ -35,6 +35,7 @@ add_library(xv_runtime_libs STATIC
   kernelx/kernelx_win32.cpp
   kernelx/kernelx_window.cpp
   lamparray/lamparray_devices.cpp
+  mfplat/mfplat_decoder.cpp
   mfplat/mfplat_video.cpp
   mmdevapi/mmdevapi_wasapi.cpp
   pixevt/pixevt_markers.cpp
