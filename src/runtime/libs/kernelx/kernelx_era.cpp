@@ -1,6 +1,7 @@
 #include "runtime/common/runtime.hpp"
 #include "runtime/durango/runtime.hpp"
 #include "runtime/libs/kernelx/kernelx.hpp"
+#include "runtime/libs/xaudio2_9/xaudio2_9.hpp"
 #include "runtime/libs/xmem/xmem.hpp"
 
 #include <algorithm>
@@ -20,15 +21,7 @@ namespace {
 // through XAudio2Create. The engine and its voices are the same interfaces. The processor
 // argument names console cores, so the host's default is used instead.
 HRESULT __cdecl create_xaudio2(void **engine, UINT32, UINT32, void *) {
-    using Create = HRESULT(__cdecl *)(void **, UINT32, UINT32);
-    const auto library = LoadLibraryExW(L"xaudio2_9.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    const auto create =
-        library ? reinterpret_cast<Create>(GetProcAddress(library, "XAudio2Create")) : nullptr;
-    const auto result = create ? create(engine, 0, 1) : E_NOTIMPL;
-    std::fprintf(stderr, "[Runtime] XAudio2 engine on the host: 0x%08lx\n",
-                 static_cast<unsigned long>(result));
-    std::fflush(stderr);
-    return result;
+    return modules::create_xaudio2_engine(engine, 0);
 }
 FARPROC WINAPI get_proc_address(HMODULE module, const char *name) {
     const bool named = reinterpret_cast<std::uintptr_t>(name) >= 0x10000;
@@ -112,7 +105,10 @@ struct TitleMemory {
         title_available, legacy_page_tables, title_page_tables;
 };
 BOOL WINAPI title_memory_status(TitleMemory *status) {
-    if (!status || status->length < sizeof *status) {
+    // Older SDKs' structure ends before the page-table fields (0x40 bytes: Sonic Forces passes
+    // that and reads the garbage on its stack if the call fails), so fill in what fits.
+    constexpr DWORD oldest = offsetof(TitleMemory, legacy_page_tables);
+    if (!status || status->length < oldest) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -130,7 +126,10 @@ BOOL WINAPI title_memory_status(TitleMemory *status) {
     const ULONGLONG budget = std::min<ULONGLONG>(title_memory(console_model()), host.ullTotalPhys);
     const ULONGLONG used = std::min<ULONGLONG>(process.PrivateUsage, budget);
     const ULONGLONG available = budget - used;
-    *status = {sizeof *status, 0, budget, available, 0, 0, 0, used, available, 0, 0};
+    const DWORD length = status->length;
+    const TitleMemory full{sizeof *status, 0, budget, available, 0, 0, 0, used, available, 0, 0};
+    std::memcpy(status, &full, std::min<size_t>(length, sizeof full));
+    status->length = length;
     return TRUE;
 }
 } // namespace

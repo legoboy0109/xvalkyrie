@@ -95,7 +95,8 @@ BOOL read_buffered(HANDLE file, void *buffer, DWORD bytes, DWORD *read, OVERLAPP
     return TRUE;
 }
 // reads into memory placement resources live in
-BOOL WINAPI read_file(HANDLE file, void *buffer, DWORD bytes, DWORD *read, OVERLAPPED *overlapped) {
+BOOL read_file_guarded(HANDLE file, void *buffer, DWORD bytes, DWORD *read, OVERLAPPED *overlapped,
+                       DWORD &last_error) {
     const TitleWrite writing(buffer, bytes);
     auto result = ReadFile(file, buffer, bytes, read, overlapped);
     if (!result && GetLastError() == ERROR_INVALID_PARAMETER) {
@@ -133,7 +134,17 @@ BOOL WINAPI read_file(HANDLE file, void *buffer, DWORD bytes, DWORD *read, OVERL
         std::fflush(stderr);
         SetLastError(error);
     }
+    last_error = GetLastError(); // before ~TitleWrite
     return result;
+}
+BOOL WINAPI read_file(HANDLE file, void *buffer, DWORD bytes, DWORD *read, OVERLAPPED *overlapped) {
+    DWORD error = ERROR_SUCCESS;
+    const auto result = read_file_guarded(file, buffer, bytes, read, overlapped, error);
+    // A title tells a read under way (FALSE with ERROR_IO_PENDING, how overlapped reads
+    // normally start) from a failed one by the last error, and ~TitleWrite makes host calls of
+    // its own on the way out that reset it to 0 (Unreal then aborts: "ReadFile Failed! Error
+    // code = 0"). Hand back the one ReadFile left.
+    return SetLastError(error), result;
 }
 BOOL WINAPI read_file_ex(HANDLE file, void *buffer, DWORD bytes, OVERLAPPED *overlapped,
                          LPOVERLAPPED_COMPLETION_ROUTINE completion) {
@@ -172,9 +183,12 @@ std::wstring console_path(const wchar_t *name) {
     std::error_code error;
     if (drive(L"G:") || drive(L"GAME:")) {
         // nothing is above the root of a drive: G:\..\data is G:\data
+        // G:\\data is G:\data: a title that joins "G:\" (what GetCurrentDirectory says) and
+        // "\data" has said so since Windows 3
+        auto below = std::wstring(after_drive(path.find(L':')));
+        below.erase(0, std::min(below.find_first_not_of(L"\\/"), below.size()));
         std::filesystem::path rest;
-        for (const auto &part :
-             std::filesystem::path(after_drive(path.find(L':'))).lexically_normal())
+        for (const auto &part : std::filesystem::path(below).lexically_normal())
             if (part != L"..")
                 rest /= part;
         const auto joined = package_directory(std::filesystem::current_path(error)) / rest;
@@ -403,6 +417,42 @@ BOOL WINAPI move_file_ex_a(const char *from, const char *to, DWORD flags) {
 }
 BOOL WINAPI set_file_attributes_a(const char *name, DWORD attributes) {
     return SetFileAttributesA(console_path(name).c_str(), attributes);
+}
+// The current directory as the console reports it: the title starts in its package, which is
+// G:\ there. The host's path (Z:\home\...) names a drive the title has no device for; Burnout
+// Paradise picks its root device from the first letters of this path and finds nothing.
+std::wstring console_directory() {
+    std::error_code error;
+    const auto current = std::filesystem::current_path(error);
+    const auto package = package_directory(current);
+    auto inside = std::filesystem::relative(current, package, error);
+    if (error || inside.native().starts_with(L".."))
+        return current.wstring();
+    return inside == L"." ? std::wstring(L"G:\\") : (L"G:\\" + inside.wstring());
+}
+// GetCurrentDirectory: the length without the terminator when it fits, else the size needed
+template <class Char, class Convert>
+DWORD copy_directory(DWORD size, Char *buffer, Convert convert) {
+    const auto text = convert(console_directory());
+    if (size > text.size() && buffer) {
+        std::copy(text.begin(), text.end(), buffer);
+        buffer[text.size()] = 0;
+        return static_cast<DWORD>(text.size());
+    }
+    return static_cast<DWORD>(text.size() + 1);
+}
+DWORD WINAPI get_current_directory_w(DWORD size, wchar_t *buffer) {
+    return copy_directory(size, buffer, [](const std::wstring &path) { return path; });
+}
+DWORD WINAPI get_current_directory_a(DWORD size, char *buffer) {
+    return copy_directory(size, buffer, [](const std::wstring &path) {
+        const auto bytes =
+            WideCharToMultiByte(CP_ACP, 0, path.c_str(), -1, nullptr, 0, nullptr, nullptr);
+        std::string narrow(static_cast<std::size_t>(std::max(bytes, 1)), '\0');
+        WideCharToMultiByte(CP_ACP, 0, path.c_str(), -1, narrow.data(), bytes, nullptr, nullptr);
+        narrow.resize(std::strlen(narrow.c_str()));
+        return narrow;
+    });
 }
 // Free space of a console drive: that of the host's volume the drive's folder is on. The
 // host wants a directory that exists; the nearest parent that does is asked.
@@ -781,59 +831,77 @@ void *WINAPI pc_to_file_header(void *address, void **base) {
         *base = found;
     return found;
 }
+// A GDK title (Unity's GameCore player, for one) registers for suspend/resume and for
+// constrained-mode changes before anything else and quits if either call fails. The host has
+// no process lifetime manager for it (Wine's twinapi.appcore fails the call), and nothing here
+// ever suspends or constrains the title, so the registration succeeds and never fires.
+ULONG WINAPI register_app_notification(void *, void *, void **registration) {
+    static char token;
+    if (registration)
+        *registration = &token;
+    return ERROR_SUCCESS;
+}
+void WINAPI unregister_app_notification(void *) {}
 template <class F> void *erase(F *function) { return reinterpret_cast<void *>(function); }
-const ApiFunction functions[] = {{"OutputDebugStringW", erase(output_debug_string_w)},
-                                 {"OutputDebugStringA", erase(output_debug_string_a)},
-                                 {"SetThreadpoolAffinityMask", erase(set_threadpool_affinity_mask)},
-                                 {"CreateFileW", erase(create_file_w)},
-                                 {"CreateFile2", erase(create_file2)},
-                                 {"GetFileAttributesExW", erase(get_file_attributes_ex_w)},
-                                 {"GetFileAttributesW", erase(get_file_attributes_w)},
-                                 {"FindFirstFileExW", erase(find_first_file_ex_w)},
-                                 {"FindFirstFileW", erase(find_first_file_w)},
-                                 {"SetThreadAffinityMask", erase(set_thread_affinity_mask)},
-                                 {"SetThreadPriority", erase(set_thread_priority)},
-                                 {"GetCurrentProcessorNumber", erase(get_current_processor_number)},
-                                 {"GetSystemInfo", erase(get_system_info)},
-                                 {"CreateFileA", erase(create_file_a)},
-                                 {"GetFileAttributesExA", erase(get_file_attributes_ex_a)},
-                                 {"GetFileAttributesA", erase(get_file_attributes_a)},
-                                 {"FindFirstFileExA", erase(find_first_file_ex_a)},
-                                 {"FindFirstFileA", erase(find_first_file_a)},
-                                 {"CreateDirectoryW", erase(create_directory_w)},
-                                 {"RemoveDirectoryW", erase(remove_directory_w)},
-                                 {"DeleteFileW", erase(delete_file_w)},
-                                 {"MoveFileExW", erase(move_file_ex_w)},
-                                 {"SetFileAttributesW", erase(set_file_attributes_w)},
-                                 {"CreateDirectoryA", erase(create_directory_a)},
-                                 {"RemoveDirectoryA", erase(remove_directory_a)},
-                                 {"DeleteFileA", erase(delete_file_a)},
-                                 {"MoveFileExA", erase(move_file_ex_a)},
-                                 {"SetFileAttributesA", erase(set_file_attributes_a)},
-                                 {"GetDiskFreeSpaceExW", erase(get_disk_free_space_ex_w)},
-                                 {"GetDiskFreeSpaceW", erase(get_disk_free_space_w)},
-                                 {"_wfopen", erase(crt_wfopen)},
-                                 {"_wfopen_s", erase(crt_wfopen_s)},
-                                 {"_wfsopen", erase(crt_wfsopen)},
-                                 {"fopen", erase(crt_fopen)},
-                                 {"fopen_s", erase(crt_fopen_s)},
-                                 {"_fsopen", erase(crt_fsopen)},
-                                 {"_wstat64", erase(crt_wstat64)},
-                                 {"_stat64i32", erase(crt_stat64i32)},
-                                 {"remove", erase(crt_remove)},
-                                 {"_wremove", erase(crt_wremove)},
-                                 {"_wrename", erase(crt_wrename)},
-                                 {"_wrmdir", erase(crt_wrmdir)},
-                                 {"_wmkdir", erase(crt_wmkdir)},
-                                 {"LoadLibraryExW", erase(load_library)},
-                                 {"LoadLibraryW", erase(load_library_w)},
-                                 {"LoadLibraryExA", erase(load_library_ex_a)},
-                                 {"LoadLibraryA", erase(load_library_a)},
-                                 {"LoadPackagedLibrary", erase(load_packaged_library)},
-                                 {"GetProcAddress", erase(get_proc_address_of)},
-                                 {"FreeLibrary", erase(free_library)},
-                                 {"ReadFile", erase(read_file)},
-                                 {"ReadFileEx", erase(read_file_ex)}};
+const ApiFunction functions[] = {
+    {"OutputDebugStringW", erase(output_debug_string_w)},
+    {"RegisterAppStateChangeNotification", erase(register_app_notification)},
+    {"UnregisterAppStateChangeNotification", erase(unregister_app_notification)},
+    {"RegisterAppConstrainedChangeNotification", erase(register_app_notification)},
+    {"UnregisterAppConstrainedChangeNotification", erase(unregister_app_notification)},
+    {"OutputDebugStringA", erase(output_debug_string_a)},
+    {"SetThreadpoolAffinityMask", erase(set_threadpool_affinity_mask)},
+    {"CreateFileW", erase(create_file_w)},
+    {"CreateFile2", erase(create_file2)},
+    {"GetFileAttributesExW", erase(get_file_attributes_ex_w)},
+    {"GetFileAttributesW", erase(get_file_attributes_w)},
+    {"FindFirstFileExW", erase(find_first_file_ex_w)},
+    {"FindFirstFileW", erase(find_first_file_w)},
+    {"SetThreadAffinityMask", erase(set_thread_affinity_mask)},
+    {"SetThreadPriority", erase(set_thread_priority)},
+    {"GetCurrentProcessorNumber", erase(get_current_processor_number)},
+    {"GetSystemInfo", erase(get_system_info)},
+    {"CreateFileA", erase(create_file_a)},
+    {"GetFileAttributesExA", erase(get_file_attributes_ex_a)},
+    {"GetFileAttributesA", erase(get_file_attributes_a)},
+    {"FindFirstFileExA", erase(find_first_file_ex_a)},
+    {"FindFirstFileA", erase(find_first_file_a)},
+    {"CreateDirectoryW", erase(create_directory_w)},
+    {"RemoveDirectoryW", erase(remove_directory_w)},
+    {"DeleteFileW", erase(delete_file_w)},
+    {"MoveFileExW", erase(move_file_ex_w)},
+    {"SetFileAttributesW", erase(set_file_attributes_w)},
+    {"CreateDirectoryA", erase(create_directory_a)},
+    {"RemoveDirectoryA", erase(remove_directory_a)},
+    {"DeleteFileA", erase(delete_file_a)},
+    {"MoveFileExA", erase(move_file_ex_a)},
+    {"SetFileAttributesA", erase(set_file_attributes_a)},
+    {"GetCurrentDirectoryW", erase(get_current_directory_w)},
+    {"GetCurrentDirectoryA", erase(get_current_directory_a)},
+    {"GetDiskFreeSpaceExW", erase(get_disk_free_space_ex_w)},
+    {"GetDiskFreeSpaceW", erase(get_disk_free_space_w)},
+    {"_wfopen", erase(crt_wfopen)},
+    {"_wfopen_s", erase(crt_wfopen_s)},
+    {"_wfsopen", erase(crt_wfsopen)},
+    {"fopen", erase(crt_fopen)},
+    {"fopen_s", erase(crt_fopen_s)},
+    {"_fsopen", erase(crt_fsopen)},
+    {"_wstat64", erase(crt_wstat64)},
+    {"_stat64i32", erase(crt_stat64i32)},
+    {"remove", erase(crt_remove)},
+    {"_wremove", erase(crt_wremove)},
+    {"_wrename", erase(crt_wrename)},
+    {"_wrmdir", erase(crt_wrmdir)},
+    {"_wmkdir", erase(crt_wmkdir)},
+    {"LoadLibraryExW", erase(load_library)},
+    {"LoadLibraryW", erase(load_library_w)},
+    {"LoadLibraryExA", erase(load_library_ex_a)},
+    {"LoadLibraryA", erase(load_library_a)},
+    {"LoadPackagedLibrary", erase(load_packaged_library)},
+    {"GetProcAddress", erase(get_proc_address_of)},
+    {"FreeLibrary", erase(free_library)},
+    {"ReadFile", erase(read_file)},
+    {"ReadFileEx", erase(read_file_ex)}};
 } // namespace
 
 std::span<const ApiFunction> kernel_functions() { return functions; }
