@@ -260,7 +260,7 @@ bool copy_out(void *computer, void *destination, UINT mip, UINT slice, UINT mips
               const void *source, UINT row_pitch, UINT slice_pitch, UINT element) {
     using Where = std::int64_t(WINAPI *)(void *, UINT, UINT, UINT64, UINT, UINT, UINT);
     auto *const vtable = *static_cast<void ***>(computer);
-    __try {
+    XV_TRY {
         if (is_code(vtable[6])) {
             const auto first =
                 reinterpret_cast<std::uint64_t(WINAPI *)(void *, UINT, UINT)>(vtable[3]);
@@ -284,9 +284,8 @@ bool copy_out(void *computer, void *destination, UINT mip, UINT slice, UINT mips
                             std::size_t{std::min(run, width - x)} * element);
             }
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
     }
+    XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 bool detile(ID3D11DeviceContext *context, ID3D11Texture2D *texture,
             const D3D11_TEXTURE2D_DESC &desc, const Placement &placement) {
@@ -403,7 +402,7 @@ std::size_t tiled_texture_bytes(ID3D11Texture2D *texture, UINT tile_mode, UINT p
         return 0;
     std::size_t size = 0;
     auto *const vtable = *static_cast<void ***>(computer);
-    __try {
+    XV_TRY {
         if (is_code(vtable[6])) {
             const auto first =
                 reinterpret_cast<std::uint64_t(WINAPI *)(void *, UINT, UINT)>(vtable[3]);
@@ -411,8 +410,8 @@ std::size_t tiled_texture_bytes(ID3D11Texture2D *texture, UINT tile_mode, UINT p
             if (got)
                 size = static_cast<std::size_t>(got);
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+    XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) {}
     reinterpret_cast<ULONG(WINAPI *)(void *)>(vtable[1])(computer);
     return size;
 }
@@ -606,12 +605,11 @@ CreateSeriesComputer series_xg() {
 }
 bool series_copy_out(SeriesCopy copy, void *computer, void *destination, UINT subresource,
                      const void *source, UINT row_pitch, UINT slice_pitch) {
-    __try {
+    XV_TRY {
         return SUCCEEDED(
             copy(computer, destination, 0, subresource, 0, source, row_pitch, slice_pitch));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
     }
+    XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 // the console's XG where the title's system folder has it, the layouts of ours otherwise
 void *series_computer(const D3D12_RESOURCE_DESC &layout) {
@@ -619,21 +617,19 @@ void *series_computer(const D3D12_RESOURCE_DESC &layout) {
     const auto create = series_xg();
     if (!create)
         return series_texture_computer(&layout);
-    __try {
+    XV_TRY {
         if (!create || FAILED(create(&layout, &computer)))
             computer = nullptr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        computer = nullptr;
     }
+    XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { computer = nullptr; }
     return computer;
 }
 std::uint64_t series_size(void *computer) {
-    __try {
+    XV_TRY {
         return reinterpret_cast<std::uint64_t(WINAPI *)(void *)>(
             (*static_cast<void ***>(computer))[3])(computer);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
     }
+    XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 void series_release(void *computer) {
     reinterpret_cast<ULONG(WINAPI *)(void *)>((*static_cast<void ***>(computer))[1])(computer);

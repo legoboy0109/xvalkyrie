@@ -1702,21 +1702,19 @@ D3D12_INDEX_BUFFER_VIEW quad_indices(UINT quads) {
             DXGI_FORMAT_R32_UINT};
 }
 bool host_set_pipeline(ID3D12GraphicsCommandList *list, ID3D12PipelineState *state) {
-    __try {
+    XV_TRY {
         list->SetPipelineState(state);
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
     }
+    XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 bool host_set_table(ID3D12GraphicsCommandList *list, UINT parameter,
                     D3D12_GPU_DESCRIPTOR_HANDLE table) {
-    __try {
+    XV_TRY {
         list->SetComputeRootDescriptorTable(parameter, table);
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
     }
+    XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 void STDMETHODCALLTYPE set_pipeline_state(void *self, ID3D12PipelineState *state) {
     auto *const list = static_cast<ListProxy *>(self);
@@ -1983,11 +1981,9 @@ void STDMETHODCALLTYPE set_index_buffer(void *self, const D3D12_INDEX_BUFFER_VIE
     host_of(self)->IASetIndexBuffer(view ? &host : nullptr);
 }
 void copy_title_memory(void *to, const void *from, std::size_t bytes) {
-    __try {
-        std::memcpy(to, from, bytes);
-    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
-                                                                 : EXCEPTION_CONTINUE_SEARCH) {
-    }
+    XV_TRY { std::memcpy(to, from, bytes); }
+    XV_EXCEPT(GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                               : EXCEPTION_CONTINUE_SEARCH) {}
 }
 std::uint64_t ring_copy(const void *source, std::uint64_t bytes, std::uint64_t most,
                         std::uint64_t align, ID3D12Resource **buffer, std::uint64_t *offset) {

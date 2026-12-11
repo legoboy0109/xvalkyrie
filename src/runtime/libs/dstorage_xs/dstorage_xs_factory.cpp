@@ -312,12 +312,11 @@ HRESULT read_file(const Request &request, void *target) {
 // a copy into the title's memory where a guard's fault is taken, and memory that is not there
 // fails it instead of ending the process
 bool copy_to_title(void *to, const void *from, std::size_t size) {
-    __try {
+    XV_TRY {
         std::memcpy(to, from, size);
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
     }
+    XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 // where a request's data comes from: a file, the title's memory or its physical pages
 HRESULT read_source(const Request &request, std::vector<std::uint8_t> &buffer,

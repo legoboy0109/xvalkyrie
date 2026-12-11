@@ -536,21 +536,23 @@ void copy_twins() {
     }
 }
 bool safe_shadow_read(std::uintptr_t src, void *dst, std::size_t bytes) {
-    __try {
+    XV_TRY {
         std::memcpy(dst, reinterpret_cast<const void *>(src), bytes);
         return true;
-    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
-                                                                 : EXCEPTION_CONTINUE_SEARCH) {
+    }
+    XV_EXCEPT(GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                               : EXCEPTION_CONTINUE_SEARCH) {
         std::memset(dst, 0, bytes);
         return false;
     }
 }
 bool safe_shadow_write(std::uintptr_t dst, const void *src, std::size_t bytes) {
-    __try {
+    XV_TRY {
         std::memcpy(reinterpret_cast<void *>(dst), src, bytes);
         return true;
-    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
-                                                                 : EXCEPTION_CONTINUE_SEARCH) {
+    }
+    XV_EXCEPT(GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                               : EXCEPTION_CONTINUE_SEARCH) {
         return false;
     }
 }

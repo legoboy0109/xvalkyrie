@@ -112,18 +112,12 @@ HRESULT STDMETHODCALLTYPE audio_client_set_event(Forwarder *self, HANDLE event) 
     return static_cast<IAudioClient *>(forwarder_host(self))->SetEventHandle(event);
 }
 HRESULT STDMETHODCALLTYPE audio_client_start(Forwarder *self) {
-    __try {
-        return static_cast<IAudioClient *>(forwarder_host(self))->Start();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return S_OK;
-    }
+    XV_TRY { return static_cast<IAudioClient *>(forwarder_host(self))->Start(); }
+    XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { return S_OK; }
 }
 HRESULT STDMETHODCALLTYPE audio_client_stop(Forwarder *self) {
-    __try {
-        return static_cast<IAudioClient *>(forwarder_host(self))->Stop();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return S_OK;
-    }
+    XV_TRY { return static_cast<IAudioClient *>(forwarder_host(self))->Stop(); }
+    XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { return S_OK; }
 }
 HRESULT audio_client_query(Forwarder *self, REFIID iid, void **object) {
     if (iid == __uuidof(IUnknown) || iid == __uuidof(IAudioClient) ||
@@ -155,9 +149,8 @@ IUnknown *audio_client(IUnknown *host, bool client3 = false) {
 
 HRESULT try_host_activate(IMMDevice *device, REFIID iid, DWORD clsctx, PROPVARIANT *params,
                           void **out) {
-    __try {
-        return device->Activate(iid, clsctx, params, out);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    XV_TRY { return device->Activate(iid, clsctx, params, out); }
+    XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) {
         if (out)
             *out = nullptr;
         return E_FAIL;

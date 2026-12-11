@@ -35,11 +35,8 @@ Header *header(void *object) { return static_cast<Header *>(object) - 1; }
 bool ours(void *object) {
     if (!object || reinterpret_cast<std::uintptr_t>(object) < 0x10000 + sizeof(Header))
         return false;
-    __try {
-        return header(object)->magic == magic;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    XV_TRY { return header(object)->magic == magic; }
+    XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
 std::mutex mutex;

@@ -1,5 +1,6 @@
 #pragma once
 #include "core/target.hpp"
+#include "runtime/common/seh.hpp"
 #include <cstdint>
 #include <filesystem>
 #include <map>

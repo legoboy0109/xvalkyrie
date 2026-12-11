@@ -294,10 +294,9 @@ std::filesystem::path driver_blob_path(std::uint64_t key) {
     return folder / "driver" / name;
 }
 HRESULT call_create_pso(HRESULT (*invoke)(void *), void *context) {
-    __try {
-        return invoke(context);
-    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
-                                                                 : EXCEPTION_CONTINUE_SEARCH) {
+    XV_TRY { return invoke(context); }
+    XV_EXCEPT(GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                               : EXCEPTION_CONTINUE_SEARCH) {
         return E_FAIL;
     }
 }

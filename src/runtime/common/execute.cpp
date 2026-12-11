@@ -546,7 +546,7 @@ const TitleModule *title_module(std::string_view file_name, const Resolver &reso
 void report_cxx_type(const EXCEPTION_RECORD *record) {
     if (record->ExceptionCode != 0xE06D7363 || record->NumberParameters < 4)
         return;
-    __try {
+    XV_TRY {
         const auto *info = reinterpret_cast<const std::uint8_t *>(record->ExceptionInformation[2]);
         const auto *base = reinterpret_cast<const std::uint8_t *>(record->ExceptionInformation[3]);
         if (!info || !base)
@@ -562,13 +562,13 @@ void report_cxx_type(const EXCEPTION_RECORD *record) {
         const auto *type = base + rva(types + 4);
         const auto *name = reinterpret_cast<const char *>(base + rva(type + 4) + 16);
         std::fprintf(stderr, "[Runtime] C++ exception of type %.200s\n", name);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+    XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) {}
 }
 // Not an unwind: every stack slot that holds an address inside the guest image, nearest
 // first. Most are return addresses, some are stale or plain pointers.
 void report_guest_stack(const CONTEXT *context) {
-    __try {
+    XV_TRY {
         const auto *slot =
             reinterpret_cast<const std::uint64_t *>(context->Rsp & ~std::uint64_t{7});
         const auto *limit = reinterpret_cast<const std::uint64_t *>(
@@ -582,8 +582,8 @@ void report_guest_stack(const CONTEXT *context) {
             ++found;
         }
         std::fprintf(stderr, "\n");
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+    XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) {}
 }
 void print_location(DWORD64 address) {
     std::fprintf(stderr, " %s", detail::guest_location(reinterpret_cast<void *>(address)).c_str());
@@ -592,7 +592,7 @@ void print_location(DWORD64 address) {
 void report_unwound_stack(const CONTEXT *fault) {
     CONTEXT context = *fault;
     std::fprintf(stderr, "[Runtime] unwound:");
-    __try {
+    XV_TRY {
         // a call through a null pointer: its caller is the first thing on the stack
         if (!context.Rip) {
             context.Rip = *reinterpret_cast<DWORD64 *>(context.Rsp);
@@ -612,24 +612,24 @@ void report_unwound_stack(const CONTEXT *fault) {
             RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, context.Rip, function, &context,
                              &handler_data, &frame, nullptr);
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+    XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) {}
     std::fprintf(stderr, "\n");
 }
 // what is on a stopped thread's stack from `from` up
 int copy_stack(DWORD64 from, DWORD64 *into, int most) {
     int count = 0;
-    __try {
+    XV_TRY {
         for (; count < most; ++count)
             into[count] = reinterpret_cast<const DWORD64 *>(from & ~DWORD64{7})[count];
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+    XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) {}
     return count;
 }
 // the return addresses of a thread that is suspended, innermost first
 int unwind_frames(CONTEXT context, DWORD64 *frames, int most) {
     int count = 0;
-    __try {
+    XV_TRY {
         while (count < most && context.Rip) {
             frames[count++] = context.Rip;
             DWORD64 base = 0;
@@ -644,8 +644,8 @@ int unwind_frames(CONTEXT context, DWORD64 *frames, int most) {
             RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, context.Rip, function, &context,
                              &handler_data, &frame, nullptr);
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+    XV_EXCEPT(EXCEPTION_EXECUTE_HANDLER) {}
     return count;
 }
 std::atomic<void (*)()> fatal_cleanup_fn{nullptr};
@@ -1120,11 +1120,8 @@ void set_breakpoints(std::uint8_t *base) {
 #endif
 DWORD WINAPI guest_thread(void *start) {
 #ifdef _MSC_VER
-    __try {
-        return run_guest(*static_cast<const Start *>(start));
-    } __except (report_fault(GetExceptionInformation())) {
-        return exit_guest_fault;
-    }
+    XV_TRY { return run_guest(*static_cast<const Start *>(start)); }
+    XV_EXCEPT(report_fault(GetExceptionInformation())) { return exit_guest_fault; }
 #else
     return run_guest(*static_cast<const Start *>(start));
 #endif
