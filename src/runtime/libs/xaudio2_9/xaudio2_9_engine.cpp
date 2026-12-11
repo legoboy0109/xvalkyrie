@@ -1,8 +1,13 @@
 #include "runtime/common/com_forward.hpp"
 #include "runtime/common/runtime.hpp"
 #include "runtime/libs/xaudio2_9/xaudio2_9.hpp"
+#include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <set>
+#include <tuple>
 #include <utility>
 #include <windows.h>
 
@@ -21,6 +26,11 @@ HMODULE host_xaudio2() {
     return library;
 }
 
+// XMA2, the console's compressed sound: XMA2WAVEFORMATEX is 52 bytes, BytesPerBlock at 28.
+constexpr WORD format_xma2 = 0x166;
+constexpr std::size_t xma2_format_bytes = 52, xma2_block_at = 28;
+constexpr std::uint32_t xma2_packet_bytes = 2048;
+
 HRESULT STDMETHODCALLTYPE create_source_voice(Forwarder *self, IXAudio2SourceVoice **voice,
                                               const WAVEFORMATEX *source_format, UINT32 flags,
                                               float max_frequency_ratio,
@@ -28,8 +38,46 @@ HRESULT STDMETHODCALLTYPE create_source_voice(Forwarder *self, IXAudio2SourceVoi
                                               const XAUDIO2_VOICE_SENDS *send_list,
                                               const XAUDIO2_EFFECT_CHAIN *effect_chain) {
     auto *const host = static_cast<IXAudio2 *>(forwarder_host(self));
-    return host->CreateSourceVoice(voice, source_format, flags & ~console_voice_flags,
-                                   max_frequency_ratio, callback, send_list, effect_chain);
+    // The host's engine (FAudio) hands XMA2 to its decoder a block of the title's size at a
+    // time, and the decoder (Wine's, over FFmpeg) takes one XMA packet of 2048 bytes at a
+    // time and silently drops anything else: every voice was silent. A block of one packet
+    // is what both agree on; the data is whole packets whatever the title's block size is.
+    std::uint32_t title_block = 0;
+    std::array<std::byte, xma2_format_bytes> adapted{};
+    if (source_format && source_format->wFormatTag == format_xma2 &&
+        sizeof(WAVEFORMATEX) + source_format->cbSize >= xma2_format_bytes) {
+        std::memcpy(adapted.data(), source_format, adapted.size());
+        std::memcpy(&title_block, adapted.data() + xma2_block_at, sizeof title_block);
+        std::memcpy(adapted.data() + xma2_block_at, &xma2_packet_bytes, sizeof xma2_packet_bytes);
+        auto *const format = reinterpret_cast<WAVEFORMATEX *>(adapted.data());
+        format->cbSize = static_cast<WORD>(xma2_format_bytes - sizeof(WAVEFORMATEX));
+        source_format = format;
+    }
+    const auto result =
+        host->CreateSourceVoice(voice, source_format, flags & ~console_voice_flags,
+                                max_frequency_ratio, callback, send_list, effect_chain);
+    // Once per kind of sound a title plays: a format the host cannot decode shows here as a
+    // failure, or as a voice that stays silent.
+    if (source_format) {
+        static std::mutex mutex;
+        static std::set<std::tuple<unsigned, unsigned, unsigned, unsigned, std::uint32_t, HRESULT>>
+            seen;
+        const std::lock_guard lock{mutex};
+        if (seen.emplace(source_format->wFormatTag, source_format->nChannels,
+                         source_format->nSamplesPerSec, source_format->wBitsPerSample, title_block,
+                         result)
+                .second) {
+            std::fprintf(stderr,
+                         "[Runtime] XAudio2 source voice: format tag 0x%x, %u channels, %lu Hz, "
+                         "%u bits, XMA2 block %lu: 0x%08lx\n",
+                         source_format->wFormatTag, source_format->nChannels,
+                         static_cast<unsigned long>(source_format->nSamplesPerSec),
+                         source_format->wBitsPerSample, static_cast<unsigned long>(title_block),
+                         static_cast<unsigned long>(result));
+            std::fflush(stderr);
+        }
+    }
+    return result;
 }
 
 HRESULT STDMETHODCALLTYPE create_submix_voice(Forwarder *self, IXAudio2SubmixVoice **voice,
@@ -92,6 +140,10 @@ HRESULT __cdecl xaudio2_create_shared(void **engine, UINT32 flags, UINT32 proces
     return xaudio2_create(engine, flags, processor);
 }
 } // namespace
+
+long create_xaudio2_engine(void **engine, std::uint32_t flags) {
+    return xaudio2_create(engine, flags, 0);
+}
 
 void install_xaudio2(Registry &registry) {
     const char *const module = "xaudio2_9.dll";
