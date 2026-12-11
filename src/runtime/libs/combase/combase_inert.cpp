@@ -445,7 +445,7 @@ constexpr Row rows[] = {
     {L"Windows.Xbox.Management.Deployment.DownloadableContentPackageManager",
      guid("971feaaf-98f8-4038-b8c1-3a5f1a043b97"),
      6,
-     {Inert::empty_list2}},
+     {Inert::dlc_packages}},
     // the display info of the one user, the same object every time it is asked for
     {L"Windows.Xbox.System.User",
      direct,

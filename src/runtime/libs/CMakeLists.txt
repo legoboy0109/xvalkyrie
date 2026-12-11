@@ -6,6 +6,7 @@ add_library(xv_runtime_libs STATIC
   combase/combase_application.cpp
   combase/combase_async.cpp
   combase/combase_collection.cpp
+  combase/combase_dlc.cpp
   combase/combase_gamepad.cpp
   combase/combase_inert.cpp
   combase/combase_placeholder.cpp

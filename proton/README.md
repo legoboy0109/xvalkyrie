@@ -43,6 +43,32 @@ The keyboard stands in for the gamepad, and a real one works too: Space = A,
 Backspace = B, Q = X, E = Y, Enter = Menu, Tab = View, W/A/S/D = left stick, arrow keys =
 right stick, T/F/G/H = D-pad, 1/2 = bumpers, Z/C = triggers.
 
+### Add-ons (DLC)
+
+A title only sees an add-on it is told about. The title's `dlc` setting names the add-ons
+it finds installed and licensed, by the ID the title itself looks for, with `|` between
+several. For one run:
+
+```sh
+XV_DLC=9F98310C-EF91-4EA9-93C7-F18B64426F95 proton/run.sh sonic_mania
+```
+
+To keep it, put it in the title's own settings file, named after its title ID (the eight
+characters in brackets in the window title):
+
+```ini
+# build/proton/prefix/pfx/drive_c/users/steamuser/AppData/Roaming/xvalkyrie/titles/34BA1DE0.ini
+[debug]
+dlc = 9F98310C-EF91-4EA9-93C7-F18B64426F95
+```
+
+That ID is Sonic Mania's Plus upgrade, the one add-on this was tried with: the title screen
+says "Plus" and Encore Mode is in the menu. It works for add-ons that are a license and no
+files, on Xbox One (ERA) titles. An add-on with files of its own is written
+`<id>=<its unpacked folder>`, which is accepted and not used yet: what such a title asks of
+the package is not known (`docs/research/era-title.md`, "Downloadable content"). The ID is
+in the title's code, not in the add-on's files; `XV_WINRT_TRACE=1` shows the calls.
+
 ### What it needs
 
 - `mingw-w64` GCC, `cmake`, `ninja`
@@ -130,6 +156,7 @@ Switches that help, as environment variables in front of `run.sh`:
 
 - The `XV_TRY` emulation does not catch a title's C++ exceptions (above).
 - Sound was measured to be there, not listened to.
+- Add-ons with files of their own, and add-ons of GDK titles, are not found (above).
 - Nothing online: Burnout Paradise says "Connection Problem" once at the start (press A)
   and then plays offline.
 - The Windows (MSVC) build of this branch is compiled and its tests run by the checks on

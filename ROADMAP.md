@@ -141,6 +141,8 @@ Filesystem, audio, input and the runtime services.
 - [ ] Audio: the engine starts on the host's XAudio2; menu music does not stop in game
 - [ ] Input: one gamepad from keyboard or XInput works; vibration, more gamepads, mouse
 - [ ] Runtime services (Gaming Runtime, users, app lifecycle)
+- [x] Add-ons that are a license and no files, named in the title's `dlc` setting (ERA)
+- [ ] Add-ons with files of their own (mounting them), add-ons of GDK titles
 - [ ] More test programs, regression tracking
 
 ## GDK titles and Scarlett

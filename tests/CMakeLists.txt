@@ -4,7 +4,8 @@ set(xv_test_sources
   loader_image.cpp
   xvd.cpp
   pri.cpp
-  debug_settings.cpp)
+  debug_settings.cpp
+  dlc.cpp)
 
 if(WIN32)
   list(APPEND xv_test_sources

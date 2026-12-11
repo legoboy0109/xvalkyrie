@@ -1,4 +1,5 @@
 #pragma once
+#include "core/dlc.hpp"
 #include "core/target.hpp"
 #include "runtime/common/seh.hpp"
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace xv::runtime {
 using xv::exit_guest_fault;
@@ -119,6 +121,10 @@ const std::filesystem::path &save_directory();
 // The folder of the shader cache, from ExecuteOptions; empty when none was given.
 const std::filesystem::path &shader_cache_directory();
 const ConsoleSettings &console_settings();
+// The add-ons (downloadable content) the running title is to find installed and licensed:
+// its "dlc" setting, which is XV_DLC here (core/dlc.hpp). Read at the first call, when the
+// log says what there is. One list for every API a title asks about add-ons through.
+const std::vector<Dlc> &installed_dlc();
 // the console the running title is told it is: the model of its generation in the settings
 ConsoleModel console_model();
 // what a title has of the memory of each console: 13 of a Series X's 16 GiB (13.5 there,
