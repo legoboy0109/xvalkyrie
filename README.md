@@ -237,7 +237,9 @@ as it is, and the console's libraries are reimplemented.
 [COMPATIBILITY.md](COMPATIBILITY.md) says how far each title that was tried gets.
 
 **Does it run on Linux?**
-No. It relies on Windows for the part of the console's system that is Windows.
+Not natively: it relies on Windows for the part of the console's system that is Windows.
+This fork builds the Windows program on Linux and runs it under Proton, as an experiment:
+[proton/README.md](proton/README.md).
 
 **Where do I get games or keys?**
 Not here. XValkyrie includes no games, keys, firmware or SDK files, links to none, and cannot
