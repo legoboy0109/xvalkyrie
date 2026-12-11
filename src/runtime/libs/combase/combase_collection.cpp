@@ -10,6 +10,22 @@
 
 namespace xv::runtime::durango::winrt {
 namespace {
+// Slot 6 is GetAt (a 32-bit index) or, because every interface id gets the same object,
+// First (an output pointer). A pointer is told from an index by its upper half, except for a
+// stack or heap block below 4 GB, which a title's threads get here: then it is a pointer when
+// it is no index of this collection and memory the title can write.
+bool is_pointer_argument(std::uint64_t value, std::size_t size) {
+    if (value >> 32)
+        return true;
+    if (value < 0x10000 || value < size)
+        return false;
+    MEMORY_BASIC_INFORMATION memory{};
+    return VirtualQuery(reinterpret_cast<void *>(value), &memory, sizeof memory) &&
+           memory.State == MEM_COMMIT &&
+           (memory.Protect &
+            (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) &&
+           !(memory.Protect & PAGE_GUARD);
+}
 // GetAt takes the whole register: see Items::GetAt
 struct IObjectVectorView : IInspectable {
     virtual HRESULT STDMETHODCALLTYPE GetAt(std::uint64_t index, IInspectable **item) = 0;
@@ -80,11 +96,10 @@ template <class Interface> class Items : public Interface {
     }
     // Slot 6 is GetAt for IVectorView<T> and IVector<T>, and First for IIterable<T>, which
     // the collection is as well: those interface ids depend on T, so every id gets the same
-    // object. An index is 32 bits, the register's upper half zero; First's argument is a
-    // pointer, where it is not.
+    // object (see is_pointer_argument).
     STDMETHODIMP GetAt(std::uint64_t index, IInspectable **item) override {
         const std::lock_guard lock(mutex_);
-        if (index >> 32) {
+        if (is_pointer_argument(index, items_.size())) {
             *reinterpret_cast<IInspectable **>(index) = make_iterator(items_);
             return S_OK;
         }
@@ -366,7 +381,7 @@ class U32VectorView final : public IInspectable {
         return S_OK;
     }
     virtual HRESULT STDMETHODCALLTYPE GetAt(std::uint64_t index, std::uint32_t *item) {
-        if (index >> 32) {
+        if (is_pointer_argument(index, items_.size())) {
             *reinterpret_cast<IInspectable **>(index) = new U32Iterator(items_);
             return S_OK;
         }
@@ -495,7 +510,7 @@ class StringVectorView final : public IInspectable {
         return S_OK;
     }
     virtual HRESULT STDMETHODCALLTYPE GetAt(std::uint64_t index, HSTRING *item) {
-        if (index >> 32) {
+        if (is_pointer_argument(index, items_.size())) {
             *reinterpret_cast<IInspectable **>(index) = new StringIterator(items_);
             return S_OK;
         }
@@ -567,7 +582,7 @@ class StringVector final : public IInspectable {
     }
     virtual HRESULT STDMETHODCALLTYPE GetAt(std::uint64_t index, HSTRING *item) {
         const std::lock_guard lock(mutex_);
-        if (index >> 32) {
+        if (is_pointer_argument(index, items_.size())) {
             *reinterpret_cast<IInspectable **>(index) = new StringIterator(items_);
             return S_OK;
         }

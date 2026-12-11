@@ -39,6 +39,8 @@ enum class Inert : std::uint8_t {
     one_item,       // HRESULT get(IVectorView<T> **): a view with one inert object of type `result`
     no_items,       // IVectorView::GetMany of an empty collection
     event_add,      // HRESULT add(handler, EventRegistrationToken *token); never raised
+    event_once,     // the same, raised once at the registration: Invoke(sender, an inert
+                    // `result`), for a state the title waits to be told about
     controllers,    // HRESULT get(IVectorView<IController> **): the one gamepad; in
                     // argument `argument` when that is set
     object_at,      // HRESULT make(..., T **) returning an inert `result` in argument `argument`

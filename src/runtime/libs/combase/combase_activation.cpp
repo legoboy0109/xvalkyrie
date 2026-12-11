@@ -145,6 +145,14 @@ void install_winrt(Registry &registry, bool system_app) {
     for (const auto *module : {"vccorlib110.dll", "vccorlib140.dll"})
         registry.add(module, "?GetActivationFactoryByPCWSTR@@YAJPEAXAEAVGuid@Platform@@PEAPEAX@Z",
                      reinterpret_cast<void *>(&activation_factory));
+    // The BSTR functions: on the console combase exports them (its vccorlib110 imports them
+    // from there), on Windows they are oleaut32's.
+    if (const auto oleaut = LoadLibraryW(L"oleaut32.dll"))
+        for (const auto *name :
+             {"SysAllocString", "SysAllocStringLen", "SysAllocStringByteLen", "SysFreeString",
+              "SysReAllocString", "SysReAllocStringLen", "SysStringLen", "SysStringByteLen"})
+            if (const auto function = GetProcAddress(oleaut, name))
+                registry.add("combase.dll", name, reinterpret_cast<void *>(function));
     registry.add("combase.dll", "RoGetActivationFactory",
                  reinterpret_cast<void *>(&ro_get_activation_factory));
     registry.add("combase.dll", "RoActivateInstance",

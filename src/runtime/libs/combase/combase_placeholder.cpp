@@ -416,6 +416,17 @@ HRESULT STDMETHODCALLTYPE method(Placeholder *self, void *first, void *second, v
         case Inert::event_add:
             *static_cast<std::int64_t *>(second) = ++tokens;
             break;
+        case Inert::event_once: {
+            *static_cast<std::int64_t *>(second) = ++tokens;
+            // TypedEventHandler<Sender, Args>::Invoke(sender, args), slot 3; on the thread
+            // that registers, which is one of the title's own
+            using Invoke = HRESULT(STDMETHODCALLTYPE *)(void *, void *, void *);
+            auto *const arguments =
+                static_cast<IUnknown *>(make_placeholder(known->result, inspectable));
+            (*reinterpret_cast<Invoke **>(first))[3](first, self, arguments);
+            arguments->Release();
+            break;
+        }
         }
         return S_OK;
     }

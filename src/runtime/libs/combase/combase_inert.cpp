@@ -73,6 +73,10 @@ constexpr auto party_chat_statics = guid("cc1bcf39-99f3-42a2-afb6-cdc07b29755f")
 constexpr wchar_t transfer_manager[] = L"Windows.Xbox.Management.Deployment.PackageTransferManager";
 constexpr wchar_t kinect[] = L"Windows.Kinect.KinectSensor";
 constexpr wchar_t speech_recognizer[] = L"Windows.Xbox.Speech.Recognition.SpeechRecognizer";
+// ILaunchActivatedEventArgs (faceted under its own IID): Arguments / TileId.
+// A title that asks for them and gets E_NOTIMPL fails fast out of CoreApplication::Run.
+constexpr wchar_t launch_args[] = L"Windows.ApplicationModel.Activation.LaunchActivatedEventArgs";
+constexpr auto launch_args_iid = guid("fbc93e26-a14a-4b4f-82b0-33bed920af52");
 constexpr wchar_t socket_description[] = L"Windows.Xbox.Networking.SecureDeviceSocketDescription";
 constexpr wchar_t association_template[] =
     L"Windows.Xbox.Networking.SecureDeviceAssociationTemplate";
@@ -123,6 +127,12 @@ constexpr Row rows[] = {
      guid("aa98c583-a3c8-4f51-a5bc-463ae0c23eaa"),
      6,
      {Inert::console_string, L"xbox_user_id"}},
+
+    // launch activation, ILaunchActivatedEventArgs: Arguments (6) and TileId (7), both strings.
+    // Arguments must stay empty: a title treats it as its command line (the GameMaker runner
+    // only falls back to its built-in "-game game.win" when it is empty, and quits otherwise).
+    {launch_args, launch_args_iid, 6, {Inert::string, L""}},
+    {launch_args, launch_args_iid, 7, {Inert::string, L"App"}},
 
     // one user, signed in from the start and for good
     {user, user_statics, 6, {Inert::shared_list, user}}, // Users
@@ -741,10 +751,20 @@ constexpr Row rows[] = {
     {L"Windows.Xbox.Management.Deployment.PackageTransferWatcher", direct, 6, {Inert::empty_list}},
     {L"Windows.Xbox.Management.Deployment.PackageTransferWatcher", direct, 7, {Inert::event_add}},
     {L"Windows.Xbox.Management.Deployment.PackageTransferWatcher", direct, 8, {Inert::accept}},
-    {L"Windows.Xbox.Management.Deployment.PackageTransferWatcher", direct, 9, {Inert::event_add}},
+    // ProgressChanged: a title waits for the report of all of it before it reads what a
+    // later chunk holds (CHAOS;CHILD: its music and voices, "installing" on screen till then)
+    {L"Windows.Xbox.Management.Deployment.PackageTransferWatcher",
+     direct,
+     9,
+     {Inert::event_once, L"Windows.Xbox.Management.Deployment.ProgressChangedEventArgs"}},
     {L"Windows.Xbox.Management.Deployment.PackageTransferWatcher", direct, 10, {Inert::accept}},
     {L"Windows.Xbox.Management.Deployment.PackageTransferWatcher", direct, 11, {Inert::event_add}},
     {L"Windows.Xbox.Management.Deployment.PackageTransferWatcher", direct, 12, {Inert::accept}},
+    // IProgressChangedEventArgs::PercentComplete
+    {L"Windows.Xbox.Management.Deployment.ProgressChangedEventArgs",
+     direct,
+     6,
+     {Inert::number32, nullptr, 100}},
     // IPackageTransferWatcherTransferInfo: TransferStatus, TransferType, the status event
     {L"Windows.Xbox.Management.Deployment.PackageTransferWatcher",
      guid("ba1bad13-11e1-43ce-be44-845759796a7f"),
