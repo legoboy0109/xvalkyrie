@@ -1,7 +1,7 @@
 name: build
 on:
   push:
-    branches: [main]
+    branches: [main, linux-proton]
   pull_request:
 permissions:
   contents: read
