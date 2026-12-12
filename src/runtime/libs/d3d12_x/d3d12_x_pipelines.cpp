@@ -1311,9 +1311,11 @@ HRESULT STDMETHODCALLTYPE create_committed_resource(
     // All of the console's memory is the CPU's as well: a title maps a buffer of the default
     // heap and writes to it. The host only maps what is in a heap the CPU can reach, so such
     // a buffer goes in one (unless it is written by the GPU, which those heaps do not take).
+    // That is so on both consoles: Forza Horizon 4, of the Xbox One, maps some forty such
+    // buffers a frame, and what it wrote to them was never drawn with.
     D3D12_HEAP_PROPERTIES mappable{};
     const auto *const asked = heap;
-    if (console == Target::scarlett && heap && desc && heap->Type == D3D12_HEAP_TYPE_DEFAULT &&
+    if (heap && desc && heap->Type == D3D12_HEAP_TYPE_DEFAULT &&
         desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         mappable = {D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
                     D3D12_MEMORY_POOL_L0, heap->CreationNodeMask, heap->VisibleNodeMask};
