@@ -1,6 +1,7 @@
 # Emulated Xbox console DLLs, organized by DLL name without extension.
 add_library(xv_runtime_libs STATIC
   acphal/acphal_apu.cpp
+  acphal/acphal_xma.cpp
   chad/chad_dsp.cpp
   combase/combase_activation.cpp
   combase/combase_application.cpp
