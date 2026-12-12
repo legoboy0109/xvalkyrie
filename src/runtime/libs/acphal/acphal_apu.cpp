@@ -1,5 +1,6 @@
 #include "runtime/common/runtime.hpp"
 #include "runtime/libs/acphal/acphal.hpp"
+#include "runtime/libs/acphal/acphal_xma.hpp"
 #include "runtime/libs/xmem/xmem.hpp"
 
 #include <algorithm>
@@ -19,7 +20,8 @@
 #include <windows.h>
 
 // The audio processor without SHAPE: commands are acknowledged and audio frames ticked so
-// the title's mixer runs, nothing is decoded. ABI as FMOD Ex calls it.
+// the title's mixer runs. Of its contexts only the XMA ones do anything (acphal_xma.cpp).
+// ABI as FMOD Ex calls it.
 namespace xv::runtime::modules {
 namespace {
 std::atomic<bool> early_kit{false};
@@ -186,12 +188,14 @@ struct ShapeContexts {
 #pragma pack(pop)
 static_assert(sizeof(ShapeContexts) == 0x60);
 constexpr std::size_t context_sizes[6] = {32, 160, 32, 16, 64, 32};
+constexpr int xma_kind = 4; // the 64-byte contexts
 std::mutex shape_mutex;
 void *shape_arrays[6] = {};
 HRESULT WINAPI allocate_shape_contexts(ShapeContexts *contexts) {
     if (!contexts)
         return E_INVALIDARG;
     const std::lock_guard lock(shape_mutex);
+    xma_contexts(nullptr, 0, nullptr);
     for (auto *&array : shape_arrays)
         if (array)
             release_apu_memory(std::exchange(array, nullptr));
@@ -209,7 +213,8 @@ HRESULT WINAPI allocate_shape_contexts(ShapeContexts *contexts) {
         contexts->contexts[i] = shape_arrays[i];
         contexts->apu_contexts[i] = apu_map_virtual_address(shape_arrays[i]);
     }
-    std::fprintf(stderr, "[Runtime] SHAPE contexts: %u, %u, %u, %u, %u, %u (none of them run)\n",
+    xma_contexts(shape_arrays[xma_kind], contexts->counts[xma_kind], apu_map_apu_address);
+    std::fprintf(stderr, "[Runtime] SHAPE contexts: %u, %u, %u, %u, %u, %u (only XMA ones run)\n",
                  contexts->counts[0], contexts->counts[1], contexts->counts[2], contexts->counts[3],
                  contexts->counts[4], contexts->counts[5]);
     std::fflush(stderr);
@@ -217,6 +222,7 @@ HRESULT WINAPI allocate_shape_contexts(ShapeContexts *contexts) {
 }
 HRESULT WINAPI release_shape_contexts() {
     const std::lock_guard lock(shape_mutex);
+    xma_contexts(nullptr, 0, nullptr);
     for (auto *&array : shape_arrays)
         if (array)
             release_apu_memory(std::exchange(array, nullptr));
@@ -278,9 +284,10 @@ struct Hal {
     std::uint32_t registered_messages = audio_frame_start_msg | command_done | disconnected;
     std::uint32_t active_flowgraph = 0;
     std::chrono::steady_clock::time_point next_frame;
-    std::uint32_t seen[8] = {}; // command types logged
-    std::uint64_t commands = 0; // completed so far
-    std::uint32_t frames = 0;   // audio frames ticked so far
+    std::uint32_t seen[8] = {};   // command types logged
+    std::uint64_t commands = 0;   // completed so far
+    std::uint32_t frames = 0;     // audio frames ticked so far
+    std::uint8_t traced[64] = {}; // commands of each type shown by XV_ACP_TRACE
 };
 void copy_message(void *destination, const Message &msg) {
     if (!early_kit) {
@@ -327,7 +334,9 @@ HRESULT STDMETHODCALLTYPE submit(Hal *self, std::uint32_t type, std::uint64_t id
         std::fprintf(stderr, "[Runtime] audio processor command 0x%x\n", type);
         std::fflush(stderr);
     }
-    if (static std::atomic<int> shown{0}; std::getenv("XV_ACP_TRACE") && shown++ < 40) {
+    // XV_ACP_TRACE=1: the first commands of each type, with the start of their data
+    if (static const bool trace = std::getenv("XV_ACP_TRACE") != nullptr;
+        trace && type < 64 && self->traced[type]++ < 12) {
         const auto *words = static_cast<const std::uint32_t *>(data);
         std::fprintf(stderr,
                      "[Runtime] audio command %u id %llx frame %u data %x %x %x %x from %s\n", type,
@@ -354,6 +363,7 @@ HRESULT STDMETHODCALLTYPE submit(Hal *self, std::uint32_t type, std::uint64_t id
             self->messages.push_back(fg);
         }
     }
+    xma_command(type, static_cast<const std::uint32_t *>(data));
     const auto sequence = ++self->commands;
     if (notification) {
         if (auto *const notify_ptr =

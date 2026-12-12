@@ -1,6 +1,7 @@
 #include "core/achievements.hpp"
 #include "core/settings.hpp"
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -198,43 +199,41 @@ std::vector<std::uint8_t> make_gamerpic_png(std::uint32_t dimension, std::uint32
     const int gx0 = (static_cast<int>(size) - glyph_w) / 2;
     const int gy0 = (static_cast<int>(size) - glyph_h) / 2;
 
-    std::vector<std::uint8_t> plte(16 * 3, 0);
+    // 15 shades from the dark rim to the profile's color, and white for the letter
+    std::array<std::array<std::uint8_t, 3>, 16> shades{};
     for (int i = 0; i < 15; ++i) {
         const float t = static_cast<float>(i) / 14.0f;
-        plte[i * 3 + 0] = static_cast<std::uint8_t>(20.0f + (palette.r - 20.0f) * t);
-        plte[i * 3 + 1] = static_cast<std::uint8_t>(22.0f + (palette.g - 22.0f) * t);
-        plte[i * 3 + 2] = static_cast<std::uint8_t>(28.0f + (palette.b - 28.0f) * t);
+        shades[i] = {static_cast<std::uint8_t>(20.0f + (palette.r - 20.0f) * t),
+                     static_cast<std::uint8_t>(22.0f + (palette.g - 22.0f) * t),
+                     static_cast<std::uint8_t>(28.0f + (palette.b - 28.0f) * t)};
     }
-    plte[15 * 3 + 0] = 255;
-    plte[15 * 3 + 1] = 255;
-    plte[15 * 3 + 2] = 255;
+    shades[15] = {255, 255, 255};
 
-    const std::size_t row_bytes = (size + 1) / 2;
+    // 8 bits of red, green and blue a pixel, as a console's own pictures are: Forza Horizon 4
+    // does not decode a PNG with a palette, and falls over the texture it then lacks
     std::vector<std::uint8_t> raw;
-    raw.reserve(static_cast<std::size_t>(size) * (1 + row_bytes));
+    raw.reserve(static_cast<std::size_t>(size) * (1 + 3 * static_cast<std::size_t>(size)));
     for (std::uint32_t y = 0; y < size; ++y) {
         raw.push_back(0);
-        for (std::uint32_t x = 0; x < size; x += 2) {
-            auto sample = [&](std::uint32_t px) -> std::uint8_t {
-                if (px >= size)
-                    return 0;
-                const float dx = static_cast<float>(px) - center;
+        for (std::uint32_t x = 0; x < size; ++x) {
+            const auto shade = [&]() -> std::size_t {
+                const float dx = static_cast<float>(x) - center;
                 const float dy = static_cast<float>(y) - center;
                 const float dist = std::sqrt(dx * dx + dy * dy);
                 const float edge = std::clamp(radius - dist + 0.5f, 0.0f, 1.0f);
                 if (edge <= 0.0f)
                     return 0;
-                const int lx = static_cast<int>(px) - gx0;
+                const int lx = static_cast<int>(x) - gx0;
                 const int ly = static_cast<int>(y) - gy0;
                 if (lx >= 0 && lx < glyph_w && ly >= 0 && ly < glyph_h) {
                     const int cx = lx / scale, cy = ly / scale;
                     if ((rows_5x7[cy] >> (4 - cx)) & 1)
                         return 15;
                 }
-                return static_cast<std::uint8_t>(
+                return static_cast<std::size_t>(
                     std::clamp(static_cast<int>(edge * 14.0f + 0.5f), 1, 14));
-            };
-            raw.push_back(static_cast<std::uint8_t>((sample(x) << 4) | sample(x + 1)));
+            }();
+            raw.insert(raw.end(), shades[shade].begin(), shades[shade].end());
         }
     }
 
@@ -267,10 +266,9 @@ std::vector<std::uint8_t> make_gamerpic_png(std::uint32_t dimension, std::uint32
     ihdr[2] = static_cast<std::uint8_t>(size >> 8);
     ihdr[3] = static_cast<std::uint8_t>(size);
     ihdr[4] = ihdr[0], ihdr[5] = ihdr[1], ihdr[6] = ihdr[2], ihdr[7] = ihdr[3];
-    ihdr[8] = 4;
-    ihdr[9] = 3;
+    ihdr[8] = 8; // bits a sample
+    ihdr[9] = 2; // truecolor
     append_png_chunk(png, "IHDR", ihdr, sizeof ihdr);
-    append_png_chunk(png, "PLTE", plte.data(), plte.size());
     append_png_chunk(png, "IDAT", zlib.data(), zlib.size());
     append_png_chunk(png, "IEND", nullptr, 0);
     return png;

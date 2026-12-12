@@ -164,6 +164,14 @@ D3D12_SHADER_BYTECODE keep_shader(const D3D12_SHADER_BYTECODE &code) {
 std::map<const void *, std::string> made_pipelines;
 std::atomic<bool> lost_again{false};
 void lost_pipeline(const char *how, void *const *pipeline, const void *root) {
+    // What is kept of a pipeline that was at this address before is not of this one: a
+    // pipeline that computes would be taken for the one that drew (pipeline_for_samples).
+    // The pipelines made of it for other sample counts are not let go of, as a list not
+    // yet run may draw with one.
+    if (pipeline && *pipeline) {
+        const std::lock_guard lock(kept_mutex);
+        kept_pipelines.erase(*pipeline);
+    }
     if (dred_marks() && pipeline && *pipeline) {
         const std::lock_guard lock(kept_mutex);
         pipeline_marks[*pipeline] = shaders_made;
@@ -558,6 +566,8 @@ HRESULT STDMETHODCALLTYPE create_graphics_pipeline(ID3D12Device *self,
     std::vector<modules::PackedInput> packed;
     if (desc) {
         host = *desc;
+        for (auto *code : {&host.VS, &host.PS, &host.DS, &host.HS, &host.GS})
+            without_console_opcodes(*code);
         host.CachedPSO = {};
         host.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
         host.DSVFormat = host_format(host.DSVFormat);
@@ -813,6 +823,7 @@ HRESULT STDMETHODCALLTYPE create_compute_pipeline(ID3D12Device *self,
     bool made = false;
     if (desc) {
         host = *desc;
+        without_console_opcodes(host.CS);
         host.CachedPSO = {};
         host.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
         heaps = heap_compute_shader(self, desc->CS);
@@ -1260,6 +1271,18 @@ HRESULT STDMETHODCALLTYPE create_committed_resource(
         state = D3D12_RESOURCE_STATE_GENERIC_READ;
     // resource flags above the desktop's (0x100000, 0x200000 on Unreal's render targets) are
     // the console's own
+    // The console keeps a texture in a heap the CPU writes to as well: Forza Horizon 4 makes
+    // a 64x64x64 one in an upload heap and maps it. The host has only buffers there
+    // (E_INVALIDARG), so the texture goes in the default heap, and what the title writes
+    // through Map is copied in (map_resource).
+    D3D12_HEAP_PROPERTIES for_texture{};
+    if (heap && desc && desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+        (heap->Type == D3D12_HEAP_TYPE_UPLOAD || heap->Type == D3D12_HEAP_TYPE_READBACK)) {
+        for_texture = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                       D3D12_MEMORY_POOL_UNKNOWN, heap->CreationNodeMask, heap->VisibleNodeMask};
+        heap = &for_texture;
+        state = D3D12_RESOURCE_STATE_COMMON;
+    }
     D3D12_RESOURCE_DESC host_desc{};
     if (desc) {
         host_desc = *desc;
@@ -1296,9 +1319,11 @@ HRESULT STDMETHODCALLTYPE create_committed_resource(
     // All of the console's memory is the CPU's as well: a title maps a buffer of the default
     // heap and writes to it. The host only maps what is in a heap the CPU can reach, so such
     // a buffer goes in one (unless it is written by the GPU, which those heaps do not take).
+    // That is so on both consoles: Forza Horizon 4, of the Xbox One, maps some forty such
+    // buffers a frame, and what it wrote to them was never drawn with.
     D3D12_HEAP_PROPERTIES mappable{};
     const auto *const asked = heap;
-    if (console == Target::scarlett && heap && desc && heap->Type == D3D12_HEAP_TYPE_DEFAULT &&
+    if (heap && desc && heap->Type == D3D12_HEAP_TYPE_DEFAULT &&
         desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         mappable = {D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
                     D3D12_MEMORY_POOL_L0, heap->CreationNodeMask, heap->VisibleNodeMask};

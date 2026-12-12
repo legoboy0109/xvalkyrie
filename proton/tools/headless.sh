@@ -7,12 +7,15 @@
 #   headless.sh press <key> [s]  hold a key for s seconds (default 0.15); space is the A button
 #   headless.sh title            the window title (shows the live FPS)
 #   headless.sh log              path of this run's XValkyrie log
+#   headless.sh shot <file>      a picture of what the title shows now (.png, or .avif as
+#                                gamescope makes it)
 #   headless.sh stop             end the off-screen instance (and only it)
 #
 # <game> is what run.sh takes. Any XV_* / PROTON_LOG* variables in the environment reach the
 # title as usual, e.g.
 #   XV_FRAME_DUMP=/tmp/f.bmp XV_FRAME_DUMP_AT=1200 headless.sh start <game>
-# (a screenshot of the off-screen window comes back black; frame dumps are the way to look).
+# (a screenshot of the off-screen window taken with X tools comes back black; `shot` asks
+# gamescope itself, and a frame dump shows a Direct3D 11 title's own back buffer).
 # XV_SOUND=1 leaves the sound on; sound-check.sh records it without playing it.
 set -euo pipefail
 
@@ -38,13 +41,13 @@ start)
         sleep 1
         [[ $(find "$LOGS" -name '*.log' | wc -l) -gt $before ]] || continue
         log=$(ls -t "$LOGS"/*.log | sed -n 1p)
-        shown=$(grep -o "Starting Xwayland on :[0-9]*" "$STATE/gamescope.out" | sed -n 1p | grep -o ":[0-9]*" || true)
+        shown=$(grep -a -o "Starting Xwayland on :[0-9]*" "$STATE/gamescope.out" | sed -n 1p | grep -o ":[0-9]*" || true)
         # written as soon as the title is up: `press`, `title` and `log` then work while a
         # slow title is still loading, and for one that never logs its surface
         printf '%s\n%s\n' "$shown" "$log" >"$STATE/session"
-        grep -Eq "title surface|[0-9]+ frames presented" "$log" && break
+        grep -a -Eq "title surface|[0-9]+ frames presented" "$log" && break
     done
-    if [[ -z ${log:-} ]] || ! grep -Eq "title surface|[0-9]+ frames presented" "$log"; then
+    if [[ -z ${log:-} ]] || ! grep -a -Eq "title surface|[0-9]+ frames presented" "$log"; then
         echo "the title's surface never came up; see $STATE/gamescope.out and ${log:-no log}" >&2
         exit 1
     fi
@@ -61,6 +64,26 @@ title)
     ;;
 log)
     sed -n 2p "$STATE/session"
+    ;;
+shot)
+    out=${2:?file to write, .png or .avif}
+    # gamescope writes /tmp/gamescope_<time>.avif when it gets SIGUSR2
+    marker=$(mktemp)
+    kill -USR2 "$(cat "$STATE/pid")"
+    shot=""
+    for _ in $(seq 1 50); do
+        sleep 0.2
+        shot=$(find /tmp -maxdepth 1 -name 'gamescope_*.avif' -newer "$marker" -size +0 2>/dev/null | sed -n 1p)
+        [[ -n $shot ]] && break
+    done
+    rm -f "$marker"
+    [[ -n $shot ]] || { echo "gamescope wrote no screenshot" >&2; exit 1; }
+    sleep 0.3 # let it finish the file
+    if [[ $out == *.avif ]]; then
+        mv "$shot" "$out"
+    else
+        magick "$shot" "$out" && rm -f "$shot"
+    fi
     ;;
 stop)
     # only this work folder's gamescope session (setsid made it a process group): those of
@@ -79,7 +102,7 @@ stop)
     done
     ;;
 *)
-    sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

@@ -894,6 +894,10 @@ std::span<const std::uint8_t> shader_bytes(const D3D12_SHADER_BYTECODE &code);
 bool dred_marks();
 extern thread_local wchar_t shaders_made[64];
 extern std::map<const void *, std::wstring> pipeline_marks;
+// A shader of the usual kind with instructions only the console's compiler makes is given
+// to the host without them (see shader/console_opcodes.hpp); `code` then points at a copy
+// that is kept as long as the process runs
+void without_console_opcodes(D3D12_SHADER_BYTECODE &code);
 bool host_bytecode(modules::ShaderStage stage, D3D12_SHADER_BYTECODE &code,
                    modules::HostShaderModel model = modules::HostShaderModel::sm5,
                    std::span<const modules::PackedInput> packed = {},
@@ -917,6 +921,10 @@ struct KeptPipeline {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
     std::deque<std::string> names;
+    // the same pipeline for 1, 2, 4 and 8 samples, where it was set against targets of a
+    // count it was not made for (pipeline_for_samples), and which of them were tried
+    std::array<ID3D12PipelineState *, 4> for_samples{};
+    std::uint8_t tried_samples = 0;
 };
 extern std::mutex kept_mutex;
 extern std::map<const void *, KeptPipeline> kept_pipelines;
@@ -1177,6 +1185,10 @@ struct ListProxy {
     D3D12_INDEX_BUFFER_VIEW indices{}; // the title's, to put back after a quad draw
     std::uint64_t title_index_address = 0;
     ID3D12PipelineState *pipeline = nullptr; // set last, the host's
+    // what the host's list has for `pipeline`: the same made for the samples of the targets
+    // bound (`target_samples`, 0 where that is not known), see d3d12_x_samples.cpp
+    ID3D12PipelineState *drawn = nullptr;
+    UINT target_samples = 0;
     // the title's pipeline set last has none of the host's: what it draws or computes is left out
     bool no_pipeline = false;
     // The title's root arguments for drawing, by parameter, kept so that they can be set
@@ -1211,6 +1223,8 @@ struct ListProxy {
     std::deque<std::vector<std::wstring>> marks;
     bool clamp_ring_used = false; // the ring of bounded indirect records moved out of common
     UINT title_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    // a bundle's calls since its last Reset, as store_indirect_bundle writes them out
+    std::vector<std::uint64_t> recorded;
     ID3D12Fence *inflight_fence = nullptr;
     UINT64 inflight_value = 0;
     ID3D12CommandAllocator *private_allocator = nullptr;
@@ -1224,6 +1238,13 @@ struct ListProxy {
 };
 extern std::mutex proxy_mutex;
 extern std::set<const void *> list_proxies;
+// the samples of what a target or depth view of the host's is a view of, and a view copied
+void note_view_samples(std::uint64_t host_view, ID3D12Resource *resource);
+void copy_view_samples(std::uint64_t to_host_view, std::uint64_t from_host_view);
+// `state` as the host takes it for targets of `samples`: itself, or the same made for them
+ID3D12PipelineState *pipeline_for_samples(ID3D12PipelineState *state, UINT samples);
+// the list's targets were set, the first of them (or the depth, with none) this view
+void bind_targets(ListProxy *list, std::uint64_t first_host_view);
 void mark_pipeline(ListProxy *list, ID3D12PipelineState *state);
 void STDMETHODCALLTYPE ignored_list_marker(void *, UINT, const void *, UINT);
 std::wstring marked_pipeline(const void *host, const D3D12_AUTO_BREADCRUMB_OP *history, UINT count,
@@ -1501,6 +1522,15 @@ void note_default_visible_heap(ID3D12DescriptorHeap *host_heap, D3D12_DESCRIPTOR
                                bool removing = false);
 void configure_lists();
 extern std::array<Slot, list_slots> checked_list_vtable;
+// d3d12_x_indirect_bundle.cpp
+extern std::array<Slot, list_slots> recorded_list_vtable;
+UINT STDMETHODCALLTYPE indirect_bundle_size(void *self);
+HRESULT STDMETHODCALLTYPE store_indirect_bundle(void *self, const std::uint64_t *address,
+                                                UINT bytes);
+void STDMETHODCALLTYPE execute_indirect_bundle(void *self, ID3D12Resource *buffer,
+                                               std::uint64_t offset, UINT bytes);
+void note_placed_buffer(ID3D12Resource *buffer, std::uint64_t address);
+bool committed_memory(std::uint64_t address, std::uint64_t size);
 void *make_list_proxy(List *host, UINT title_type = UINT_MAX);
 inline constexpr UINT dma_list_type = 16;
 inline constexpr std::size_t dma_slots = 32;

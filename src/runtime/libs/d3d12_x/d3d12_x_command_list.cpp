@@ -1,4 +1,5 @@
 #include "runtime/libs/d3d12_x/d3d12_x_detail.hpp"
+#include "shader/inflate.hpp"
 
 namespace xv::runtime::modules::d3d12x {
 namespace impl {
@@ -724,8 +725,8 @@ bool copy_feedback_map(void *self, List *host, const D3D12_TEXTURE_COPY_LOCATION
                 proxy = static_cast<ListProxy *>(self);
         }
         if (proxy) {
-            if (proxy->pipeline)
-                host->SetPipelineState(proxy->pipeline);
+            if (proxy->drawn)
+                host->SetPipelineState(proxy->drawn);
             if (proxy->compute_ours_bound)
                 host->SetComputeRootSignature(heap_signature(device));
             else if (proxy->compute_root)
@@ -1038,7 +1039,8 @@ HRESULT STDMETHODCALLTYPE reset_list(void *self, ID3D12CommandAllocator *allocat
     list->indices = {};
     list->title_index_address = 0;
     list->no_pipeline = state && !(state = list_pipeline(state));
-    list->pipeline = state;
+    list->pipeline = list->drawn = state;
+    list->target_samples = 0;
     list->heap_uses = state ? heap_uses(state) : nullptr;
     list->graphics_arguments.clear();
     list->compute_arguments.clear();
@@ -1727,7 +1729,8 @@ void STDMETHODCALLTYPE set_pipeline_state(void *self, ID3D12PipelineState *state
     list->pipeline = state;
     list->heap_uses = state ? heap_uses(state) : nullptr;
     mark_pipeline(list, state);
-    if (state && !host_set_pipeline(list->host, state)) {
+    list->drawn = pipeline_for_samples(state, list->target_samples);
+    if (state && !host_set_pipeline(list->host, list->drawn)) {
         if (static std::atomic<bool> told{false}; !told.exchange(true)) {
             std::fprintf(stderr,
                          "[Runtime] the host's driver faults on a pipeline set from %s: its list "
@@ -2352,6 +2355,9 @@ void STDMETHODCALLTYPE om_set_render_targets(void *self, UINT count, const Handl
     }
     host_of(self)->OMSetRenderTargets(count, targets ? host.data() : nullptr, single,
                                       depth ? &host_depth : nullptr);
+    bind_targets(static_cast<ListProxy *>(self), !host.empty() ? host[0].ptr
+                                                 : depth       ? host_depth.ptr
+                                                               : 0);
 }
 void STDMETHODCALLTYPE clear_depth_stencil(void *self, Handle view, D3D12_CLEAR_FLAGS flags,
                                            FLOAT depth, UINT8 stencil, UINT count,
@@ -2482,8 +2488,8 @@ bool clear_promoted_raw_uav(void *self, D3D12_GPU_DESCRIPTOR_HANDLE gpu, Handle 
     uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     uav.UAV.pResource = resource;
     host->ResourceBarrier(1, &uav);
-    if (list->pipeline)
-        host->SetPipelineState(list->pipeline);
+    if (list->drawn)
+        host->SetPipelineState(list->drawn);
     if (list->compute_ours_bound)
         host->SetComputeRootSignature(heap_signature(dev));
     else if (list->compute_root)
@@ -2632,6 +2638,10 @@ void STDMETHODCALLTYPE begin_render_pass(void *self, UINT count,
     }
     host->BeginRenderPass(count, host_targets.data(), depth ? &host_depth : nullptr, flags);
     host->Release();
+    bind_targets(static_cast<ListProxy *>(self), !host_targets.empty()
+                                                     ? host_targets[0].cpuDescriptor.ptr
+                                                 : depth ? host_depth.cpuDescriptor.ptr
+                                                         : 0);
 }
 void STDMETHODCALLTYPE dispatch_mesh_x(void *self, UINT groups, UINT64 flags, UINT64 arguments,
                                        UINT64 payload) {
@@ -2794,8 +2804,8 @@ void STDMETHODCALLTYPE execute_indirect(void *self, ID3D12CommandSignature *sign
             host->ResourceBarrier(1, &ready);
             list->clamp_ring_used = true;
             // the title's compute state back, as it was before ours
-            if (list->pipeline)
-                host->SetPipelineState(list->pipeline);
+            if (list->drawn)
+                host->SetPipelineState(list->drawn);
             // ours is under the host's list's compute signature now: the one that was there
             // goes back, with what was set under it (prepare_dispatch fills ours again)
             if (list->compute_ours_bound)
@@ -3588,6 +3598,9 @@ void configure_lists() {
     if (console == Target::durango) {
         // PrefetchMemoryX and PrefetchPipelineStateX
         ignore({98, 99});
+        list_vtable[74] = reinterpret_cast<Slot>(&execute_indirect_bundle);
+        list_vtable[91] = reinterpret_cast<Slot>(&indirect_bundle_size);
+        list_vtable[92] = reinterpret_cast<Slot>(&store_indirect_bundle);
         return;
     }
     list_vtable[98] = reinterpret_cast<Slot>(&dispatch_mesh_x);
@@ -3662,6 +3675,9 @@ void *make_list_proxy(List *host, UINT title_type) {
     proxy->host = host;
     proxy->references = 1;
     proxy->title_type = title_type == UINT_MAX ? static_cast<UINT>(host->GetType()) : title_type;
+    // an Xbox One title's bundle may be one it keeps in its memory (indirect_bundle.cpp)
+    if (console == Target::durango && proxy->title_type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
+        proxy->vtable = recorded_list_vtable.data();
     const std::lock_guard lock(proxy_mutex);
     list_proxies.insert(proxy);
     return proxy;
@@ -3679,6 +3695,18 @@ bool title_memory(std::uint64_t address, std::uint64_t size, bool write) {
     const DWORD writable = PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY;
     const DWORD readable = writable | PAGE_READONLY | PAGE_EXECUTE_READ;
     return address + size <= end && (info.Protect & (write ? writable : readable));
+}
+// All of a range of the title's memory is there. A page that follows what the title writes
+// (track_placement) may be read-only for now, and is still written to like any other.
+bool committed_memory(std::uint64_t address, std::uint64_t size) {
+    for (const auto end = address + size; address && address < end;) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(reinterpret_cast<void *>(address), &info, sizeof info) ||
+            info.State != MEM_COMMIT || info.Protect & (PAGE_NOACCESS | PAGE_GUARD))
+            return false;
+        address = reinterpret_cast<std::uint64_t>(info.BaseAddress) + info.RegionSize;
+    }
+    return address != 0;
 }
 template <std::size_t Index>
 HRESULT STDMETHODCALLTYPE unknown_dma_method(void *, std::uint64_t a, std::uint64_t b) {
@@ -3793,6 +3821,38 @@ void STDMETHODCALLTYPE dma_copy_resource(void *self, ID3D12Resource *target,
 void STDMETHODCALLTYPE dma_last_error(void *self, std::uint64_t target) {
     write_32(self, target, 0, 0);
 }
+// Slot 27, as Forza Horizon 4 calls it for the files it unpacks (image+0x2bae0b0): a place
+// for the result, a zlib stream (RFC 1950, with a window of 4 KB in every one seen) and the
+// stream's length. The title reads the result once the list has run, after it has asked
+// for the last error (slot 26).
+void STDMETHODCALLTYPE dma_inflate(void *self, std::uint64_t destination, std::uint64_t source,
+                                   std::uint64_t bytes) {
+    when_run(self, [=] {
+        std::vector<std::uint8_t> plain;
+        const bool readable = committed_memory(source, bytes);
+        const bool inflated =
+            readable && modules::inflate_zlib({reinterpret_cast<const std::uint8_t *>(source),
+                                               static_cast<std::size_t>(bytes)},
+                                              plain, std::size_t{64} << 20);
+        if (!inflated || !committed_memory(destination, plain.size())) {
+            if (static std::atomic<int> shown{0}; shown++ < 8) {
+                std::uint32_t start[2]{};
+                if (readable)
+                    std::memcpy(start, reinterpret_cast<const void *>(source),
+                                static_cast<std::size_t>(std::min<std::uint64_t>(bytes, 8)));
+                std::fprintf(stderr,
+                             "[Runtime] a DMA list could not inflate %llu bytes at %llx (%s, "
+                             "%08x %08x) to %llx: %zu bytes came out%s\n",
+                             bytes, source, readable ? "readable" : "not readable", start[0],
+                             start[1], destination, plain.size(),
+                             inflated ? ", which have no room there" : "");
+                std::fflush(stderr);
+            }
+            return;
+        }
+        std::memcpy(reinterpret_cast<void *>(destination), plain.data(), plain.size());
+    });
+}
 void STDMETHODCALLTYPE dma_nothing(void *) {}
 const std::array<Slot, dma_slots> dma_vtable = [] {
     std::array<Slot, dma_slots> vtable{};
@@ -3825,6 +3885,7 @@ const std::array<Slot, dma_slots> dma_vtable = [] {
     set(23, &fill_memory_32);
     set(24, &write_64_bottom_of_pipe);
     set(26, &dma_last_error);
+    set(27, &dma_inflate);
     return vtable;
 }();
 HRESULT make_dma_list(ID3D12Device *device, void **list) {

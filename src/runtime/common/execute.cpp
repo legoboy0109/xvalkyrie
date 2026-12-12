@@ -992,9 +992,14 @@ LONG WINAPI at_breakpoint(EXCEPTION_POINTERS *info) {
                 std::fprintf(stderr, "\n");
             }
             // XV_BREAK_MEM=<register>[-<back>]:<length>[,...]: the bytes at a register's value
-            // (rax rcx rdx rbx rsi rdi rbp rsp r8-r15), from <back> bytes before it, in hexadecimal
+            // (rax rcx rdx rbx rsi rdi rbp rsp r8-r15), from <back> bytes before it, in
+            // hexadecimal.
+            // @<register>+<offset>:<length> are the bytes the pointer at register + offset leads
+            // to.
             if (const char *list = std::getenv("XV_BREAK_MEM"))
                 while (*list) {
+                    const bool through = *list == '@';
+                    list += through;
                     static const struct {
                         const char *name;
                         DWORD64 CONTEXT::*value;
@@ -1015,6 +1020,15 @@ LONG WINAPI at_breakpoint(EXCEPTION_POINTERS *info) {
                             break;
                         }
                     char *end = nullptr;
+                    if (through) {
+                        const auto offset = *list == '+' ? std::strtoull(list + 1, &end, 16) : 0;
+                        if (end)
+                            list = end;
+                        end = nullptr;
+                        const auto pointer = base + offset;
+                        base = 0;
+                        read(pointer, &base, sizeof base);
+                    }
                     const auto back = *list == '-' ? std::strtoull(list + 1, &end, 16) : 0;
                     if (end)
                         list = end;

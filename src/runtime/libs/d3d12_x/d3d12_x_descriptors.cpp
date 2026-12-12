@@ -1,4 +1,5 @@
 #include "runtime/libs/d3d12_x/d3d12_x_detail.hpp"
+#include "shader/console_opcodes.hpp"
 
 namespace xv::runtime::modules::d3d12x {
 namespace impl {
@@ -765,6 +766,7 @@ void STDMETHODCALLTYPE create_target_view(ID3D12Device *self, ID3D12Resource *re
     original<void(STDMETHODCALLTYPE *)(void *, void *, const void *, Handle)>(self, Index)(
         self, resource, desc, host_handle(handle));
     mark_host(handle);
+    note_view_samples(host_handle(handle).ptr, resource);
     if (Index == 21) { // XV_CAPTURE: what a depth view is of
         const std::lock_guard lock(target_mutex);
         target_of[host_handle(handle).ptr] = resource;
@@ -850,11 +852,14 @@ void carry(Handle destination, Handle source, UINT stride) {
     const auto src_host = host_view(source).ptr;
     const auto dst_host = host_handle(destination).ptr;
     bool copied_host = false;
+    bool target_heap = false; // of target or depth views
     {
         const std::lock_guard lock(shadow_mutex);
         const auto *const heap = shadow_heap(destination.ptr);
         if (!heap)
             return;
+        target_heap = heap->type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV ||
+                      heap->type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
         std::uint64_t first = host_mark;
         if (shadow_heap(source.ptr))
             std::memcpy(&first, reinterpret_cast<const void *>(source.ptr), sizeof first);
@@ -866,6 +871,8 @@ void carry(Handle destination, Handle source, UINT stride) {
                         reinterpret_cast<const void *>(source.ptr), stride);
         }
     }
+    if (copied_host && dst_host != src_host && target_heap)
+        copy_view_samples(dst_host, src_host);
     if (copied_host && dst_host != src_host) {
         const std::lock_guard lock(memory_view_mutex);
         if (const auto found = buffer_views.find(src_host); found != buffer_views.end())
@@ -885,12 +892,31 @@ void carry(Handle destination, Handle source, UINT stride) {
         }
     }
 }
+// The type a copy of descriptors is of. Forza Horizon 4 gives 4, which is no type: the
+// console copies all the same, so its descriptors need no type to be copied, and the host
+// copies nothing. The type is then that of the heap the copy goes into.
+D3D12_DESCRIPTOR_HEAP_TYPE copied_type(D3D12_DESCRIPTOR_HEAP_TYPE type, Handle destination) {
+    if (type >= D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && type <= D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
+        return type;
+    const std::lock_guard lock(shadow_mutex);
+    const auto *const heap = shadow_heap(destination.ptr);
+    if (static std::atomic<bool> told{false}; !told.exchange(true)) {
+        std::fprintf(stderr,
+                     "[Runtime] the title copies descriptors as type %d, which is none: the "
+                     "type of the heap they go into is taken (the first is %d)\n",
+                     static_cast<int>(type), heap ? static_cast<int>(heap->type) : -1);
+        std::fflush(stderr);
+    }
+    return heap ? heap->type : type;
+}
 void STDMETHODCALLTYPE copy_descriptors(ID3D12Device *self, UINT destination_ranges,
                                         const Handle *destinations, const UINT *destination_sizes,
                                         UINT source_ranges, const Handle *sources,
                                         const UINT *source_sizes, D3D12_DESCRIPTOR_HEAP_TYPE type) {
     std::vector<Handle> host_destinations(destinations, destinations + destination_ranges);
     std::vector<Handle> host_sources(sources, sources + source_ranges);
+    if (destinations && destination_ranges)
+        type = copied_type(type, destinations[0]);
     const UINT stride = console_stride(type);
     // the descriptors one by one, in the order both lists of ranges give them
     UINT source_range = 0, source_at = 0;
@@ -916,6 +942,7 @@ void STDMETHODCALLTYPE copy_descriptors(ID3D12Device *self, UINT destination_ran
 }
 void STDMETHODCALLTYPE copy_descriptors_simple(ID3D12Device *self, UINT count, Handle destination,
                                                Handle source, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    type = copied_type(type, destination);
     const UINT stride = console_stride(type);
     for (UINT i = 0; i < count; ++i)
         carry({destination.ptr + std::size_t{i} * stride}, {source.ptr + std::size_t{i} * stride},
@@ -1376,6 +1403,9 @@ HRESULT STDMETHODCALLTYPE create_placed_resource_x(ID3D12Device *self, std::uint
     if (SUCCEEDED(result) && resource && *resource && desc && address &&
         desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
         note_placed_texture(static_cast<ID3D12Resource *>(*resource), address, *desc);
+    if (SUCCEEDED(result) && resource && *resource && desc && address &&
+        desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        note_placed_buffer(static_cast<ID3D12Resource *>(*resource), address);
     // a texture the title fills in its memory: the host's copy follows it
     if (SUCCEEDED(result) && resource && *resource && desc &&
         !(desc->Flags &
@@ -2045,6 +2075,33 @@ bool dred_marks() {
 }
 thread_local wchar_t shaders_made[64];
 std::map<const void *, std::wstring> pipeline_marks; // under kept_mutex
+void without_console_opcodes(D3D12_SHADER_BYTECODE &code) {
+    const auto container = shader_bytes(code);
+    if (container.size() < 32 || std::memcmp(container.data(), "DXBC", 4) != 0)
+        return;
+    // by what the shader is: a title makes many pipelines of the same few shaders, and most
+    // have no such instruction (those are kept as nothing)
+    std::uint64_t key = 0xcbf29ce484222325ull ^ container.size();
+    for (const auto byte : container)
+        key = (key ^ byte) * 0x100000001b3ull;
+    static std::mutex mutex;
+    static std::unordered_map<std::uint64_t, std::vector<std::uint8_t>> made;
+    const std::vector<std::uint8_t> *found = nullptr;
+    {
+        const std::lock_guard lock(mutex);
+        if (const auto it = made.find(key); it != made.end())
+            found = &it->second;
+    }
+    if (!found) {
+        std::vector<std::uint8_t> host;
+        if (!modules::without_console_opcodes(container, host))
+            host.clear();
+        const std::lock_guard lock(mutex);
+        found = &made.try_emplace(key, std::move(host)).first->second;
+    }
+    if (!found->empty())
+        code = {found->data(), found->size()};
+}
 bool host_bytecode(modules::ShaderStage stage, D3D12_SHADER_BYTECODE &code,
                    modules::HostShaderModel model, std::span<const modules::PackedInput> packed,
                    const void *signature) {

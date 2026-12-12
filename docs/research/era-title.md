@@ -216,10 +216,34 @@ So the add-ons a title finds are named by the user: the title's `dlc` setting, w
 package for each (`combase_dlc.cpp`): method 8 is the ID as it was written and method 19
 says licensed, not a trial. With that the title shows its add-on as owned.
 
-Not known, and so not there: every other method of a package (its display name, whether it
-is mounted, `Mount` and the path it gives), which a title with an add-on that has files of
-its own will call; such a call is reported like any unknown WinRT method. `folder` is where
-such an add-on's unpacked files are; it is read and kept with the package for that, and
-nothing uses it yet. The installed-package event is never raised. A GDK title asks through
+What Forza Horizon 4 (ERA, 2018) does about its two expansions, which are add-ons with
+files of their own (tracks, skies, cars). Read the same way.
+
+- At start-up it asks for the installed packages (method 6, filter 3) and calls method 8 of
+  each. It makes the string lower case and looks it up in a map of the add-ons it knows,
+  which has two IDs from its code: `81d3e108-6ddb-497a-aa09-dc58705b84c3` and
+  `44f2bdb9-7274-4e49-87bf-186a80ef4f92`. Its marketplace code pairs the first with a
+  picture named `ExpansionOne.png` and the second with `ExpansionTwo.png`. Neither ID is in
+  the add-ons' unpacked files, as with Sonic Mania.
+- For a package it knows it calls method 19 (the license, as above), then method 11 with
+  the address of a byte. Only when that byte is 0 does it call method 17, which gives a
+  string, and then method 20 with a handler and the address of a token (an event). After
+  that it calls method 11 again and goes on only when the byte is now 1; then method 10,
+  which gives a string too. That is the shape of "is it mounted", "mount it, which says
+  where", an event of the mounted package, and "where it is mounted".
+- The string of method 10 goes to the title's own file layer together with a name for the
+  add-on. From then on the title looks for each of its files under that path as well as
+  in its own package, and keeps the add-on's archives open
+  (`media\hdrskies\Savage_Storm.zip` of the first expansion, for one).
+
+So an add-on with files is the folder it was unpacked to: `XV_DLC=<id>=<folder>`. Method 11
+says whether the title mounted it, methods 17 and 10 give the folder, method 20 takes the
+handler and gives a token. The title opens the files itself, with the ordinary file calls.
+
+Not known, and so not there: every other method of a package (its display name, unmounting
+it), which is reported like any unknown WinRT method when a title calls it. The event of
+method 20 and the installed-package event are never raised. Whether an expansion can be
+played from start to end has not been tried: Forza Horizon 4 opens them late in its
+progression. A GDK title asks through
 `XPackageEnumeratePackages` and `XStoreQueryAddOnLicenses`, which still find nothing; the
 list they would answer from is the same one, `runtime::installed_dlc()`.
