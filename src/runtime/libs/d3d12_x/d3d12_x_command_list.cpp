@@ -3681,6 +3681,18 @@ bool title_memory(std::uint64_t address, std::uint64_t size, bool write) {
     const DWORD readable = writable | PAGE_READONLY | PAGE_EXECUTE_READ;
     return address + size <= end && (info.Protect & (write ? writable : readable));
 }
+// All of a range of the title's memory is there. A page that follows what the title writes
+// (track_placement) may be read-only for now, and is still written to like any other.
+bool committed_memory(std::uint64_t address, std::uint64_t size) {
+    for (const auto end = address + size; address && address < end;) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(reinterpret_cast<void *>(address), &info, sizeof info) ||
+            info.State != MEM_COMMIT || info.Protect & (PAGE_NOACCESS | PAGE_GUARD))
+            return false;
+        address = reinterpret_cast<std::uint64_t>(info.BaseAddress) + info.RegionSize;
+    }
+    return address != 0;
+}
 template <std::size_t Index>
 HRESULT STDMETHODCALLTYPE unknown_dma_method(void *, std::uint64_t a, std::uint64_t b) {
     if (static std::atomic<bool> shown{false}; !shown.exchange(true)) {
@@ -3802,16 +3814,23 @@ void STDMETHODCALLTYPE dma_inflate(void *self, std::uint64_t destination, std::u
                                    std::uint64_t bytes) {
     when_run(self, [=] {
         std::vector<std::uint8_t> plain;
-        if (!title_memory(source, bytes, false) ||
-            !modules::inflate_zlib(
-                {reinterpret_cast<const std::uint8_t *>(source), static_cast<std::size_t>(bytes)},
-                plain, std::size_t{64} << 20) ||
-            !title_memory(destination, plain.size(), true)) {
+        const bool readable = committed_memory(source, bytes);
+        const bool inflated =
+            readable && modules::inflate_zlib({reinterpret_cast<const std::uint8_t *>(source),
+                                               static_cast<std::size_t>(bytes)},
+                                              plain, std::size_t{64} << 20);
+        if (!inflated || !committed_memory(destination, plain.size())) {
             if (static std::atomic<int> shown{0}; shown++ < 8) {
+                std::uint32_t start[2]{};
+                if (readable)
+                    std::memcpy(start, reinterpret_cast<const void *>(source),
+                                static_cast<std::size_t>(std::min<std::uint64_t>(bytes, 8)));
                 std::fprintf(stderr,
-                             "[Runtime] a DMA list could not inflate %llu bytes at %llx to %llx "
-                             "(%zu bytes came out)\n",
-                             bytes, source, destination, plain.size());
+                             "[Runtime] a DMA list could not inflate %llu bytes at %llx (%s, "
+                             "%08x %08x) to %llx: %zu bytes came out%s\n",
+                             bytes, source, readable ? "readable" : "not readable", start[0],
+                             start[1], destination, plain.size(),
+                             inflated ? ", which have no room there" : "");
                 std::fflush(stderr);
             }
             return;
