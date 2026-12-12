@@ -75,7 +75,7 @@ endif()
 target_link_libraries(xv_runtime_libs PUBLIC xv_shader PRIVATE
   xv_options xv_core xv_host xv_appx xv_game_config xv_runtime_common
   xv_graphics xv_graphics_d3d11 xv_graphics_dxvk xv_input xv_surface
-  opus runtimeobject d3d11 d3d12 dxgi shlwapi onecore ole32 sapi ws2_32 mfuuid)
+  opus runtimeobject d3d11 d3d12 dxgi shlwapi onecore ole32 sapi ws2_32 mfuuid rpcrt4)
 
 if(XV_PCH)
   target_precompile_headers(xv_runtime_libs PRIVATE <algorithm> <array> <atomic> <cstdint> <cstring>

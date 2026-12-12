@@ -924,6 +924,9 @@ void install_kernel(Registry &registry, Target target) {
     // not in the list of APIs a title may import, and imported all the same. Not an entry
     // of kernel32.dll: a module with entries is ours to LoadLibrary, and this one is not.
     registry.add_api("__C_specific_handler", erase(__C_specific_handler));
+    // likewise: Forza Horizon 4 imports it from rpcrt4.dll, and the rpcrt4.dll of the
+    // console system it shipped with exports it
+    registry.add_api("UuidFromStringW", erase(UuidFromStringW));
     // Series only: with it the first-kit Xbox One title stops presenting after a few frames,
     // for a reason not looked into
     if (target == Target::scarlett)
