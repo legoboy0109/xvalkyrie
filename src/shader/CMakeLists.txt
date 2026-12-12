@@ -3,6 +3,7 @@
 add_library(xv_shader STATIC
   compiler.cpp
   spirv.cpp
+  console_opcodes.cpp
   console_shader.cpp
   console_shader_rdna.cpp)
 target_include_directories(xv_shader PUBLIC ${PROJECT_SOURCE_DIR}/src)

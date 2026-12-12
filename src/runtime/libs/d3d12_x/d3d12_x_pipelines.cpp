@@ -558,6 +558,8 @@ HRESULT STDMETHODCALLTYPE create_graphics_pipeline(ID3D12Device *self,
     std::vector<modules::PackedInput> packed;
     if (desc) {
         host = *desc;
+        for (auto *code : {&host.VS, &host.PS, &host.DS, &host.HS, &host.GS})
+            without_console_opcodes(*code);
         host.CachedPSO = {};
         host.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
         host.DSVFormat = host_format(host.DSVFormat);
@@ -813,6 +815,7 @@ HRESULT STDMETHODCALLTYPE create_compute_pipeline(ID3D12Device *self,
     bool made = false;
     if (desc) {
         host = *desc;
+        without_console_opcodes(host.CS);
         host.CachedPSO = {};
         host.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
         heaps = heap_compute_shader(self, desc->CS);

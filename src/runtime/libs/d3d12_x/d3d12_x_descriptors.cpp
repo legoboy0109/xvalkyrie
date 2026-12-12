@@ -1,4 +1,5 @@
 #include "runtime/libs/d3d12_x/d3d12_x_detail.hpp"
+#include "shader/console_opcodes.hpp"
 
 namespace xv::runtime::modules::d3d12x {
 namespace impl {
@@ -2048,6 +2049,33 @@ bool dred_marks() {
 }
 thread_local wchar_t shaders_made[64];
 std::map<const void *, std::wstring> pipeline_marks; // under kept_mutex
+void without_console_opcodes(D3D12_SHADER_BYTECODE &code) {
+    const auto container = shader_bytes(code);
+    if (container.size() < 32 || std::memcmp(container.data(), "DXBC", 4) != 0)
+        return;
+    // by what the shader is: a title makes many pipelines of the same few shaders, and most
+    // have no such instruction (those are kept as nothing)
+    std::uint64_t key = 0xcbf29ce484222325ull ^ container.size();
+    for (const auto byte : container)
+        key = (key ^ byte) * 0x100000001b3ull;
+    static std::mutex mutex;
+    static std::unordered_map<std::uint64_t, std::vector<std::uint8_t>> made;
+    const std::vector<std::uint8_t> *found = nullptr;
+    {
+        const std::lock_guard lock(mutex);
+        if (const auto it = made.find(key); it != made.end())
+            found = &it->second;
+    }
+    if (!found) {
+        std::vector<std::uint8_t> host;
+        if (!modules::without_console_opcodes(container, host))
+            host.clear();
+        const std::lock_guard lock(mutex);
+        found = &made.try_emplace(key, std::move(host)).first->second;
+    }
+    if (!found->empty())
+        code = {found->data(), found->size()};
+}
 bool host_bytecode(modules::ShaderStage stage, D3D12_SHADER_BYTECODE &code,
                    modules::HostShaderModel model, std::span<const modules::PackedInput> packed,
                    const void *signature) {

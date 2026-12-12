@@ -894,6 +894,10 @@ std::span<const std::uint8_t> shader_bytes(const D3D12_SHADER_BYTECODE &code);
 bool dred_marks();
 extern thread_local wchar_t shaders_made[64];
 extern std::map<const void *, std::wstring> pipeline_marks;
+// A shader of the usual kind with instructions only the console's compiler makes is given
+// to the host without them (see shader/console_opcodes.hpp); `code` then points at a copy
+// that is kept as long as the process runs
+void without_console_opcodes(D3D12_SHADER_BYTECODE &code);
 bool host_bytecode(modules::ShaderStage stage, D3D12_SHADER_BYTECODE &code,
                    modules::HostShaderModel model = modules::HostShaderModel::sm5,
                    std::span<const modules::PackedInput> packed = {},

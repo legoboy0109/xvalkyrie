@@ -5,7 +5,8 @@ set(xv_test_sources
   xvd.cpp
   pri.cpp
   debug_settings.cpp
-  dlc.cpp)
+  dlc.cpp
+  console_opcodes.cpp)
 
 if(WIN32)
   list(APPEND xv_test_sources
