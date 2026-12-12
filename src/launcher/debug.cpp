@@ -30,7 +30,8 @@ constexpr DebugOption options[] = {
      Kind::text, "XV_PATCH"},
     {"dlc", game_group, "Add-ons (DLC)",
      "Downloadable content the title finds installed and licensed: the IDs the title knows "
-     "its add-ons by, separated by |.",
+     "its add-ons by, separated by |. An add-on with files of its own is ID=its unpacked "
+     "folder.",
      Kind::text, "XV_DLC"},
     {"skip_draws", graphics, "Skip draws",
      "Draws (DrawInstanced, DrawIndexedInstanced) do nothing.", Kind::flag, "XV_D3D_NO_WORK", "",

@@ -62,12 +62,19 @@ characters in brackets in the window title):
 dlc = 9F98310C-EF91-4EA9-93C7-F18B64426F95
 ```
 
-That ID is Sonic Mania's Plus upgrade, the one add-on this was tried with: the title screen
-says "Plus" and Encore Mode is in the menu. It works for add-ons that are a license and no
-files, on Xbox One (ERA) titles. An add-on with files of its own is written
-`<id>=<its unpacked folder>`, which is accepted and not used yet: what such a title asks of
-the package is not known (`docs/research/era-title.md`, "Downloadable content"). The ID is
-in the title's code, not in the add-on's files; `XV_WINRT_TRACE=1` shows the calls.
+That ID is Sonic Mania's Plus upgrade: the title screen says "Plus" and Encore Mode is in
+the menu. An add-on like that is a license and no files. An add-on with files of its own is
+written `<id>=<its unpacked folder>` (the folder with its `AppxManifest.xml`), and the title
+then reads its files from there. Forza Horizon 4's two expansions were tried that way:
+
+```sh
+XV_NETWORK=0 XV_DLC='81d3e108-6ddb-497a-aa09-dc58705b84c3=Z:\path\to\FortuneIsland\Mount|44f2bdb9-7274-4e49-87bf-186a80ef4f92=Z:\path\to\LegoSpeedChampions\Mount' proton/run.sh fh4
+```
+
+The folder is a Windows path, as the title opens it (`Z:\` is the Linux root under Proton).
+This is for Xbox One (ERA) titles. The ID is in the title's code, not in the add-on's
+files; `XV_WINRT_TRACE=1` shows what a title asks of its add-ons, and
+`docs/research/era-title.md` ("Downloadable content") says how the IDs above were found.
 
 ### What it needs
 

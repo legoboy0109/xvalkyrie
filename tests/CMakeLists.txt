@@ -11,6 +11,7 @@ set(xv_test_sources
 if(WIN32)
   list(APPEND xv_test_sources
     gameruntime.cpp
+    dlc_package.cpp
     dstorage.cpp
     console_shader.cpp
     memory.cpp

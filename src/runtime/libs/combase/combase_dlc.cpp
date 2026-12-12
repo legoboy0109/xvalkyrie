@@ -5,6 +5,9 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <inspectable.h>
 #include <intrin.h>
@@ -21,6 +24,8 @@
 // ones it knows, by an ID that is in its own code. Which add-ons there are is the title's
 // "dlc" setting; what a package answers is below, and docs/research/era-title.md says where
 // each method number comes from.
+// An add-on with files of its own is mounted by the title, which is then told the folder
+// it was unpacked to and opens the files there itself.
 namespace xv::runtime::durango::winrt {
 namespace {
 constexpr std::size_t method_count = 40;
@@ -39,9 +44,11 @@ struct Package {
     void *const *vtable;
     std::atomic<unsigned long> references{1};
     std::wstring id;
-    // Where the add-on's files are, for the methods that mount it and say where: none of
-    // them is known yet (see `call`), so nothing reads this so far.
+    // Where the add-on's files are, which the title gets when it mounts the add-on (see
+    // `call`): empty for an add-on that is a license and no files.
     std::filesystem::path folder;
+    // the title has mounted it, and was told where its files are
+    mutable std::atomic<bool> mounted{false};
 };
 
 HRESULT string(const std::wstring &text, void *result) {
@@ -54,10 +61,35 @@ std::optional<HRESULT> call(const Package &self, std::size_t method, void *first
     switch (method) {
     case 8: // HRESULT get(HSTRING *): the ID a title tells its add-ons apart by
         return string(self.id, first);
+    case 10: // HRESULT get(HSTRING *): asked of a mounted add-on (method 11 said true); the
+             // string goes to the title's own file layer with a name for the add-on - where
+             // it is mounted, the same place mounting it gave
+        if (self.folder.empty())
+            break;
+        return string(self.folder.wstring(), first);
+    case 11: // HRESULT get(bool *): whether it is mounted. Forza Horizon 4 mounts an add-on
+             // (method 17) only when this is false, and reads its files only once it is true.
+        *static_cast<std::uint8_t *>(first) = self.mounted.load() ? 1 : 0;
+        return S_OK;
+    case 17: // HRESULT(HSTRING *): asked when method 11 said false, and method 11 is asked
+             // again after it - mounting the add-on, which gives the start of the paths its
+             // files are opened by. Here that is the folder the add-on was unpacked to.
+        if (self.folder.empty())
+            break;
+        self.mounted.store(true);
+        return string(self.folder.wstring(), first);
     case 19: // CheckLicense(bool *is_trial, bool *licensed): owned outright, like the title
         *static_cast<std::uint8_t *>(first) = 0;
         *static_cast<std::uint8_t *>(second) = 1;
         return S_OK;
+    case 20: { // HRESULT add(handler, token *): an event of the mounted add-on Forza Horizon 4
+               // registers for right after mounting. Nothing here raises it: an add-on the
+               // title was told about stays where it is.
+        static std::atomic<std::int64_t> tokens{0};
+        const std::int64_t token = ++tokens;
+        std::memcpy(second, &token, sizeof token);
+        return S_OK;
+    }
     }
     return std::nullopt;
 }
@@ -97,6 +129,15 @@ HRESULT STDMETHODCALLTYPE get_trust_level(Package *, int *level) {
 }
 template <std::size_t Index>
 HRESULT STDMETHODCALLTYPE method(Package *self, void *first, void *second) {
+    // XV_WINRT_TRACE: the known methods as well, which say nothing otherwise - what a title
+    // asks of its add-ons, and from where, is how the next method gets known
+    static const bool tracing = std::getenv("XV_WINRT_TRACE") != nullptr;
+    if (static std::atomic<int> shown{0}; tracing && shown++ < 24) {
+        std::fprintf(stderr, "[Runtime] add-on %ls: method %zu (%p, %p) from %s\n",
+                     self->id.c_str(), Index, first, second,
+                     xv::runtime::detail::guest_location(_ReturnAddress()).c_str());
+        std::fflush(stderr);
+    }
     if (const auto result = call(*self, Index, first, second))
         return *result;
     return unknown_method(package_class, "IDownloadableContentPackage", Index, first, second,
@@ -116,11 +157,13 @@ const std::array<void *, method_count> vtable =
     make_vtable(std::make_index_sequence<method_count - 6>{});
 } // namespace
 
+void *dlc_package(const Dlc &dlc) {
+    return new Package{vtable.data(), 1, std::wstring(dlc.id.begin(), dlc.id.end()), dlc.folder};
+}
 void *dlc_packages() {
     std::vector<IInspectable *> packages;
     for (const auto &dlc : installed_dlc())
-        packages.push_back(reinterpret_cast<IInspectable *>(
-            new Package{vtable.data(), 1, std::wstring(dlc.id.begin(), dlc.id.end()), dlc.folder}));
+        packages.push_back(static_cast<IInspectable *>(dlc_package(dlc)));
     return make_vector_view(std::move(packages));
 }
 } // namespace xv::runtime::durango::winrt
