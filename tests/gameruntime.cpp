@@ -503,6 +503,9 @@ TEST_CASE("XUser tokens, gamerpics, connectivity hints and achievements follow c
     REQUIRE(call<HRESULT, XAsyncBlock *, std::size_t, void *, std::size_t *>(
                 "XUser", "XUserGetGamerPictureResult", &block, size, png.data(), &used) == S_OK);
     CHECK(!std::memcmp(png.data(), "\x89PNG\r\n\x1a\n", 8));
+    // 8 bits a sample, truecolor: a title that decodes it itself may not know palettes
+    CHECK(png[24] == 8);
+    CHECK(png[25] == 2);
 
     REQUIRE(call<HRESULT, void *, const char *, const char *, const char *, const char *>(
                 "XGameEvent", "XGameEventWrite", nullptr, "scid", "BossDefeated",
