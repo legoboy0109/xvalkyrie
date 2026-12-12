@@ -1211,6 +1211,8 @@ struct ListProxy {
     std::deque<std::vector<std::wstring>> marks;
     bool clamp_ring_used = false; // the ring of bounded indirect records moved out of common
     UINT title_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    // a bundle's calls since its last Reset, as store_indirect_bundle writes them out
+    std::vector<std::uint64_t> recorded;
     ID3D12Fence *inflight_fence = nullptr;
     UINT64 inflight_value = 0;
     ID3D12CommandAllocator *private_allocator = nullptr;
@@ -1501,6 +1503,15 @@ void note_default_visible_heap(ID3D12DescriptorHeap *host_heap, D3D12_DESCRIPTOR
                                bool removing = false);
 void configure_lists();
 extern std::array<Slot, list_slots> checked_list_vtable;
+// d3d12_x_indirect_bundle.cpp
+extern std::array<Slot, list_slots> recorded_list_vtable;
+UINT STDMETHODCALLTYPE indirect_bundle_size(void *self);
+HRESULT STDMETHODCALLTYPE store_indirect_bundle(void *self, const std::uint64_t *address,
+                                                UINT bytes);
+void STDMETHODCALLTYPE execute_indirect_bundle(void *self, ID3D12Resource *buffer,
+                                               std::uint64_t offset, UINT bytes);
+void note_placed_buffer(ID3D12Resource *buffer, std::uint64_t address);
+bool committed_memory(std::uint64_t address, std::uint64_t size);
 void *make_list_proxy(List *host, UINT title_type = UINT_MAX);
 inline constexpr UINT dma_list_type = 16;
 inline constexpr std::size_t dma_slots = 32;

@@ -1376,6 +1376,9 @@ HRESULT STDMETHODCALLTYPE create_placed_resource_x(ID3D12Device *self, std::uint
     if (SUCCEEDED(result) && resource && *resource && desc && address &&
         desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
         note_placed_texture(static_cast<ID3D12Resource *>(*resource), address, *desc);
+    if (SUCCEEDED(result) && resource && *resource && desc && address &&
+        desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        note_placed_buffer(static_cast<ID3D12Resource *>(*resource), address);
     // a texture the title fills in its memory: the host's copy follows it
     if (SUCCEEDED(result) && resource && *resource && desc &&
         !(desc->Flags &

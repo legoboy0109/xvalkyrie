@@ -3589,6 +3589,9 @@ void configure_lists() {
     if (console == Target::durango) {
         // PrefetchMemoryX and PrefetchPipelineStateX
         ignore({98, 99});
+        list_vtable[74] = reinterpret_cast<Slot>(&execute_indirect_bundle);
+        list_vtable[91] = reinterpret_cast<Slot>(&indirect_bundle_size);
+        list_vtable[92] = reinterpret_cast<Slot>(&store_indirect_bundle);
         return;
     }
     list_vtable[98] = reinterpret_cast<Slot>(&dispatch_mesh_x);
@@ -3663,6 +3666,9 @@ void *make_list_proxy(List *host, UINT title_type) {
     proxy->host = host;
     proxy->references = 1;
     proxy->title_type = title_type == UINT_MAX ? static_cast<UINT>(host->GetType()) : title_type;
+    // an Xbox One title's bundle may be one it keeps in its memory (indirect_bundle.cpp)
+    if (console == Target::durango && proxy->title_type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
+        proxy->vtable = recorded_list_vtable.data();
     const std::lock_guard lock(proxy_mutex);
     list_proxies.insert(proxy);
     return proxy;
