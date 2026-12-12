@@ -2,6 +2,7 @@
 #include <catch2/catch.hpp>
 #include <cstdint>
 #include <string>
+#include <unknwn.h>
 #include <windows.h>
 #include <winstring.h>
 
