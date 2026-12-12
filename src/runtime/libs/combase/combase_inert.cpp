@@ -1164,6 +1164,16 @@ constexpr Row rows[] = {
      guid("d6cf4cae-9eb1-4cbe-b426-7e75d429f846"),
      7,
      {Inert::shared2, transfer_manager}},
+    // The manager's first method, as Forza Horizon 4 calls it (image+0x2d0b526): a collection
+    // of chunks and a number, and only the HRESULT is looked at. Fits UpdateInstallOrder:
+    // there is no order to change, everything is installed.
+    {transfer_manager, direct, 6, {Inert::accept}},
+    // ChunkSpecifiers' first property, by the same title (image+0x2d94439): a vector it
+    // appends strings to before it asks for the installation state by specifiers
+    {L"Windows.Xbox.Management.Deployment.ChunkSpecifiers",
+     guid("0337dd1d-fd06-47e3-8bda-c705c8ad09f1"),
+     6,
+     {Inert::string_vector}},
     // IsChunkInstalled(chunk, bool *): the whole package is there
     {transfer_manager, direct, 7, {Inert::true8_at, nullptr, 2}},
     // AreChunksInstalled(chunks, bool *), likewise
