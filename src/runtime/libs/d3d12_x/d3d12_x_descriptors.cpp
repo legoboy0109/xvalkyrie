@@ -886,12 +886,31 @@ void carry(Handle destination, Handle source, UINT stride) {
         }
     }
 }
+// The type a copy of descriptors is of. Forza Horizon 4 gives 4, which is no type: the
+// console copies all the same, so its descriptors need no type to be copied, and the host
+// copies nothing. The type is then that of the heap the copy goes into.
+D3D12_DESCRIPTOR_HEAP_TYPE copied_type(D3D12_DESCRIPTOR_HEAP_TYPE type, Handle destination) {
+    if (type >= D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && type <= D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
+        return type;
+    const std::lock_guard lock(shadow_mutex);
+    const auto *const heap = shadow_heap(destination.ptr);
+    if (static std::atomic<bool> told{false}; !told.exchange(true)) {
+        std::fprintf(stderr,
+                     "[Runtime] the title copies descriptors as type %d, which is none: the "
+                     "type of the heap they go into is taken (the first is %d)\n",
+                     static_cast<int>(type), heap ? static_cast<int>(heap->type) : -1);
+        std::fflush(stderr);
+    }
+    return heap ? heap->type : type;
+}
 void STDMETHODCALLTYPE copy_descriptors(ID3D12Device *self, UINT destination_ranges,
                                         const Handle *destinations, const UINT *destination_sizes,
                                         UINT source_ranges, const Handle *sources,
                                         const UINT *source_sizes, D3D12_DESCRIPTOR_HEAP_TYPE type) {
     std::vector<Handle> host_destinations(destinations, destinations + destination_ranges);
     std::vector<Handle> host_sources(sources, sources + source_ranges);
+    if (destinations && destination_ranges)
+        type = copied_type(type, destinations[0]);
     const UINT stride = console_stride(type);
     // the descriptors one by one, in the order both lists of ranges give them
     UINT source_range = 0, source_at = 0;
@@ -917,6 +936,7 @@ void STDMETHODCALLTYPE copy_descriptors(ID3D12Device *self, UINT destination_ran
 }
 void STDMETHODCALLTYPE copy_descriptors_simple(ID3D12Device *self, UINT count, Handle destination,
                                                Handle source, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    type = copied_type(type, destination);
     const UINT stride = console_stride(type);
     for (UINT i = 0; i < count; ++i)
         carry({destination.ptr + std::size_t{i} * stride}, {source.ptr + std::size_t{i} * stride},
