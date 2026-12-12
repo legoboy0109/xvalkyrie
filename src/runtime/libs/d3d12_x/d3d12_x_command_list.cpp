@@ -1,4 +1,5 @@
 #include "runtime/libs/d3d12_x/d3d12_x_detail.hpp"
+#include "shader/inflate.hpp"
 
 namespace xv::runtime::modules::d3d12x {
 namespace impl {
@@ -3793,6 +3794,31 @@ void STDMETHODCALLTYPE dma_copy_resource(void *self, ID3D12Resource *target,
 void STDMETHODCALLTYPE dma_last_error(void *self, std::uint64_t target) {
     write_32(self, target, 0, 0);
 }
+// Slot 27, as Forza Horizon 4 calls it for the files it unpacks (image+0x2bae0b0): a place
+// for the result, a zlib stream (RFC 1950, with a window of 4 KB in every one seen) and the
+// stream's length. The title reads the result once the list has run, after it has asked
+// for the last error (slot 26).
+void STDMETHODCALLTYPE dma_inflate(void *self, std::uint64_t destination, std::uint64_t source,
+                                   std::uint64_t bytes) {
+    when_run(self, [=] {
+        std::vector<std::uint8_t> plain;
+        if (!title_memory(source, bytes, false) ||
+            !modules::inflate_zlib(
+                {reinterpret_cast<const std::uint8_t *>(source), static_cast<std::size_t>(bytes)},
+                plain, std::size_t{64} << 20) ||
+            !title_memory(destination, plain.size(), true)) {
+            if (static std::atomic<int> shown{0}; shown++ < 8) {
+                std::fprintf(stderr,
+                             "[Runtime] a DMA list could not inflate %llu bytes at %llx to %llx "
+                             "(%zu bytes came out)\n",
+                             bytes, source, destination, plain.size());
+                std::fflush(stderr);
+            }
+            return;
+        }
+        std::memcpy(reinterpret_cast<void *>(destination), plain.data(), plain.size());
+    });
+}
 void STDMETHODCALLTYPE dma_nothing(void *) {}
 const std::array<Slot, dma_slots> dma_vtable = [] {
     std::array<Slot, dma_slots> vtable{};
@@ -3825,6 +3851,7 @@ const std::array<Slot, dma_slots> dma_vtable = [] {
     set(23, &fill_memory_32);
     set(24, &write_64_bottom_of_pipe);
     set(26, &dma_last_error);
+    set(27, &dma_inflate);
     return vtable;
 }();
 HRESULT make_dma_list(ID3D12Device *device, void **list) {
