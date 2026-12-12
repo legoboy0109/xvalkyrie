@@ -2214,6 +2214,9 @@ HRESULT wrap_ready_pipeline(ID3D12Device *self, ID3D12PipelineState *host, REFII
     wrapped->device = self;
     wrapped->host = host;
     wrapped->ready.store(true, std::memory_order_release);
+    // there is nothing left to make: made_pipeline would make one from the empty
+    // description, be turned down, and put nothing in the place of `host`
+    std::call_once(wrapped->once, [] {});
     return hand_out_deferred(std::move(wrapped), iid, state);
 }
 HRESULT STDMETHODCALLTYPE deferred_graphics_pipeline(ID3D12Device *self,
