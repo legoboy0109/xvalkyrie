@@ -125,6 +125,9 @@ proton/tools/headless.sh stop
 
 - `tools/boot-test.sh <game> <seconds>` boots a title off-screen and says whether it is
   still alive, with the end of its log.
+- `tools/boot-all.sh <seconds> <game>...` does that for a list of titles, one line each
+  (alive, FPS, frames, faults): the check that a change broke none of them. With
+  `XV_SHOTS=<folder>` it leaves a picture of each title there.
 - `tools/sound-check.sh <game> <boot seconds> [record seconds] [keys...]` answers "does it
   make sound?" without playing any: the sound goes to a temporary silent output, which
   is recorded and measured.
