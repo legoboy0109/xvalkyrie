@@ -1260,6 +1260,18 @@ HRESULT STDMETHODCALLTYPE create_committed_resource(
         state = D3D12_RESOURCE_STATE_GENERIC_READ;
     // resource flags above the desktop's (0x100000, 0x200000 on Unreal's render targets) are
     // the console's own
+    // The console keeps a texture in a heap the CPU writes to as well: Forza Horizon 4 makes
+    // a 64x64x64 one in an upload heap and maps it. The host has only buffers there
+    // (E_INVALIDARG), so the texture goes in the default heap, and what the title writes
+    // through Map is copied in (map_resource).
+    D3D12_HEAP_PROPERTIES for_texture{};
+    if (heap && desc && desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+        (heap->Type == D3D12_HEAP_TYPE_UPLOAD || heap->Type == D3D12_HEAP_TYPE_READBACK)) {
+        for_texture = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                       D3D12_MEMORY_POOL_UNKNOWN, heap->CreationNodeMask, heap->VisibleNodeMask};
+        heap = &for_texture;
+        state = D3D12_RESOURCE_STATE_COMMON;
+    }
     D3D12_RESOURCE_DESC host_desc{};
     if (desc) {
         host_desc = *desc;
