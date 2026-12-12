@@ -269,7 +269,11 @@ bool gamepad_interface(std::wstring_view name, const GUID &iid, void **object, l
     // Unreal's input skips the controllers that answer for this one
     constexpr GUID other{
         0xc87ec7f7, 0xd0b8, 0x43ac, {0x8a, 0x2f, 0xe1, 0x98, 0x31, 0x79, 0x40, 0x2c}};
-    if (name != class_name || (iid != reading && iid != other))
+    // Forza Horizon 4 takes a controller that answers for this one for a steering wheel: it
+    // reads the device's vendor and product through it (methods 10 and 11)
+    constexpr GUID wheel{
+        0x646979cf, 0x6b71, 0x4e96, {0x8d, 0xf9, 0x59, 0xe3, 0x98, 0xd7, 0x42, 0x0c}};
+    if (name != class_name || (iid != reading && iid != other && iid != wheel))
         return false;
     *object = nullptr;
     result = E_NOINTERFACE;
