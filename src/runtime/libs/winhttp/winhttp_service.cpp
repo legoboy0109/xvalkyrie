@@ -1074,33 +1074,37 @@ BOOL WINAPI winhttp_close_handle(HINTERNET handle) {
     return real ? real(handle) : TRUE;
 }
 
-SOCKET WINAPI wrap_socket(int af, int type, int protocol) {
-    if (effective_network_mode() == NetworkMode::offline) {
-        said_offline_once();
-        WSASetLastError(WSAENETDOWN);
-        return INVALID_SOCKET;
-    }
-    return ::socket(af, type, protocol);
+// With no connection a title still gets its sockets, as Winsock gives them on a machine
+// with the cable out: Forza Horizon 4 hands the socket to a thread pool at once and falls
+// over the null it gets for an invalid one. What fails is everything that would send.
+int unreachable() {
+    said_offline_once();
+    WSASetLastError(WSAENETUNREACH);
+    return SOCKET_ERROR;
 }
-
-SOCKET WINAPI wrap_wsa_socket_w(int af, int type, int protocol, LPWSAPROTOCOL_INFOW info, GROUP g,
-                                DWORD flags) {
-    if (effective_network_mode() == NetworkMode::offline) {
-        said_offline_once();
-        WSASetLastError(WSAENETDOWN);
-        return INVALID_SOCKET;
-    }
-    return ::WSASocketW(af, type, protocol, info, g, flags);
+int WINAPI wrap_connect(SOCKET socket, const sockaddr *name, int length) {
+    if (effective_network_mode() == NetworkMode::offline)
+        return unreachable();
+    return ::connect(socket, name, length);
 }
-
-SOCKET WINAPI wrap_wsa_socket_a(int af, int type, int protocol, LPWSAPROTOCOL_INFOA info, GROUP g,
-                                DWORD flags) {
-    if (effective_network_mode() == NetworkMode::offline) {
-        said_offline_once();
-        WSASetLastError(WSAENETDOWN);
-        return INVALID_SOCKET;
-    }
-    return ::WSASocketA(af, type, protocol, info, g, flags);
+int WINAPI wrap_wsa_connect(SOCKET socket, const sockaddr *name, int length, LPWSABUF caller,
+                            LPWSABUF callee, LPQOS socket_qos, LPQOS group_qos) {
+    if (effective_network_mode() == NetworkMode::offline)
+        return unreachable();
+    return ::WSAConnect(socket, name, length, caller, callee, socket_qos, group_qos);
+}
+int WINAPI wrap_sendto(SOCKET socket, const char *data, int size, int flags, const sockaddr *to,
+                       int to_length) {
+    if (effective_network_mode() == NetworkMode::offline)
+        return unreachable();
+    return ::sendto(socket, data, size, flags, to, to_length);
+}
+int WINAPI wrap_wsa_send_to(SOCKET socket, LPWSABUF buffers, DWORD count, LPDWORD sent, DWORD flags,
+                            const sockaddr *to, int to_length, LPWSAOVERLAPPED overlapped,
+                            LPWSAOVERLAPPED_COMPLETION_ROUTINE routine) {
+    if (effective_network_mode() == NetworkMode::offline)
+        return unreachable();
+    return ::WSASendTo(socket, buffers, count, sent, flags, to, to_length, overlapped, routine);
 }
 
 hostent *WINAPI wrap_gethostbyname(const char *name) {
@@ -1183,10 +1187,12 @@ void install_network(Registry &registry) {
     registry.add("winhttp.dll", "WinHttpReadData", erase(&winhttp_read_data));
     registry.add("winhttp.dll", "WinHttpCloseHandle", erase(&winhttp_close_handle));
 
-    for (const auto *name : {"socket", "#23"})
-        registry.add("ws2_32.dll", name, erase(&wrap_socket));
-    registry.add("ws2_32.dll", "WSASocketW", erase(&wrap_wsa_socket_w));
-    registry.add("ws2_32.dll", "WSASocketA", erase(&wrap_wsa_socket_a));
+    for (const auto *name : {"connect", "#4"})
+        registry.add("ws2_32.dll", name, erase(&wrap_connect));
+    registry.add("ws2_32.dll", "WSAConnect", erase(&wrap_wsa_connect));
+    for (const auto *name : {"sendto", "#20"})
+        registry.add("ws2_32.dll", name, erase(&wrap_sendto));
+    registry.add("ws2_32.dll", "WSASendTo", erase(&wrap_wsa_send_to));
     for (const auto *name : {"gethostbyname", "#52"})
         registry.add("ws2_32.dll", name, erase(&wrap_gethostbyname));
     registry.add("ws2_32.dll", "getaddrinfo", erase(&wrap_getaddrinfo));
