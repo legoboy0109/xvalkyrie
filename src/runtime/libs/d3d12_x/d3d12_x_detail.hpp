@@ -921,6 +921,10 @@ struct KeptPipeline {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
     std::deque<std::string> names;
+    // the same pipeline for 1, 2, 4 and 8 samples, where it was set against targets of a
+    // count it was not made for (pipeline_for_samples), and which of them were tried
+    std::array<ID3D12PipelineState *, 4> for_samples{};
+    std::uint8_t tried_samples = 0;
 };
 extern std::mutex kept_mutex;
 extern std::map<const void *, KeptPipeline> kept_pipelines;
@@ -1181,6 +1185,10 @@ struct ListProxy {
     D3D12_INDEX_BUFFER_VIEW indices{}; // the title's, to put back after a quad draw
     std::uint64_t title_index_address = 0;
     ID3D12PipelineState *pipeline = nullptr; // set last, the host's
+    // what the host's list has for `pipeline`: the same made for the samples of the targets
+    // bound (`target_samples`, 0 where that is not known), see d3d12_x_samples.cpp
+    ID3D12PipelineState *drawn = nullptr;
+    UINT target_samples = 0;
     // the title's pipeline set last has none of the host's: what it draws or computes is left out
     bool no_pipeline = false;
     // The title's root arguments for drawing, by parameter, kept so that they can be set
@@ -1230,6 +1238,13 @@ struct ListProxy {
 };
 extern std::mutex proxy_mutex;
 extern std::set<const void *> list_proxies;
+// the samples of what a target or depth view of the host's is a view of, and a view copied
+void note_view_samples(std::uint64_t host_view, ID3D12Resource *resource);
+void copy_view_samples(std::uint64_t to_host_view, std::uint64_t from_host_view);
+// `state` as the host takes it for targets of `samples`: itself, or the same made for them
+ID3D12PipelineState *pipeline_for_samples(ID3D12PipelineState *state, UINT samples);
+// the list's targets were set, the first of them (or the depth, with none) this view
+void bind_targets(ListProxy *list, std::uint64_t first_host_view);
 void mark_pipeline(ListProxy *list, ID3D12PipelineState *state);
 void STDMETHODCALLTYPE ignored_list_marker(void *, UINT, const void *, UINT);
 std::wstring marked_pipeline(const void *host, const D3D12_AUTO_BREADCRUMB_OP *history, UINT count,

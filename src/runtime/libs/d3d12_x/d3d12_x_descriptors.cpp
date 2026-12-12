@@ -766,6 +766,7 @@ void STDMETHODCALLTYPE create_target_view(ID3D12Device *self, ID3D12Resource *re
     original<void(STDMETHODCALLTYPE *)(void *, void *, const void *, Handle)>(self, Index)(
         self, resource, desc, host_handle(handle));
     mark_host(handle);
+    note_view_samples(host_handle(handle).ptr, resource);
     if (Index == 21) { // XV_CAPTURE: what a depth view is of
         const std::lock_guard lock(target_mutex);
         target_of[host_handle(handle).ptr] = resource;
@@ -851,11 +852,14 @@ void carry(Handle destination, Handle source, UINT stride) {
     const auto src_host = host_view(source).ptr;
     const auto dst_host = host_handle(destination).ptr;
     bool copied_host = false;
+    bool target_heap = false; // of target or depth views
     {
         const std::lock_guard lock(shadow_mutex);
         const auto *const heap = shadow_heap(destination.ptr);
         if (!heap)
             return;
+        target_heap = heap->type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV ||
+                      heap->type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
         std::uint64_t first = host_mark;
         if (shadow_heap(source.ptr))
             std::memcpy(&first, reinterpret_cast<const void *>(source.ptr), sizeof first);
@@ -867,6 +871,8 @@ void carry(Handle destination, Handle source, UINT stride) {
                         reinterpret_cast<const void *>(source.ptr), stride);
         }
     }
+    if (copied_host && dst_host != src_host && target_heap)
+        copy_view_samples(dst_host, src_host);
     if (copied_host && dst_host != src_host) {
         const std::lock_guard lock(memory_view_mutex);
         if (const auto found = buffer_views.find(src_host); found != buffer_views.end())

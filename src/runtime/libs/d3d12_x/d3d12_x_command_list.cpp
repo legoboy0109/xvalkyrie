@@ -725,8 +725,8 @@ bool copy_feedback_map(void *self, List *host, const D3D12_TEXTURE_COPY_LOCATION
                 proxy = static_cast<ListProxy *>(self);
         }
         if (proxy) {
-            if (proxy->pipeline)
-                host->SetPipelineState(proxy->pipeline);
+            if (proxy->drawn)
+                host->SetPipelineState(proxy->drawn);
             if (proxy->compute_ours_bound)
                 host->SetComputeRootSignature(heap_signature(device));
             else if (proxy->compute_root)
@@ -1039,7 +1039,8 @@ HRESULT STDMETHODCALLTYPE reset_list(void *self, ID3D12CommandAllocator *allocat
     list->indices = {};
     list->title_index_address = 0;
     list->no_pipeline = state && !(state = list_pipeline(state));
-    list->pipeline = state;
+    list->pipeline = list->drawn = state;
+    list->target_samples = 0;
     list->heap_uses = state ? heap_uses(state) : nullptr;
     list->graphics_arguments.clear();
     list->compute_arguments.clear();
@@ -1728,7 +1729,8 @@ void STDMETHODCALLTYPE set_pipeline_state(void *self, ID3D12PipelineState *state
     list->pipeline = state;
     list->heap_uses = state ? heap_uses(state) : nullptr;
     mark_pipeline(list, state);
-    if (state && !host_set_pipeline(list->host, state)) {
+    list->drawn = pipeline_for_samples(state, list->target_samples);
+    if (state && !host_set_pipeline(list->host, list->drawn)) {
         if (static std::atomic<bool> told{false}; !told.exchange(true)) {
             std::fprintf(stderr,
                          "[Runtime] the host's driver faults on a pipeline set from %s: its list "
@@ -2353,6 +2355,9 @@ void STDMETHODCALLTYPE om_set_render_targets(void *self, UINT count, const Handl
     }
     host_of(self)->OMSetRenderTargets(count, targets ? host.data() : nullptr, single,
                                       depth ? &host_depth : nullptr);
+    bind_targets(static_cast<ListProxy *>(self), !host.empty() ? host[0].ptr
+                                                 : depth       ? host_depth.ptr
+                                                               : 0);
 }
 void STDMETHODCALLTYPE clear_depth_stencil(void *self, Handle view, D3D12_CLEAR_FLAGS flags,
                                            FLOAT depth, UINT8 stencil, UINT count,
@@ -2483,8 +2488,8 @@ bool clear_promoted_raw_uav(void *self, D3D12_GPU_DESCRIPTOR_HANDLE gpu, Handle 
     uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     uav.UAV.pResource = resource;
     host->ResourceBarrier(1, &uav);
-    if (list->pipeline)
-        host->SetPipelineState(list->pipeline);
+    if (list->drawn)
+        host->SetPipelineState(list->drawn);
     if (list->compute_ours_bound)
         host->SetComputeRootSignature(heap_signature(dev));
     else if (list->compute_root)
@@ -2633,6 +2638,10 @@ void STDMETHODCALLTYPE begin_render_pass(void *self, UINT count,
     }
     host->BeginRenderPass(count, host_targets.data(), depth ? &host_depth : nullptr, flags);
     host->Release();
+    bind_targets(static_cast<ListProxy *>(self), !host_targets.empty()
+                                                     ? host_targets[0].cpuDescriptor.ptr
+                                                 : depth ? host_depth.cpuDescriptor.ptr
+                                                         : 0);
 }
 void STDMETHODCALLTYPE dispatch_mesh_x(void *self, UINT groups, UINT64 flags, UINT64 arguments,
                                        UINT64 payload) {
@@ -2795,8 +2804,8 @@ void STDMETHODCALLTYPE execute_indirect(void *self, ID3D12CommandSignature *sign
             host->ResourceBarrier(1, &ready);
             list->clamp_ring_used = true;
             // the title's compute state back, as it was before ours
-            if (list->pipeline)
-                host->SetPipelineState(list->pipeline);
+            if (list->drawn)
+                host->SetPipelineState(list->drawn);
             // ours is under the host's list's compute signature now: the one that was there
             // goes back, with what was set under it (prepare_dispatch fills ours again)
             if (list->compute_ours_bound)

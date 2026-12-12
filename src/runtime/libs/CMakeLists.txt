@@ -25,6 +25,7 @@ add_library(xv_runtime_libs STATIC
   d3d12_x/d3d12_x_device.cpp
   d3d12_x/d3d12_x_heaps.cpp
   d3d12_x/d3d12_x_indirect_bundle.cpp
+  d3d12_x/d3d12_x_samples.cpp
   d3d12_x/d3d12_x_pipelines.cpp
   d3d12_x/d3d12_x_present.cpp
   dstorage_xs/dstorage_xs_factory.cpp

@@ -164,6 +164,14 @@ D3D12_SHADER_BYTECODE keep_shader(const D3D12_SHADER_BYTECODE &code) {
 std::map<const void *, std::string> made_pipelines;
 std::atomic<bool> lost_again{false};
 void lost_pipeline(const char *how, void *const *pipeline, const void *root) {
+    // What is kept of a pipeline that was at this address before is not of this one: a
+    // pipeline that computes would be taken for the one that drew (pipeline_for_samples).
+    // The pipelines made of it for other sample counts are not let go of, as a list not
+    // yet run may draw with one.
+    if (pipeline && *pipeline) {
+        const std::lock_guard lock(kept_mutex);
+        kept_pipelines.erase(*pipeline);
+    }
     if (dred_marks() && pipeline && *pipeline) {
         const std::lock_guard lock(kept_mutex);
         pipeline_marks[*pipeline] = shaders_made;
